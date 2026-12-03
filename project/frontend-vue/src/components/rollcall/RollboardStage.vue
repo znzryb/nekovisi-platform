@@ -333,12 +333,12 @@ function setPure(on: boolean, silent = false) {
       if (wrap) wrap.scrollTop = 0
       currentScrollY = 0
       lastScrollTarget = 0
-      if (displayedFrame) moveFocusRail(displayedFrame.focusPosition, false)
+      if (displayedFrame) moveFocusRail(displayedFrame.focusPosition, false, focusMedalOf(displayedFrame))
       return
     }
     const focusTr = displayedFrame?.focusTeamId ? rowEls.get(displayedFrame.focusTeamId) : null
     if (focusTr && displayedFrame) {
-      moveFocusRail(displayedFrame.focusPosition, false)
+      moveFocusRail(displayedFrame.focusPosition, false, focusMedalOf(displayedFrame))
       anchorFocusRow(focusTr, displayedFrame.focusPosition, false)
       tickScroll(performance.now())
     }
@@ -844,7 +844,12 @@ function cancelScrollGlide() {
   if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0 }
 }
 
-function moveFocusRail(focusPosition: number, smooth: boolean) {
+function focusMedalOf(frame: RollboardFrame | null | undefined): string | null {
+  if (!frame?.focusTeamId) return null
+  return frame.ranks.find((r) => r.teamId === frame.focusTeamId)?.medal ?? null
+}
+
+function moveFocusRail(focusPosition: number, smooth: boolean, medal: string | null = null) {
   const wrap = tableWrapEl.value
   if (!wrap || !focusPosition) return
   if (!railEl || !railEl.isConnected) {
@@ -856,6 +861,8 @@ function moveFocusRail(focusPosition: number, smooth: boolean) {
   railEl.style.height = rowH + 'px'
   railEl.style.setProperty('--rb-focus-t', focusGlideDuration() + 'ms')
   railEl.classList.toggle('snap', !smooth)
+  railEl.classList.remove('medal-gold', 'medal-silver', 'medal-bronze')
+  if (medal) railEl.classList.add('medal-' + medal)
   railEl.style.transform = `translate3d(0, ${y}px, 0)`
 }
 
@@ -1108,7 +1115,7 @@ function render(index: number, animate: boolean) {
 
   /* ⑥ 平滑焦点视角 & 滑轨 */
   const smoothFocus = !!(animate && !full && isStepAdjacent && animEnabled.value)
-  moveFocusRail(frame.focusPosition, smoothFocus)
+  moveFocusRail(frame.focusPosition, smoothFocus, focusMedalOf(frame))
   anchorFocusRow(focusTr, frame.focusPosition, smoothFocus)
 
   updateBar(step)
@@ -1755,7 +1762,7 @@ function onResize() {
     if (displayedFrame?.focusTeamId) {
       const focusTr = rowEls.get(displayedFrame.focusTeamId)
       if (focusTr) {
-        moveFocusRail(displayedFrame.focusPosition, false)
+        moveFocusRail(displayedFrame.focusPosition, false, focusMedalOf(displayedFrame))
         anchorFocusRow(focusTr, displayedFrame.focusPosition, false)
       }
     }

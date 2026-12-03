@@ -47,7 +47,6 @@
   --rb-focus-accent: #2f5bff;
   --rb-focus-rail-line: rgba(47, 91, 255, .36);
   --rb-focus-rail-edge: rgba(47, 91, 255, .24);
-  --rb-focus-shadow: inset 5px 0 0 var(--rb-focus-accent);
   --rb-focus-solved: #0f6b3d;
   --rb-focus-arrow: var(--rb-focus-accent);
   --rb-blue-line: rgba(91, 141, 255, .45);
@@ -164,7 +163,6 @@
   --rb-focus-accent: #60a5fa;
   --rb-focus-rail-line: rgba(96, 165, 250, .45);
   --rb-focus-rail-edge: rgba(96, 165, 250, .30);
-  --rb-focus-shadow: inset 5px 0 0 var(--rb-focus-accent);
   --rb-focus-solved: #7ee2b0;
   --rb-focus-arrow: var(--rb-focus-accent);
   --rb-blue-line: rgba(47, 91, 255, .40);
@@ -351,7 +349,7 @@
 .rb-root .board-table tbody tr.focus:nth-child(even) {
   position: relative; z-index: 2;
   background: var(--rb-focus-bg); color: var(--rb-focus-fg);
-  box-shadow: var(--rb-focus-shadow);
+  box-shadow: inset 5px 0 0 var(--rb-focus-accent);
 }
 /* 解耦前景上移层 */
 .rb-root .board-table tbody tr.shifting { position: relative; z-index: 1; }
@@ -402,6 +400,81 @@
 .rb-root .board-table tbody tr.focus.medal-gold .rank-cell,
 .rb-root .board-table tbody tr.focus.medal-silver .rank-cell,
 .rb-root .board-table tbody tr.focus.medal-bronze .rank-cell { box-shadow: none; }
+
+/* 焦点行左条、滑轨与箭头颜色跟随当前奖牌区（无奖牌时回退蓝色） */
+.rb-root .board-table tbody tr.focus.medal-gold,
+.rb-root .focus-rail.medal-gold {
+  --rb-focus-accent: var(--rb-gold);
+  --rb-focus-arrow: #b8860b;
+  --rb-focus-rail-line: rgba(242, 193, 78, .34);
+  --rb-focus-rail-edge: rgba(242, 193, 78, .26);
+}
+.rb-root .board-table tbody tr.focus.medal-silver,
+.rb-root .focus-rail.medal-silver {
+  --rb-focus-accent: var(--rb-silver);
+  --rb-focus-arrow: #64748b;
+  --rb-focus-rail-line: rgba(185, 201, 223, .40);
+  --rb-focus-rail-edge: rgba(185, 201, 223, .28);
+}
+.rb-root .board-table tbody tr.focus.medal-bronze,
+.rb-root .focus-rail.medal-bronze {
+  --rb-focus-accent: var(--rb-bronze);
+  --rb-focus-arrow: #a35b2a;
+  --rb-focus-rail-line: rgba(207, 139, 87, .38);
+  --rb-focus-rail-edge: rgba(207, 139, 87, .26);
+}
+
+/* 浅色主题：深底反色焦点行上的奖牌色对比度 */
+.rb-root[data-theme="light"] .board-table tbody tr.focus.medal-gold,
+.rb-root[data-theme="light"] .focus-rail.medal-gold {
+  --rb-focus-accent: var(--rb-gold);
+  --rb-focus-arrow: #f2c14e;
+  --rb-focus-rail-line: rgba(242, 193, 78, .38);
+  --rb-focus-rail-edge: rgba(242, 193, 78, .26);
+}
+.rb-root[data-theme="light"] .board-table tbody tr.focus.medal-silver,
+.rb-root[data-theme="light"] .focus-rail.medal-silver {
+  --rb-focus-accent: var(--rb-silver);
+  --rb-focus-arrow: #cbd5e1;
+  --rb-focus-rail-line: rgba(203, 213, 225, .38);
+  --rb-focus-rail-edge: rgba(203, 213, 225, .26);
+}
+.rb-root[data-theme="light"] .board-table tbody tr.focus.medal-bronze,
+.rb-root[data-theme="light"] .focus-rail.medal-bronze {
+  --rb-focus-accent: var(--rb-bronze);
+  --rb-focus-arrow: #e09a67;
+  --rb-focus-rail-line: rgba(224, 154, 103, .38);
+  --rb-focus-rail-edge: rgba(224, 154, 103, .26);
+}
+
+/* 主色高亮焦点模式（蓝底）上的奖牌色对比度 */
+.rb-root.focus-accent .board-table tbody tr.focus.medal-gold,
+.rb-root.focus-accent .focus-rail.medal-gold,
+.rb-root[data-theme="light"].focus-accent .board-table tbody tr.focus.medal-gold,
+.rb-root[data-theme="light"].focus-accent .focus-rail.medal-gold {
+  --rb-focus-accent: #f2c14e;
+  --rb-focus-arrow: #fde08d;
+  --rb-focus-rail-line: rgba(242, 193, 78, .44);
+  --rb-focus-rail-edge: rgba(242, 193, 78, .30);
+}
+.rb-root.focus-accent .board-table tbody tr.focus.medal-silver,
+.rb-root.focus-accent .focus-rail.medal-silver,
+.rb-root[data-theme="light"].focus-accent .board-table tbody tr.focus.medal-silver,
+.rb-root[data-theme="light"].focus-accent .focus-rail.medal-silver {
+  --rb-focus-accent: #cbd5e1;
+  --rb-focus-arrow: #e2e8f0;
+  --rb-focus-rail-line: rgba(203, 213, 225, .44);
+  --rb-focus-rail-edge: rgba(203, 213, 225, .30);
+}
+.rb-root.focus-accent .board-table tbody tr.focus.medal-bronze,
+.rb-root.focus-accent .focus-rail.medal-bronze,
+.rb-root[data-theme="light"].focus-accent .board-table tbody tr.focus.medal-bronze,
+.rb-root[data-theme="light"].focus-accent .focus-rail.medal-bronze {
+  --rb-focus-accent: #e09a67;
+  --rb-focus-arrow: #f0b384;
+  --rb-focus-rail-line: rgba(224, 154, 103, .44);
+  --rb-focus-rail-edge: rgba(224, 154, 103, .30);
+}
 
 .rb-root .rank-cell { text-align: left !important; padding-left: 14px !important; }
 .rb-root .rank-num { font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; color: var(--rb-rank-num); }
@@ -473,12 +546,12 @@
 }
 .rb-root .pcell.flash-ac, .rb-root .pcell.flash-wa { z-index: 2; }
 
-/* 焦点行蓝边滑轨 & 光扫 */
+/* 焦点行自适应滑轨 & 光扫 */
 .rb-root .focus-rail {
   position: absolute; top: 0; left: 0; right: 0; z-index: 4; pointer-events: none;
   box-shadow: inset 4px 0 0 var(--rb-focus-accent), inset 0 1px 0 var(--rb-focus-rail-line), inset 0 -1px 0 var(--rb-focus-rail-edge);
   will-change: transform;
-  transition: transform var(--rb-focus-t, .26s) cubic-bezier(.22, 1, .36, 1), opacity .18s ease;
+  transition: transform var(--rb-focus-t, .26s) cubic-bezier(.22, 1, .36, 1), opacity .18s ease, box-shadow .18s ease;
 }
 .rb-root .focus-rail.snap { transition: none; }
 .rb-root .focus-sweep {
