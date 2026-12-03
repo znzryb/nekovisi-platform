@@ -44,9 +44,13 @@
   --rb-focus-num: #131b26;
   --rb-focus-cell-bg: #c6cfdc;
   --rb-focus-cell-fg: #7d8898;
-  --rb-focus-shadow: inset 5px 0 0 var(--rb-gold);
+  --rb-focus-accent: #2f5bff;
+  --rb-focus-rail-line: rgba(47, 91, 255, .36);
+  --rb-focus-rail-edge: rgba(47, 91, 255, .24);
+  --rb-focus-shadow: inset 5px 0 0 var(--rb-focus-accent);
   --rb-focus-solved: #0f6b3d;
-  --rb-focus-arrow: #b8860b;
+  --rb-focus-arrow: var(--rb-focus-accent);
+  --rb-blue-line: rgba(91, 141, 255, .45);
 
   --rb-select-ring: #ffffff;
   --rb-select-glow: rgba(255, 255, 255, .95);
@@ -157,9 +161,13 @@
   --rb-focus-num: #dbe4f2;
   --rb-focus-cell-bg: #33405a;
   --rb-focus-cell-fg: #8fa0bd;
-  --rb-focus-shadow: inset 5px 0 0 var(--rb-gold);
+  --rb-focus-accent: #60a5fa;
+  --rb-focus-rail-line: rgba(96, 165, 250, .45);
+  --rb-focus-rail-edge: rgba(96, 165, 250, .30);
+  --rb-focus-shadow: inset 5px 0 0 var(--rb-focus-accent);
   --rb-focus-solved: #7ee2b0;
-  --rb-focus-arrow: #f2c14e;
+  --rb-focus-arrow: var(--rb-focus-accent);
+  --rb-blue-line: rgba(47, 91, 255, .40);
 
   --rb-select-ring: #16203a;
   --rb-select-glow: rgba(22, 32, 58, .55);
@@ -292,7 +300,8 @@
 }
 .rb-root .rb-result.ac { color: var(--rb-ac-text); font-weight: 700; font-size: 14px; }
 .rb-root .rb-result.wa { color: var(--rb-wa-text); }
-.rb-root .rb-rank { font-size: 12px; font-weight: 700; color: var(--rb-gold); white-space: nowrap; min-width: 130px; text-align: right; }
+.rb-root .rb-rank { font-size: 12px; font-weight: 700; color: var(--rb-blue); white-space: nowrap; min-width: 130px; text-align: right; }
+.rb-root .reveal-bar.ceremony .rb-rank { color: var(--rb-gold); }
 
 /* ---------------- 榜单 ---------------- */
 .rb-root .stage { flex: 1; min-height: 0; padding: 8px 18px 2px; position: relative; }
@@ -351,7 +360,7 @@
 .rb-root .board-table tbody tr.rising:nth-child(even) {
   position: relative; z-index: 5;
   background: var(--rb-head);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, .42), 0 0 0 1px var(--rb-gold-line);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .42), 0 0 0 1px var(--rb-blue-line);
 }
 .rb-root .board-table tbody tr.starred.rising { opacity: 1; }
 .rb-root .board-table tbody tr.focus .rank-num { color: var(--rb-focus-rank); }
@@ -366,11 +375,17 @@
 .rb-root .board-table tbody tr.starred.focus { opacity: 1; }
 
 /* 焦点样式二：主色高亮 */
+.rb-root.focus-accent {
+  --rb-focus-accent: #93c5fd;
+  --rb-focus-rail-line: rgba(147, 197, 253, .55);
+  --rb-focus-rail-edge: rgba(147, 197, 253, .36);
+  --rb-focus-arrow: #bfdbfe;
+}
 .rb-root.focus-accent .board-table tbody tr.focus,
 .rb-root.focus-accent .board-table tbody tr.focus:nth-child(odd),
 .rb-root.focus-accent .board-table tbody tr.focus:nth-child(even) {
   background: var(--rb-accent-focus-bg); color: var(--rb-accent-focus-fg);
-  box-shadow: inset 5px 0 0 var(--rb-gold);
+  box-shadow: inset 5px 0 0 var(--rb-focus-accent);
 }
 .rb-root.focus-accent .board-table tbody tr.focus .rank-num,
 .rb-root.focus-accent .board-table tbody tr.focus .team-name,
@@ -458,10 +473,10 @@
 }
 .rb-root .pcell.flash-ac, .rb-root .pcell.flash-wa { z-index: 2; }
 
-/* 焦点行金边滑轨 & 光扫 */
+/* 焦点行蓝边滑轨 & 光扫 */
 .rb-root .focus-rail {
   position: absolute; top: 0; left: 0; right: 0; z-index: 4; pointer-events: none;
-  box-shadow: inset 4px 0 0 var(--rb-gold), inset 0 1px 0 rgba(242, 193, 78, .34), inset 0 -1px 0 rgba(242, 193, 78, .26);
+  box-shadow: inset 4px 0 0 var(--rb-focus-accent), inset 0 1px 0 var(--rb-focus-rail-line), inset 0 -1px 0 var(--rb-focus-rail-edge);
   will-change: transform;
   transition: transform var(--rb-focus-t, .26s) cubic-bezier(.22, 1, .36, 1), opacity .18s ease;
 }
