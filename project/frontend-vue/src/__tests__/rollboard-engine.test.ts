@@ -196,6 +196,72 @@ describe('RollBoard 滚榜引擎核心逻辑', () => {
     ])
   })
 
+  it('存在 meta.medalConfig 时全程按实时排名与分组规则一律显示奖牌色带，不再因待揭晓而断层', () => {
+    const data = makeBaseData({
+      teams: [
+        { id: 'T1', name: '甲队', org: 'A校', group: '正式组', starred: false, hidden: false },
+        { id: 'T2', name: '乙队', org: 'A校', group: '正式组', starred: false, hidden: false },
+        { id: 'T3', name: '丙队', org: 'B校', group: '新生组', starred: false, hidden: false },
+        { id: 'T4', name: '丁队', org: 'B校', group: '新生组', starred: false, hidden: false },
+      ],
+      frozen: {
+        T1: { A: { attempts: 0, nonPenalty: 0, lastFailVerdict: '', pending: 0, solved: true, solveSec: 600, firstBlood: true } },
+        T2: { A: { attempts: 0, nonPenalty: 0, lastFailVerdict: '', pending: 0, solved: true, solveSec: 1200, firstBlood: false } },
+        T3: { A: { attempts: 0, nonPenalty: 0, lastFailVerdict: '', pending: 0, solved: true, solveSec: 1800, firstBlood: false } },
+        T4: {},
+      },
+      submissions: [
+        // T2 有待揭晓的 B 题 AC（翻盘超 T1 拿金，T1 变银）
+        { id: 's1', teamId: 'T2', problemId: 'B', timeSec: 15000, verdict: 'AC', penalty: true },
+        // T4 封榜时 0 解，封榜后过 A 题（揭晓前不应剧透奖牌）
+        { id: 's2', teamId: 'T4', problemId: 'A', timeSec: 15600, verdict: 'AC', penalty: true },
+      ],
+      meta: {
+        id: 'live-policy',
+        title: '实时分组赛',
+        subtitle: '',
+        sourceType: 'nekovisi',
+        sourceName: 'ContestHelper',
+        contestId: '3',
+        startTime: '',
+        endTime: '',
+        freezeTime: '',
+        durationSec: 18000,
+        freezeSec: 14400,
+        freezeEnabled: true,
+        penaltyMin: 20,
+        medals: { gold: 2, silver: 2, bronze: 0 },
+        groups: ['正式组', '新生组'],
+        medalConfig: {
+          mode: 'count',
+          gold: 1,
+          silver: 1,
+          bronze: 0,
+          groups: {
+            正式组: { gold: 1, silver: 1, bronze: 0 },
+            新生组: { gold: 1, silver: 1, bronze: 0 },
+          },
+        },
+        medalsByTeam: { T2: 'gold', T1: 'silver', T3: 'gold', T4: 'silver' },
+        awardPolicyVersion: 2,
+      },
+    })
+
+    const built = buildSteps(data, { giveAwards: true })
+
+    // 封榜初始时：T2 虽有 pending 但已解题排正式组第 2，实时显示 silver；T1 实时 gold；T3 实时 gold；T4 为 0 解无奖牌
+    expect(built.initialFrame.ranks.find((r) => r.teamId === 'T1')?.medal).toBe('gold')
+    expect(built.initialFrame.ranks.find((r) => r.teamId === 'T2')?.medal).toBe('silver')
+    expect(built.initialFrame.ranks.find((r) => r.teamId === 'T3')?.medal).toBe('gold')
+    expect(built.initialFrame.ranks.find((r) => r.teamId === 'T4')?.medal).toBe('')
+
+    // 终榜后：T2 翻盘拿金，T1 变银，T3 金，T4 银，与后端 MedalPolicy 完全一致
+    expect(built.finalRanks.find((r) => r.teamId === 'T2')?.medal).toBe('gold')
+    expect(built.finalRanks.find((r) => r.teamId === 'T1')?.medal).toBe('silver')
+    expect(built.finalRanks.find((r) => r.teamId === 'T3')?.medal).toBe('gold')
+    expect(built.finalRanks.find((r) => r.teamId === 'T4')?.medal).toBe('silver')
+  })
+
   it('逐条提交（submission）模式与 O(1) snapshotAt 跳转和终榜完全一致', () => {
     const data = makeBaseData()
     const byProb = buildSteps(data, { stepMode: 'problem' })

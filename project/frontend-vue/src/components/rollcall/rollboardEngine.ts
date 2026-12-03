@@ -171,7 +171,63 @@ function firstPendingProblem(
   return null
 }
 
-/** 计算当前榜单排名。若存在后端 MedalPolicy 产出的 meta.medalsByTeam，则按其权威分配奖项（且不剧透仍在待揭晓的队伍）。 */
+const MEDAL_KEYS = ['gold', 'silver', 'bronze'] as const
+const MEDAL_FALLBACK: Record<(typeof MEDAL_KEYS)[number], number> = {
+  gold: 10,
+  silver: 20,
+  bronze: 30,
+}
+
+/**
+ * 1:1 对齐后端 MedalPolicy.calculate，按当前实时榜单与 meta.medalConfig 计算每行奖牌。
+ * 让所有处于奖牌区的队伍全程一律显示对应颜色，不再因仍有 pending 提交而出现左条断层，
+ * 且基于当前已揭晓成绩计算，不提前剧透未揭晓的翻盘结果。
+ */
+function applyMedalPolicy(rows: RollboardRankRow[], policy: Record<string, unknown>) {
+  const percent = policy.mode !== 'count'
+  const rawGroups = policy.groups
+  const groups: Record<string, Record<string, unknown>> =
+    rawGroups && typeof rawGroups === 'object' && !Array.isArray(rawGroups)
+      ? (rawGroups as Record<string, Record<string, unknown>>)
+      : {}
+  const hasGroups = Object.keys(groups).length > 0
+
+  const buckets = new Map<string, number[]>()
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i]
+    r.medal = ''
+    if (r.rank == null || r.rank <= 0 || r.solved <= 0) continue
+    const grp = r.group || ''
+    if (hasGroups && !Object.prototype.hasOwnProperty.call(groups, grp)) continue
+    const key = hasGroups ? grp : ''
+    let list = buckets.get(key)
+    if (!list) {
+      list = []
+      buckets.set(key, list)
+    }
+    list.push(i)
+  }
+
+  for (const [key, indices] of buckets) {
+    indices.sort((a, b) => (rows[a].rank ?? 0) - (rows[b].rank ?? 0))
+    const rawLocal = hasGroups ? groups[key] : undefined
+    const local: Record<string, unknown> =
+      rawLocal && typeof rawLocal === 'object' && !Array.isArray(rawLocal) ? rawLocal : {}
+    let position = 0
+    for (const medal of MEDAL_KEYS) {
+      const fb = MEDAL_FALLBACK[medal]
+      const quota = Math.trunc(num(local[medal], num(policy[medal], fb)))
+      let count = percent ? Math.ceil((indices.length * quota) / 100) : quota
+      const maxCap = Math.trunc(num(local[`${medal}_max`], 0))
+      if (maxCap > 0) count = Math.min(count, maxCap)
+      for (let n = 0; n < Math.max(0, count) && position < indices.length; n++) {
+        rows[indices[position++]].medal = medal
+      }
+    }
+  }
+}
+
+/** 计算当前榜单排名与奖牌。存在 meta.medalConfig 时按实时排名与 MedalPolicy 一律计算显示；否则回退 medalsByTeam / meta.medals。 */
 export function rankTeams(
   data: RollboardData,
   state: BoardState,
@@ -180,6 +236,11 @@ export function rankTeams(
   const opts = options || {}
   const includeStarred = opts.includeStarred !== false
   const penaltyPerWrong = num(data.meta?.penaltyMin, 20)
+  const rawMedalConfig = data.meta?.medalConfig
+  const medalConfig = rawMedalConfig && typeof rawMedalConfig === 'object' && !Array.isArray(rawMedalConfig)
+    && Object.keys(rawMedalConfig).length > 0
+    ? rawMedalConfig
+    : null
   const medalsByTeam = data.meta?.medalsByTeam
 
   const rows: RollboardRankRow[] = data.teams.map((t) => {
@@ -234,19 +295,24 @@ export function rankTeams(
     official += 1
     r.officialIndex = official
     r.rank = official
-    if (medalsByTeam) {
-      // 使用平台 MedalPolicy 权威结果：未揭晓完毕时不提前剧透最终奖牌
-      if (r.solved > 0 && !hasPending(state, r.teamId, data.problems)) {
-        const assigned = medalsByTeam[r.teamId]
-        r.medal = (assigned === 'gold' || assigned === 'silver' || assigned === 'bronze') ? assigned : ''
+    if (!medalConfig) {
+      if (medalsByTeam) {
+        // 仅有 medalsByTeam 而无 medalConfig 时（兼容旧数据）：未揭晓完毕时不提前剧透最终奖牌
+        if (r.solved > 0 && !hasPending(state, r.teamId, data.problems)) {
+          const assigned = medalsByTeam[r.teamId]
+          r.medal = (assigned === 'gold' || assigned === 'silver' || assigned === 'bronze') ? assigned : ''
+        } else {
+          r.medal = ''
+        }
       } else {
-        r.medal = ''
+        r.medal = official <= gold ? 'gold'
+          : official <= gold + silver ? 'silver'
+            : official <= gold + silver + bronze ? 'bronze' : ''
       }
-    } else {
-      r.medal = official <= gold ? 'gold'
-        : official <= gold + silver ? 'silver'
-          : official <= gold + silver + bronze ? 'bronze' : ''
     }
+  }
+  if (medalConfig) {
+    applyMedalPolicy(rows, medalConfig)
   }
   return rows
 }
