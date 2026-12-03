@@ -2,58 +2,95 @@
 /**
  * RollBoard 滚榜控制台（/rollcall）。
  *
- * - 选择 4 个离线快照槽位之一，点「开始滚榜」在新标签页打开 RollBoard 大屏（/rc-play）
- * - 通过 BroadcastChannel 实时遥控播放台（步进、自动播放、速度档位、跳到揭晓/荣誉/终榜、纯净模式、揭晓粒度、荣誉播报）
- * - 支持在控制台窗口聚焦时直接按键操作播放台
+ * - 8 个离线持久化槽位（支持从 DOMjudge 已有比赛直接拉取、从本地比赛榜单存入、或上传/导出 .rboard.json）
+ * - 后台常驻静默自动更新（失败零弹窗、永不自动关停、保留最后一份成功离线快照）
+ * - 支持离线调整分组角色/合并算奖组/奖牌配额/封榜时长并秒重算
+ * - 通过 BroadcastChannel 实时遥控全屏播放台（/rc-play）；后台更新绝不打断正在播放的大屏
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { toast } from 'vue-sonner'
+import {
+  Download,
+  FileUp,
+  Loader2,
+  Plus,
+  RefreshCw,
+  SlidersHorizontal,
+  Trash2,
+} from 'lucide-vue-next'
 
 import {
-  isPlaybackLive, playback, rollcallChannelAvailable, sendRollcallCommand,
+  isPlaybackLive,
+  playback,
+  rollcallChannelAvailable,
+  sendRollcallCommand,
 } from '@/composables/useRollcallChannel'
 import { usePersistentSetup, VALID_SPEED_MS } from '@/composables/rollcallSetupPersist'
 import type { RollboardCommandName, RollboardFocusStyle, RollboardStepMode } from '@/types/rollcall'
-import { listRollcallSlots, type RollcallSlotMeta } from '@/api/rollcall'
+import {
+  clearRollcallSlot,
+  exportRollcallSlotJsonUrl,
+  importRollcallSlotJson,
+  listRollcallSlots,
+  refreshRollcallSlot,
+  updateSlotAutoRefresh,
+  type RollcallSlotMeta,
+} from '@/api/rollcall'
+import OjDirectImportPanel from '@/components/rollcall/OjDirectImportPanel.vue'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 
+const route = useRoute()
+const router = useRouter()
+
 const slots = ref<RollcallSlotMeta[]>([])
-const dataSource = ref<'1' | '2' | '3' | '4'>('1')
+const dataSource = ref<string>('1')
 const contestId = ref<number | null>(null)
 const dataError = ref('')
 
-async function loadSlots() {
+// 面板展开状态：直连拉取 / 离线重算编辑
+const panelMode = ref<'closed' | 'pull' | 'edit'>('closed')
+const preselectOjConfigId = ref<number | null>(null)
+const preselectOjContestId = ref<string | null>(null)
+
+// 单槽操作态
+const refreshingSlot = ref<number | null>(null)
+const confirmingClearSlot = ref<number | null>(null)
+const jsonFileInput = ref<HTMLInputElement | null>(null)
+const jsonUploadTargetSlot = ref<number>(1)
+
+async function loadSlots(silent = false) {
   try {
     slots.value = await listRollcallSlots()
+    if (!silent) dataError.value = ''
   } catch (e) {
-    dataError.value = e instanceof Error ? e.message : String(e)
+    // 后台轮询完全静默，不弹通知也不覆盖已有状态
+    if (!silent) {
+      dataError.value = e instanceof Error ? e.message : String(e)
+    }
   }
 }
 
+const selectedSlotNum = computed(() => Number(dataSource.value) || 1)
+const selectedSlotMeta = computed<RollcallSlotMeta | null>(
+  () => slots.value.find((s) => s.slot === selectedSlotNum.value) ?? null,
+)
+
 const sourceHasFreeze = computed<boolean | null>(() => {
-  const s = slots.value[Number(dataSource.value) - 1]
+  const s = selectedSlotMeta.value
   if (!s?.occupied) return null
   return s.freeze_enabled
 })
 
-interface SourceCard {
-  key: string
-  slot: number
-  title: string
-  subtitle: string
-  meta: RollcallSlotMeta
-  disabled: boolean
-  badge: string | null
-  stats: { label: string; value: string }[]
-  note: string | null
-}
-
-function relativeTime(iso: string | null): string {
+function relativeTime(iso: string | null | undefined): string {
   if (!iso) return ''
   const then = new Date(iso).getTime()
   if (Number.isNaN(then)) return ''
-  const mins = Math.floor((Date.now() - then) / 60000)
-  if (mins < 1) return '刚刚'
+  const secs = Math.floor((Date.now() - then) / 1000)
+  if (secs < 10) return '刚刚'
+  if (secs < 60) return `${secs} 秒前`
+  const mins = Math.floor(secs / 60)
   if (mins < 60) return `${mins} 分钟前`
   const hours = Math.floor(mins / 60)
   if (hours < 24) return `${hours} 小时前`
@@ -61,40 +98,18 @@ function relativeTime(iso: string | null): string {
   return days < 30 ? `${days} 天前` : new Date(iso).toLocaleDateString('zh-CN')
 }
 
-const occupiedCount = computed(() => slots.value.filter((s) => s.occupied).length)
-
-const sourceCards = computed<SourceCard[]>(() =>
-  slots.value.map((s) => {
-    const occupied = !!s.occupied
-    return {
-      key: String(s.slot),
-      slot: s.slot,
-      title: `槽位 ${s.slot}`,
-      subtitle: occupied ? (s.contest_name ?? '（无标题）') : '空槽位',
-      meta: s,
-      disabled: !occupied,
-      badge: occupied && s.freeze_enabled ? '有封榜' : null,
-      stats: occupied
-        ? [
-            { label: '队伍', value: String(s.team_count) },
-            { label: '题目', value: String(s.problem_count) },
-            { label: '待揭晓提交', value: String(s.pending_count) },
-          ]
-        : [],
-      note: occupied
-        ? (s.saved_at ? `存入于 ${relativeTime(s.saved_at)}` : null)
-        : '在比赛详情 → 榜单 存入',
-    }
-  }),
-)
-
-function pickSource(key: string) {
-  const s = slots.value[Number(key) - 1]
-  if (!s?.occupied) return
-  dataSource.value = key as typeof dataSource.value
+function sourceTypeLabel(s: RollcallSlotMeta): string {
+  if (s.source_type === 'oj_direct') return 'OJ 直连'
+  if (s.source_type === 'json_import') return '离线 JSON'
+  return '比赛快照'
 }
 
-onMounted(() => { void loadSlots() })
+const occupiedCount = computed(() => slots.value.filter((s) => s.occupied).length)
+
+function pickSource(slotNum: number) {
+  dataSource.value = String(slotNum)
+  confirmingClearSlot.value = null
+}
 
 const settings = ref({
   giveAwards: true,
@@ -114,7 +129,7 @@ usePersistentSetup(
     ...settings.value,
   }),
   (s) => {
-    dataSource.value = s.dataSource as typeof dataSource.value
+    dataSource.value = s.dataSource
     contestId.value = s.contestId
     settings.value.giveAwards = s.giveAwards
     settings.value.stepMode = s.stepMode
@@ -136,6 +151,13 @@ const SPEED_OPTIONS = [
   { ms: 60, label: '极速' },
 ]
 
+const INTERVAL_OPTIONS = [
+  { sec: 15, label: '15秒' },
+  { sec: 30, label: '30秒' },
+  { sec: 60, label: '60秒' },
+  { sec: 300, label: '5分钟' },
+]
+
 const speedLabel = computed(() => SPEED_OPTIONS.find((o) => o.ms === settings.value.speedMs)?.label ?? '1×')
 
 const step = ref(0)
@@ -149,13 +171,18 @@ function send(name: RollboardCommandName, payload?: string) {
 const live = computed(() => isPlaybackLive())
 const pb = computed(() => playback.value)
 
-const canStart = computed(() => {
-  const s = slots.value[Number(dataSource.value) - 1]
-  return !!s?.occupied
+/** 当前播放大屏正在播放的槽位是否已有更新版本的离线快照（后台刷新静默落盘，不自动打断大屏） */
+const liveSlotHasNewerData = computed(() => {
+  if (!live.value || !pb.value?.slot) return null
+  const s = slots.value.find((x) => x.slot === pb.value?.slot)
+  if (!s?.occupied || s.data_revision == null || pb.value.dataRevision == null) return null
+  return s.data_revision > pb.value.dataRevision ? s : null
 })
 
+const canStart = computed(() => !!selectedSlotMeta.value?.occupied)
+
 watch([dataSource, slots], ([ds, list]) => {
-  const s = list[Number(ds) - 1]
+  const s = list.find((x) => String(x.slot) === ds)
   if (s?.occupied && s.contest_id != null) {
     contestId.value = s.contest_id
   }
@@ -163,11 +190,11 @@ watch([dataSource, slots], ([ds, list]) => {
 
 function openPlayer() {
   if (!canStart.value) {
-    dataError.value = `槽位 ${dataSource.value} 是空的，请换一个槽位`
+    dataError.value = `槽位 ${dataSource.value} 是空的，请先拉取比赛或导入 JSON`
     return
   }
   dataError.value = ''
-  const effContest = contestId.value ?? slots.value[Number(dataSource.value) - 1]?.contest_id ?? null
+  const effContest = contestId.value ?? selectedSlotMeta.value?.contest_id ?? null
   const q = new URLSearchParams({
     contest: effContest != null ? String(effContest) : '',
     slot: dataSource.value,
@@ -178,6 +205,90 @@ function openPlayer() {
     speedMs: String(settings.value.speedMs),
   })
   window.open(`/rc-play?${q}`, 'nekovisi-rollcall', 'noopener,width=1920,height=1080')
+}
+
+async function handleManualRefresh(slotNum: number) {
+  refreshingSlot.value = slotNum
+  try {
+    const res = await refreshRollcallSlot(slotNum)
+    await loadSlots(true)
+    const pendingNote = (res.pending_judgements ?? 0) > 0
+      ? `（另有 ${res.pending_judgements} 条未判提交）` : ''
+    toast.success(`槽位 ${slotNum} 已更新：${res.slot.team_count} 队 / ${res.pending_count} 步待揭晓${pendingNote}`)
+  } catch (e) {
+    await loadSlots(true)
+    toast.error(e instanceof Error ? e.message : `刷新槽位 ${slotNum} 失败（已保留原有离线快照）`)
+  } finally {
+    refreshingSlot.value = null
+  }
+}
+
+async function handleToggleAutoRefresh(slotNum: number, enabled: boolean, intervalSec?: number) {
+  try {
+    await updateSlotAutoRefresh(slotNum, enabled, intervalSec)
+    await loadSlots(true)
+  } catch (e) {
+    toast.error(e instanceof Error ? e.message : '更新自动刷新设置失败')
+  }
+}
+
+async function handleClearSlot(slotNum: number) {
+  if (confirmingClearSlot.value !== slotNum) {
+    confirmingClearSlot.value = slotNum
+    return
+  }
+  confirmingClearSlot.value = null
+  try {
+    await clearRollcallSlot(slotNum)
+    if (panelMode.value === 'edit' && selectedSlotNum.value === slotNum) {
+      panelMode.value = 'closed'
+    }
+    await loadSlots(true)
+    toast.success(`槽位 ${slotNum} 已清空`)
+  } catch (e) {
+    toast.error(e instanceof Error ? e.message : '清空槽位失败')
+  }
+}
+
+function triggerImportJson(slotNum: number) {
+  jsonUploadTargetSlot.value = slotNum
+  jsonFileInput.value?.click()
+}
+
+async function onJsonFileChange(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    const text = await file.text()
+    const parsed = JSON.parse(text) as Record<string, unknown>
+    const target = jsonUploadTargetSlot.value
+    const fallbackTitle = file.name.replace(/\.rboard\.json$/i, '').replace(/\.json$/i, '')
+    const res = await importRollcallSlotJson(target, parsed, true, undefined)
+    await loadSlots(true)
+    dataSource.value = String(res.slot.slot)
+    toast.success(`已导入到槽位 ${res.slot.slot}：${res.slot.contest_name || fallbackTitle}（${res.slot.team_count} 队）`)
+  } catch (e) {
+    toast.error(e instanceof Error ? `导入 JSON 失败：${e.message}` : '导入 JSON 失败，请检查文件格式')
+  }
+}
+
+function handlePanelSaved(slotNum: number) {
+  panelMode.value = 'closed'
+  dataSource.value = String(slotNum)
+  void loadSlots(true)
+}
+
+function openPullPanel() {
+  preselectOjConfigId.value = null
+  preselectOjContestId.value = null
+  panelMode.value = panelMode.value === 'pull' ? 'closed' : 'pull'
+}
+
+function openOfflineEditPanel() {
+  if (!selectedSlotMeta.value?.has_raw_feed) return
+  panelMode.value = panelMode.value === 'edit' ? 'closed' : 'edit'
 }
 
 function setSpeedMs(ms: number) {
@@ -209,8 +320,30 @@ function onKey(e: KeyboardEvent) {
   else if (k === 'c' || k === 'C') send('jumpCeremonyNext')
 }
 
-onMounted(() => window.addEventListener('keydown', onKey))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+let slotPollTimer: ReturnType<typeof setInterval> | null = null
+
+onMounted(() => {
+  void loadSlots()
+  window.addEventListener('keydown', onKey)
+
+  // 从 OJ 概览页跳转过来时自动打开直连拉取面板并预选比赛
+  const qOj = Number(route.query.ojConfigId)
+  const qCid = typeof route.query.ojContestId === 'string' ? route.query.ojContestId : ''
+  if (qOj > 0 && qCid) {
+    preselectOjConfigId.value = qOj
+    preselectOjContestId.value = qCid
+    panelMode.value = 'pull'
+    void router.replace({ path: '/rollcall' })
+  }
+
+  // 每 8 秒静默刷新槽位状态（完全不弹窗、不报错，仅更新时间戳与 data_revision）
+  slotPollTimer = setInterval(() => { void loadSlots(true) }, 8000)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  if (slotPollTimer) clearInterval(slotPollTimer)
+})
 
 watch(pb, (s) => {
   if (!s) return
@@ -229,25 +362,37 @@ watch(pb, (s) => {
 
 <template>
   <div class="space-y-5 p-1">
-    <header class="flex items-start justify-between gap-4">
+    <input
+      ref="jsonFileInput"
+      type="file"
+      accept=".json,.rboard.json,application/json"
+      class="hidden"
+      @change="onJsonFileChange"
+    />
+
+    <header class="flex flex-wrap items-start justify-between gap-4">
       <div>
         <h1 class="text-lg font-semibold">滚榜控制台（RollBoard）</h1>
         <p class="mt-1 text-sm text-muted-foreground">
-          选择比赛快照后点「开始滚榜」在新标签页打开大屏。本页遥控与设置改动会即时同步至播放台。
+          支持直接拉取 DOMjudge 已有比赛、8 槽位离线保存与静默自动更新。选好槽位后点「开始滚榜」在新窗口打开全屏大屏。
         </p>
       </div>
-      <div class="flex shrink-0 items-center gap-2">
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
         <span
           class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium"
           :class="live ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
                         : 'bg-muted text-muted-foreground'"
         >
           <span class="size-1.5 rounded-full" :class="live ? 'bg-emerald-500' : 'bg-muted-foreground/50'" />
-          {{ live ? '播放台已连接' : '播放台未打开' }}
+          {{ live ? `播放台已连接${pb?.slot ? `（槽位 ${pb.slot}）` : ''}` : '播放台未打开' }}
         </span>
+        <Button variant="outline" size="sm" @click="openPullPanel">
+          <Plus class="mr-1.5 size-3.5" />
+          从 DOMjudge 拉取比赛
+        </Button>
         <Button
           :disabled="!canStart"
-          :title="canStart ? '' : '所选槽位是空的，请先在比赛详情的榜单页存入快照'"
+          :title="canStart ? '' : '所选槽位是空的，请先从 DOMjudge 拉取比赛或导入 JSON'"
           @click="openPlayer"
         >
           开始滚榜
@@ -262,90 +407,250 @@ watch(pb, (s) => {
       当前浏览器不支持 BroadcastChannel，设置改动无法自动同步到播放台，请直接在播放台操作。
     </p>
 
-    <!-- 滚榜数据源 -->
-    <section class="rounded-lg border p-4">
-      <h2 class="mb-1 text-sm font-semibold">播放哪份数据</h2>
-      <p class="mb-3 text-xs text-muted-foreground">
-        点卡片选中快照槽位。拉取与存入快照在
-        <RouterLink to="/contests" class="underline underline-offset-2 hover:text-foreground">
-          比赛管理
-        </RouterLink>
-        → 比赛详情 → 榜单（支持已归档比赛离线回放）。
-      </p>
+    <!-- 后台拉到新数据时的温和提示：绝不打断大屏，由操作员手动决定是否应用 -->
+    <div
+      v-if="liveSlotHasNewerData"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/40 bg-primary/10 px-3 py-2 text-xs"
+    >
+      <span>
+        槽位 {{ liveSlotHasNewerData.slot }}（{{ liveSlotHasNewerData.contest_name }}）后台已静默同步到更新的离线快照（{{ relativeTime(liveSlotHasNewerData.last_success_at || liveSlotHasNewerData.saved_at) }}），当前正在播放的大屏未被中断。
+      </span>
+      <Button
+        size="sm"
+        variant="secondary"
+        class="h-7 text-xs"
+        @click="send('reloadSlot', String(liveSlotHasNewerData.slot))"
+      >
+        应用新数据到大屏
+      </Button>
+    </div>
+
+    <!-- DOMjudge 直连拉取 / 离线重算规则面板 -->
+    <OjDirectImportPanel
+      v-if="panelMode !== 'closed'"
+      :slots="slots"
+      :selected-slot="selectedSlotNum"
+      :initial-oj-config-id="preselectOjConfigId"
+      :initial-oj-contest-id="preselectOjContestId"
+      :editing-slot-meta="panelMode === 'edit' ? selectedSlotMeta : null"
+      @saved="handlePanelSaved"
+      @close="panelMode = 'closed'"
+    />
+
+    <!-- 8 槽位离线快照 -->
+    <section class="rounded-lg border p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold">离线快照槽位（共 8 槽）</h2>
+          <p class="text-xs text-muted-foreground">
+            所有槽位均保存在本地磁盘，现场断网可直接离线滚榜；也可在
+            <RouterLink to="/accounts" class="underline underline-offset-2 hover:text-foreground">OJ 概览</RouterLink>
+            或
+            <RouterLink to="/contests" class="underline underline-offset-2 hover:text-foreground">比赛管理</RouterLink>
+            中导入。
+          </p>
+        </div>
+        <Button variant="ghost" size="sm" class="h-7 text-xs" @click="loadSlots(false)">
+          <RefreshCw class="mr-1 size-3" />刷新槽位
+        </Button>
+      </div>
 
       <div
         role="radiogroup"
-        aria-label="滚榜数据源"
+        aria-label="滚榜离线快照槽位"
         class="grid auto-rows-fr grid-cols-2 gap-2.5 lg:grid-cols-4"
       >
         <button
-          v-for="c in sourceCards"
-          :key="c.key"
+          v-for="s in slots"
+          :key="s.slot"
           type="button"
           role="radio"
-          :aria-checked="dataSource === c.key"
-          :aria-disabled="c.disabled || undefined"
-          :disabled="c.disabled"
-          class="flex flex-col items-start gap-1.5 rounded-lg border p-3 text-left transition-[transform,box-shadow,border-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          :aria-checked="dataSource === String(s.slot)"
+          class="flex flex-col items-start gap-1.5 rounded-lg border p-3 text-left transition-[transform,box-shadow,border-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer hover:-translate-y-px hover:shadow-md"
           :class="[
-            c.disabled
-              ? 'cursor-not-allowed border-dashed opacity-55'
-              : 'cursor-pointer hover:-translate-y-px hover:shadow-md',
-            dataSource === c.key
+            !s.occupied ? 'border-dashed opacity-75 hover:opacity-100' : '',
+            dataSource === String(s.slot)
               ? 'border-primary bg-primary-muted shadow-sm'
               : 'border-border bg-card hover:border-primary/50',
           ]"
-          @click="pickSource(c.key)"
+          @click="pickSource(s.slot)"
         >
           <span class="flex w-full items-center gap-1.5">
             <span
-              v-if="dataSource === c.key"
+              v-if="dataSource === String(s.slot)"
               class="inline-flex items-center gap-1 text-[10px] font-medium text-primary"
             >
-              <span aria-hidden="true">●</span>使用中
+              <span aria-hidden="true">●</span>选中
             </span>
-            <span class="text-sm font-semibold">{{ c.title }}</span>
+            <span class="text-sm font-semibold">槽位 {{ s.slot }}</span>
             <span
-              v-if="c.badge"
+              v-if="s.occupied && s.freeze_enabled"
               class="ml-auto rounded-full bg-success-muted px-1.5 py-0.5 text-[10px] font-medium text-success"
             >
-              {{ c.badge }}
+              封榜{{ s.freeze_minutes ? ` ${s.freeze_minutes}m` : '' }}
+            </span>
+            <span
+              v-else-if="s.occupied"
+              class="ml-auto rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
+            >
+              无封榜
             </span>
           </span>
 
           <span
-            class="line-clamp-2 w-full text-xs text-foreground/80"
-            :class="{ 'italic text-muted-foreground': c.disabled }"
-          >{{ c.subtitle }}</span>
+            class="line-clamp-2 w-full text-xs"
+            :class="s.occupied ? 'text-foreground/90 font-medium' : 'italic text-muted-foreground'"
+          >
+            {{ s.occupied ? (s.contest_name || '（无标题）') : '空槽位（可拉取或导入 JSON）' }}
+          </span>
 
-          <span v-if="c.stats.length" class="mt-auto flex flex-wrap gap-x-3 gap-y-1 pt-1">
+          <span v-if="s.occupied" class="mt-auto flex flex-wrap gap-x-2.5 gap-y-0.5 pt-1">
+            <span class="flex items-baseline gap-0.5 text-xs">
+              <b class="font-mono text-sm text-foreground">{{ s.team_count }}</b>
+              <span class="text-muted-foreground">队</span>
+            </span>
+            <span class="flex items-baseline gap-0.5 text-xs">
+              <b class="font-mono text-sm text-foreground">{{ s.problem_count }}</b>
+              <span class="text-muted-foreground">题</span>
+            </span>
+            <span class="flex items-baseline gap-0.5 text-xs">
+              <b class="font-mono text-sm text-foreground">{{ s.pending_count }}</b>
+              <span class="text-muted-foreground">待揭晓</span>
+            </span>
             <span
-              v-for="s in c.stats"
-              :key="s.label"
-              class="flex items-baseline gap-1 text-xs"
+              v-if="(s.pending_judgements ?? 0) > 0"
+              class="text-[11px] text-amber-600 dark:text-amber-400"
             >
-              <b class="font-mono text-sm text-foreground">{{ s.value }}</b>
-              <span class="text-muted-foreground">{{ s.label }}</span>
+              · {{ s.pending_judgements }} 未判
             </span>
           </span>
           <span v-else class="mt-auto" />
 
-          <span v-if="c.note" class="text-[11px] leading-tight text-muted-foreground">{{ c.note }}</span>
-          <span v-else class="text-[11px] leading-tight" aria-hidden="true">&nbsp;</span>
+          <span v-if="s.occupied" class="flex w-full items-center justify-between gap-1 text-[11px] leading-tight text-muted-foreground">
+            <span class="truncate">
+              {{ sourceTypeLabel(s) }} · {{ relativeTime(s.last_success_at || s.saved_at) }}
+            </span>
+            <!-- 静默自动更新状态点：绝不弹窗，仅角落极轻指示，悬停看上次尝试情况 -->
+            <span
+              v-if="s.auto_refresh_enabled"
+              class="inline-flex shrink-0 items-center gap-1"
+              :title="s.last_attempt_ok === false
+                ? `自动更新保持开启（每 ${s.auto_refresh_interval_sec ?? 30}s）。最近一次尝试失败（已保留旧快照）：${s.last_error || '网络异常'}`
+                : `后台自动更新运行中（每 ${s.auto_refresh_interval_sec ?? 30}s）`"
+            >
+              <span
+                class="size-1.5 rounded-full"
+                :class="s.last_attempt_ok === false ? 'bg-amber-500' : 'bg-emerald-500'"
+              />
+              <span>{{ s.auto_refresh_interval_sec ?? 30 }}s</span>
+            </span>
+          </span>
+          <span v-else class="text-[11px] leading-tight text-muted-foreground">
+            点上方拉取或下方导入 JSON
+          </span>
         </button>
+      </div>
+
+      <!-- 当前选中槽位操作条 -->
+      <div
+        v-if="selectedSlotMeta"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2"
+      >
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="font-semibold">槽位 {{ selectedSlotMeta.slot }}</span>
+          <template v-if="selectedSlotMeta.occupied && selectedSlotMeta.oj_config_id && selectedSlotMeta.oj_contest_id">
+            <span class="text-muted-foreground">
+              绑定：{{ selectedSlotMeta.oj_config_name || `OJ #${selectedSlotMeta.oj_config_id}` }} / {{ selectedSlotMeta.oj_contest_id }}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-7 px-2.5 text-xs"
+              :disabled="refreshingSlot === selectedSlotMeta.slot"
+              @click="handleManualRefresh(selectedSlotMeta.slot)"
+            >
+              <Loader2 v-if="refreshingSlot === selectedSlotMeta.slot" class="mr-1 size-3 animate-spin" />
+              <RefreshCw v-else class="mr-1 size-3" />
+              手动更新
+            </Button>
+
+            <label class="inline-flex items-center gap-1.5 pl-1">
+              <Checkbox
+                :model-value="!!selectedSlotMeta.auto_refresh_enabled"
+                @update:model-value="(v: any) => handleToggleAutoRefresh(selectedSlotMeta!.slot, !!v, selectedSlotMeta!.auto_refresh_interval_sec ?? 30)"
+              />
+              <span>自动更新</span>
+            </label>
+            <select
+              v-if="selectedSlotMeta.auto_refresh_enabled"
+              :value="selectedSlotMeta.auto_refresh_interval_sec ?? 30"
+              class="h-7 rounded border bg-background px-1.5 text-xs"
+              @change="(e) => handleToggleAutoRefresh(selectedSlotMeta!.slot, true, Number((e.target as HTMLSelectElement).value))"
+            >
+              <option v-for="opt in INTERVAL_OPTIONS" :key="opt.sec" :value="opt.sec">
+                每 {{ opt.label }}
+              </option>
+            </select>
+          </template>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5">
+          <Button
+            v-if="selectedSlotMeta.occupied && selectedSlotMeta.has_raw_feed"
+            variant="outline"
+            size="sm"
+            class="h-7 px-2.5 text-xs"
+            @click="openOfflineEditPanel"
+          >
+            <SlidersHorizontal class="mr-1 size-3" />
+            调分组 / 奖牌 / 封榜（离线）
+          </Button>
+
+          <Button
+            variant="outline"
+            size="sm"
+            class="h-7 px-2.5 text-xs"
+            @click="triggerImportJson(selectedSlotMeta.slot)"
+          >
+            <FileUp class="mr-1 size-3" />
+            导入 JSON
+          </Button>
+
+          <a
+            v-if="selectedSlotMeta.occupied"
+            :href="exportRollcallSlotJsonUrl(selectedSlotMeta.slot)"
+            download
+            class="inline-flex h-7 items-center gap-1 rounded-md border border-input bg-background px-2.5 text-xs font-medium hover:bg-accent hover:text-accent-foreground"
+          >
+            <Download class="size-3" />
+            导出 JSON
+          </a>
+
+          <Button
+            v-if="selectedSlotMeta.occupied"
+            variant="ghost"
+            size="sm"
+            class="h-7 px-2 text-xs"
+            :class="confirmingClearSlot === selectedSlotMeta.slot ? 'text-destructive' : 'text-muted-foreground'"
+            @click="handleClearSlot(selectedSlotMeta.slot)"
+          >
+            <Trash2 class="mr-1 size-3" />
+            {{ confirmingClearSlot === selectedSlotMeta.slot ? '确认清空' : '清空' }}
+          </Button>
+        </div>
       </div>
 
       <p
         v-if="sourceHasFreeze === false"
-        class="mt-2.5 text-xs text-amber-600 dark:text-amber-400"
+        class="text-xs text-amber-600 dark:text-amber-400"
       >
-        选中的这份数据没设封榜时长，滚榜只能扫榜、不会有揭晓步骤。
+        选中的槽位当前封榜时长为 0，滚榜只能扫榜、不会有揭晓步骤；如果是 OJ 直连槽位，点上方「调分组 / 奖牌 / 封榜（离线）」即可直接改成 60 分钟。
       </p>
-      <p v-if="dataError" class="mt-2 text-xs text-amber-600 dark:text-amber-400">
+      <p v-if="dataError" class="text-xs text-amber-600 dark:text-amber-400">
         {{ dataError }}
       </p>
-      <p v-if="occupiedCount === 0" class="mt-2 text-xs text-muted-foreground">
-        四个槽位都是空的。请先在比赛详情 → 榜单页存入一份快照。
+      <p v-if="occupiedCount === 0" class="text-xs text-muted-foreground">
+        8 个槽位目前都是空的。点击右上角「从 DOMjudge 拉取比赛」或选中任一槽位「导入 JSON」即可开始。
       </p>
     </section>
 

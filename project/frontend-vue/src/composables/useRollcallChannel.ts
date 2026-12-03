@@ -9,7 +9,10 @@ import type { RollboardPlaybackState } from '@/components/rollcall/RollboardStag
 const CHANNEL = 'nekovisi.rollcall.v2'
 const PROTOCOL = 2
 
-export type RollcallState = RollboardPlaybackState
+export interface RollcallState extends RollboardPlaybackState {
+  slot?: number | null
+  dataRevision?: number | null
+}
 
 export interface PlaybackStatus extends RollcallState {
   lastSeen: number

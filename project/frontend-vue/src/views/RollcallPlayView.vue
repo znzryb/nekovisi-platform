@@ -28,6 +28,8 @@ const data = ref<AnyRollcallData>(DEMO_ROLLCALL_DATA)
 const loadError = ref('')
 const loading = ref(true)
 const sourceLabel = ref('演示数据')
+const loadedSlot = ref<number | null>(null)
+const loadedRevision = ref<number | null>(null)
 
 const seq = ref(0)
 const command = ref<RollboardCommand | undefined>()
@@ -64,24 +66,52 @@ function push(name: RollboardCommandName, payload?: string) {
 }
 
 function readState(): RollcallState {
-  return stage.value?.getState() ?? {
+  const base = stage.value?.getState() ?? {
     step: 0,
     total: 0,
-    view: 'splash',
+    view: 'splash' as const,
     auto: false,
     speed: 1,
     speedMs: 1000,
-    stepMode: 'problem',
+    stepMode: 'problem' as const,
     giveAwards: true,
     includeStarred: false,
     pure: true,
     focusPosition: 0,
     counts: { rows: 0, reveals: 0, awards: 0, ceremonies: 0, firstBloods: 0 },
   }
+  return {
+    ...base,
+    slot: loadedSlot.value,
+    dataRevision: loadedRevision.value,
+  }
 }
 
 function onCommand(name: RollboardCommandName, payload?: string) {
+  if (name === 'reloadSlot') {
+    const targetSlot = payload && /^[1-8]$/.test(payload) ? Number(payload) : loadedSlot.value
+    if (targetSlot != null) {
+      void reloadSlotInPlace(targetSlot)
+    }
+    return
+  }
   push(name, payload)
+}
+
+async function reloadSlotInPlace(slotNum: number) {
+  try {
+    const r = await readRollcallSlot(slotNum)
+    const normalized = normalize(r.data)
+    const checked = validate(normalized)
+    if (!checked.ok) return
+    data.value = r.data
+    loadedSlot.value = slotNum
+    loadedRevision.value = r.slot.data_revision ?? null
+    sourceLabel.value = `槽位 ${slotNum}${r.slot.contest_name ? ` · ${r.slot.contest_name}` : ''}`
+    reportRollcallState(readState())
+  } catch {
+    // 静默兜底：保持当前正在播放的数据不中断
+  }
 }
 
 async function load() {
@@ -91,17 +121,24 @@ async function load() {
     const rawSlot = typeof q.slot === 'string' ? q.slot : ''
     const contestId = Number(q.contest) || 0
 
-    if (rawSlot && /^[1-4]$/.test(rawSlot)) {
-      const r = await readRollcallSlot(Number(rawSlot))
+    if (rawSlot && /^[1-8]$/.test(rawSlot)) {
+      const slotNum = Number(rawSlot)
+      const r = await readRollcallSlot(slotNum)
       data.value = r.data
+      loadedSlot.value = slotNum
+      loadedRevision.value = r.slot.data_revision ?? null
       sourceLabel.value = `槽位 ${rawSlot}${r.slot.contest_name ? ` · ${r.slot.contest_name}` : ''}`
     } else if (rawSlot === 'live' && contestId) {
       const r = await previewRollcall(contestId)
       data.value = r.data
+      loadedSlot.value = null
+      loadedRevision.value = null
       sourceLabel.value = `${r.source === 'archive' ? '档案' : '实时'} · ${r.contest_name}`
       if (r.warnings.length) console.warn('[rollboard] 后端告警:', r.warnings)
     } else {
       data.value = DEMO_ROLLCALL_DATA
+      loadedSlot.value = null
+      loadedRevision.value = null
       sourceLabel.value = '演示数据（未指定 slot）'
     }
 

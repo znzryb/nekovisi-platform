@@ -271,6 +271,7 @@ export type RollboardCommandName =
   | 'jumpRevealPrev'
   | 'jumpCeremonyNext'
   | 'jumpTeamNext'
+  | 'reloadSlot'
 
 export interface RollboardCommand {
   name: RollboardCommandName

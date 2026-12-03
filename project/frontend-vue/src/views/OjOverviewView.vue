@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 
-import { Building2, ExternalLink, Layers, Radar, Shield, Trophy, Users } from 'lucide-vue-next'
+import { Building2, ExternalLink, Layers, ListOrdered, Radar, Shield, Trophy, Users } from 'lucide-vue-next'
 
 import {
   ojProxyCategories,
@@ -48,6 +49,7 @@ const views = reactive<Record<ViewKey, ViewState>>({
   organizations: freshState(),
 })
 
+const router = useRouter()
 const configs = ref<OjConfig[]>([])
 const selectedConfigId = ref('')
 const selectedContest = ref('')
@@ -304,23 +306,52 @@ function openInOjColumn<T extends Record<string, unknown>>(view: ViewKey): DataC
     key: '_oj_open',
     header: '操作',
     align: 'right',
-    width: '96px',
+    width: view === 'contests' ? '188px' : '96px',
     className: 'whitespace-nowrap',
     cell: (row) => {
       const href = ojItemUrl(view, row)
-      if (!href) return '—'
-      return h(
-        'a',
-        {
-          href,
-          target: '_blank',
-          rel: 'noopener noreferrer',
-          class:
-            'inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground',
-          title: `在 DOMjudge 中打开：${href}`,
-        },
-        [h(ExternalLink, { class: 'size-3' }), '打开 OJ'],
-      )
+      const nodes = []
+      if (view === 'contests' && configIdNum.value != null && row.id != null) {
+        nodes.push(
+          h(
+            'button',
+            {
+              type: 'button',
+              class:
+                'inline-flex h-7 items-center gap-1 rounded-md border border-primary/40 bg-primary/10 px-2 text-xs font-medium text-primary transition-colors hover:bg-primary/20',
+              title: '跳转到滚榜控制台并预选该 DOMjudge 比赛',
+              onClick: () => {
+                void router.push({
+                  path: '/rollcall',
+                  query: {
+                    ojConfigId: String(configIdNum.value),
+                    ojContestId: String(row.id),
+                  },
+                })
+              },
+            },
+            [h(ListOrdered, { class: 'size-3' }), '导入滚榜'],
+          ),
+        )
+      }
+      if (href) {
+        nodes.push(
+          h(
+            'a',
+            {
+              href,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              class:
+                'inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground',
+              title: `在 DOMjudge 中打开：${href}`,
+            },
+            [h(ExternalLink, { class: 'size-3' }), '打开 OJ'],
+          ),
+        )
+      }
+      if (nodes.length === 0) return '—'
+      return h('div', { class: 'inline-flex items-center justify-end gap-1.5' }, nodes)
     },
   }
 }

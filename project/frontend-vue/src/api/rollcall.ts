@@ -1,21 +1,41 @@
 /**
- * 滚榜后端接口封装。
- *
- * 端点与后端 RollcallController 一一对应：
- *   GET    /api/rollcall/slots                 列出 4 个槽位
- *   GET    /api/rollcall/slots/{n}             读槽位完整数据
- *   DELETE /api/rollcall/slots/{n}             清空槽位
- *   POST   /api/rollcall/preview/{contestId}   拉实时数据（不入槽）
- *   POST   /api/rollcall/snapshot/{contestId}?slot=&overwrite=   拉实时并入槽
- *   POST   /api/rollcall/snapshot-from-cache/{contestId}?slot=…  用缓存入槽
+ * 滚榜后端接口封装（8 槽位离线存储 + DOMjudge 直连拉取 + 多分组规则离线重算 + 静默自动更新 + JSON 导入导出）。
  */
 import type { AnyRollcallData } from '@/types/rollcall'
+import type { MedalConfig } from '@/types/contest'
+
+export const ROLLCALL_SLOT_COUNT = 8
+
+export type GroupRole = 'official' | 'starred' | 'exclude'
+
+export interface OjRawGroupInfo {
+  id: string
+  name: string
+  sortorder: number
+  hidden: boolean
+  team_count: number
+  default_role: GroupRole
+}
+
+export interface OjGroupRule {
+  id: string
+  name: string
+  role: GroupRole
+  merge_into: string
+}
+
+export interface OjSlotBinding {
+  title?: string
+  freeze_minutes?: number
+  contest_duration_sec?: number
+  oj_freeze_duration_sec?: number
+  raw_groups?: OjRawGroupInfo[]
+  group_rules?: OjGroupRule[]
+  medal_config?: MedalConfig | null
+}
 
 /**
- * 与后端 RollcallSlotService.SlotMeta 对应。
- *
- * ⚠️ 字段是 **snake_case** —— 平台在 application.yml 里全局配了
- * `property-naming-strategy: SNAKE_CASE`，所有后端 DTO 都输出 snake_case。
+ * 与后端 RollcallSlotService.SlotMeta 对应（全字段 snake_case）。
  */
 export interface RollcallSlotMeta {
   slot: number
@@ -27,10 +47,43 @@ export interface RollcallSlotMeta {
   problem_count: number
   pending_count: number
   freeze_enabled: boolean
+  source_type?: 'contest' | 'oj_direct' | 'json_import' | null
+  oj_config_id?: number | null
+  oj_config_name?: string | null
+  oj_contest_id?: string | null
+  freeze_minutes?: number | null
+  pending_judgements?: number | null
+  auto_refresh_enabled?: boolean | null
+  auto_refresh_interval_sec?: number | null
+  last_success_at?: string | null
+  last_attempt_at?: string | null
+  last_attempt_ok?: boolean | null
+  last_error?: string | null
+  data_revision?: number | null
+  has_raw_feed?: boolean | null
+  oj_binding?: OjSlotBinding | null
+}
+
+export interface OjContestInspectResult {
+  oj_config_id: number
+  oj_config_name: string
+  oj_contest_id: string
+  contest_name: string
+  shortname: string
+  start_time: string | null
+  end_time: string | null
+  duration_sec: number
+  oj_freeze_duration_sec: number
+  freeze_from_oj: boolean
+  default_freeze_minutes: number
+  penalty_time: number
+  problem_count: number
+  team_count: number
+  groups: OjRawGroupInfo[]
+  state: Record<string, unknown>
 }
 
 export interface RollcallPayload {
-  /** 数据来源描述：live / archive / draft / last_good / slot{n} */
   source: string
   contest_id: number
   contest_name: string
@@ -40,13 +93,34 @@ export interface RollcallPayload {
   pending_count: number
 }
 
-/** 存快照的返回值 */
 export interface RollcallSnapshotResult {
   slot: RollcallSlotMeta
   warnings: string[]
   freeze_enabled: boolean
   pending_count: number
+  pending_judgements?: number
   source?: string
+  offline?: boolean
+}
+
+export interface OjDirectPullPayload {
+  oj_config_id: number
+  oj_contest_id: string
+  slot: number
+  overwrite: boolean
+  title?: string
+  freeze_minutes?: number
+  group_rules?: OjGroupRule[]
+  medal_config?: MedalConfig | null
+  auto_refresh_enabled?: boolean
+  auto_refresh_interval_sec?: number
+}
+
+export interface SlotRuleUpdatePayload {
+  title?: string
+  freeze_minutes?: number
+  group_rules?: OjGroupRule[]
+  medal_config?: MedalConfig | null
 }
 
 function qs(params: Record<string, string | number | boolean | undefined>) {
@@ -60,20 +134,19 @@ function qs(params: Record<string, string | number | boolean | undefined>) {
 
 async function unwrap<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    // 后端的错误体是 {"detail": "..."}（GlobalExceptionHandler 约定）
     let detail = `${res.status} ${res.statusText}`
     try {
       const body = await res.json()
       if (body?.detail) detail = String(body.detail)
     } catch {
-      // 非 JSON 响应，用状态行兜底
+      // ignore non-json
     }
     throw new Error(detail)
   }
   return res.json() as Promise<T>
 }
 
-/** 列出 4 个槽位（含空槽）。 */
+/** 列出全部 8 个槽位（含空槽）。 */
 export async function listRollcallSlots(): Promise<RollcallSlotMeta[]> {
   return unwrap<RollcallSlotMeta[]>(await fetch('/api/rollcall/slots', { credentials: 'include' }))
 }
@@ -103,7 +176,7 @@ export async function previewRollcall(contestId: number, allowPending = false): 
   ))
 }
 
-/** 拉 OJ 实时数据并存入槽位。槽位已占用且未 overwrite → 409。 */
+/** 拉 OJ 实时数据并存入槽位。 */
 export async function snapshotRollcall(
   contestId: number,
   slot: number,
@@ -127,4 +200,80 @@ export async function snapshotFromCache(
     `/api/rollcall/snapshot-from-cache/${contestId}${qs({ slot, source, overwrite })}`,
     { method: 'POST', credentials: 'include' },
   ))
+}
+
+/** 探查指定 OJ 实例上的某场 DOMjudge 比赛（时长、默认封榜、真实组别与人数）。 */
+export async function inspectOjContest(
+  ojConfigId: number,
+  ojContestId: string,
+): Promise<OjContestInspectResult> {
+  return unwrap(await fetch(
+    `/api/rollcall/oj/${ojConfigId}/contests/${encodeURIComponent(ojContestId)}/inspect`,
+    { credentials: 'include' },
+  ))
+}
+
+/** 直接拉取 DOMjudge 已有比赛存入滚榜槽位。 */
+export async function pullOjContestToSlot(payload: OjDirectPullPayload): Promise<RollcallSnapshotResult> {
+  return unwrap(await fetch('/api/rollcall/oj/pull', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }))
+}
+
+/** 手动刷新已绑定 DOMjudge 比赛的槽位。 */
+export async function refreshRollcallSlot(slot: number): Promise<RollcallSnapshotResult> {
+  return unwrap(await fetch(`/api/rollcall/slots/${slot}/refresh`, {
+    method: 'POST',
+    credentials: 'include',
+  }))
+}
+
+/** 修改槽位规则并基于本地 raw-feed 100% 离线重算。 */
+export async function updateSlotRulesOffline(
+  slot: number,
+  payload: SlotRuleUpdatePayload,
+): Promise<RollcallSnapshotResult> {
+  return unwrap(await fetch(`/api/rollcall/slots/${slot}/rules`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }))
+}
+
+/** 开关槽位后台静默自动更新及周期。 */
+export async function updateSlotAutoRefresh(
+  slot: number,
+  enabled: boolean,
+  intervalSec?: number,
+): Promise<RollcallSlotMeta> {
+  return unwrap(await fetch(`/api/rollcall/slots/${slot}/auto-refresh`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled, interval_sec: intervalSec }),
+  }))
+}
+
+/** 从本地导入 .rboard.json 到指定槽位。 */
+export async function importRollcallSlotJson(
+  slot: number,
+  data: Record<string, unknown>,
+  overwrite = false,
+  title?: string,
+): Promise<{ slot: RollcallSlotMeta }> {
+  return unwrap(await fetch(`/api/rollcall/slots/${slot}/import-json${qs({ overwrite })}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title, data }),
+  }))
+}
+
+/** 单槽导出 .rboard.json 下载链接。 */
+export function exportRollcallSlotJsonUrl(slot: number): string {
+  return `/api/rollcall/slots/${slot}/export-json`
 }

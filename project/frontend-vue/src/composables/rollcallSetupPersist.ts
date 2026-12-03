@@ -9,7 +9,7 @@ const STORAGE_KEY = 'nekovisi.rollcall.setup.v2'
 export const VALID_SPEED_MS = [2000, 1000, 500, 250, 120, 60] as const
 
 export interface RollcallSetup {
-  /** '1' | '2' | '3' | '4' */
+  /** '1'..'8' */
   dataSource: string
   contestId: number | null
   giveAwards: boolean
@@ -35,7 +35,7 @@ export const DEFAULT_SETUP: RollcallSetup = {
   focusStyle: 'invert',
 }
 
-const SLOT_RE = /^[1-4]$/
+const SLOT_RE = /^[1-8]$/
 
 function sanitize(raw: unknown): Partial<RollcallSetup> {
   if (typeof raw !== 'object' || raw === null) return {}

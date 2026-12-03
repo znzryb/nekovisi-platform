@@ -29,7 +29,7 @@ const pendingOverwrite = ref<number | null>(null)
 const pendingRetry = ref<{ slot: number; overwrite: boolean; message: string } | null>(null)
 const loading = ref(false)
 
-const SLOT_COUNT = 4
+const SLOT_COUNT = 8
 
 /** 这场比赛已经存在哪几个槽位 —— 决定按钮上写「存入」还是「覆盖」 */
 const mine = computed(() => slots.value.filter(s => s.contest_id === props.contest.id))
