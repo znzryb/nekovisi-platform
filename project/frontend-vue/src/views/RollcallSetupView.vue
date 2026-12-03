@@ -391,6 +391,15 @@ watch(pb, (s) => {
           从 DOMjudge 拉取比赛
         </Button>
         <Button
+          variant="outline"
+          size="sm"
+          :title="`导入 JSON 到当前选中的槽位 ${selectedSlotNum}`"
+          @click="triggerImportJson(selectedSlotNum)"
+        >
+          <FileUp class="mr-1.5 size-3.5" />
+          导入 JSON
+        </Button>
+        <Button
           :disabled="!canStart"
           :title="canStart ? '' : '所选槽位是空的，请先从 DOMjudge 拉取比赛或导入 JSON'"
           @click="openPlayer"
@@ -546,14 +555,14 @@ watch(pb, (s) => {
             </span>
           </span>
           <span v-else class="text-[11px] leading-tight text-muted-foreground">
-            点上方拉取或下方导入 JSON
+            点上方拉取或导入 JSON
           </span>
         </button>
       </div>
 
       <!-- 当前选中槽位操作条 -->
       <div
-        v-if="selectedSlotMeta"
+        v-if="selectedSlotMeta && selectedSlotMeta.occupied"
         class="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2"
       >
         <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -604,16 +613,6 @@ watch(pb, (s) => {
           >
             <SlidersHorizontal class="mr-1 size-3" />
             调分组 / 奖牌 / 封榜（离线）
-          </Button>
-
-          <Button
-            variant="outline"
-            size="sm"
-            class="h-7 px-2.5 text-xs"
-            @click="triggerImportJson(selectedSlotMeta.slot)"
-          >
-            <FileUp class="mr-1 size-3" />
-            导入 JSON
           </Button>
 
           <a
