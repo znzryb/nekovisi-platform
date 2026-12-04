@@ -9,7 +9,9 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -106,6 +108,23 @@ public class LiveTrackerController {
     public Map<String, Object> replayPush(@PathVariable Long id,
                                           @RequestBody Map<String, Object> body) {
         return trackerService.pushReplaySample(id, body);
+    }
+
+    @PostMapping("/sessions/{id}/seat-map")
+    public Map<String, Object> importSeatMapJson(@PathVariable Long id,
+                                                 @RequestBody Map<String, Object> body) {
+        return trackerService.importSeatMapFromPayload(id, body);
+    }
+
+    @PostMapping(value = "/sessions/{id}/seat-map/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public Map<String, Object> importSeatMapFile(@PathVariable Long id,
+                                                 @RequestPart("file") MultipartFile file) throws IOException {
+        return trackerService.importSeatMapFromFile(id, file.getOriginalFilename(), file.getBytes());
+    }
+
+    @DeleteMapping("/sessions/{id}/seat-map")
+    public Map<String, Object> clearSeatMap(@PathVariable Long id) {
+        return trackerService.clearSeatMap(id);
     }
 
     @PostMapping("/sessions/{id}/simulate-reply")

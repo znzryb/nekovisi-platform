@@ -100,9 +100,9 @@ async function loadBotGroups() {
 }
 
 watch(
-  () => [props.open, props.session.id, props.initialTab],
-  () => {
-    if (props.open) {
+  [() => props.open, () => props.session.id],
+  ([isOpen, sid], [wasOpen, prevSid]) => {
+    if (isOpen && (!wasOpen || sid !== prevSid)) {
       activeTab.value = props.initialTab ?? 'rules'
       initDraft()
       void loadBotGroups()

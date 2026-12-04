@@ -47,6 +47,7 @@ import {
   type TrackerBotStatusResponse,
 } from '@/api/liveTracker'
 import CreateSessionDialog from '@/components/live-tracker/CreateSessionDialog.vue'
+import SeatMapImportDialog from '@/components/live-tracker/SeatMapImportDialog.vue'
 import TrackerConfigDialog from '@/components/live-tracker/TrackerConfigDialog.vue'
 import TrackerRoomMap from '@/components/live-tracker/TrackerRoomMap.vue'
 import TrackerScoreboardPanel from '@/components/live-tracker/TrackerScoreboardPanel.vue'
@@ -80,6 +81,7 @@ const createOpen = ref(false)
 const createInitialContestId = ref<number | null>(null)
 const configOpen = ref(false)
 const configInitialTab = ref<'rules' | 'bot'>('rules')
+const seatMapOpen = ref(false)
 const botStatus = ref<TrackerBotStatusResponse | null>(null)
 const pushingTaskKey = ref<string | null>(null)
 const sendingQuickTest = ref(false)
@@ -225,6 +227,16 @@ const lollipopStats = computed(() => {
     delivered,
     stockLimit,
     pct: Math.min(100, Math.round((list.length / stockLimit) * 100)),
+  }
+})
+
+const seatCoverage = computed(() => {
+  const teams = (dataset.value?.teams ?? []).filter((t) => !t.hidden)
+  const mapped = teams.filter((t) => (t.location_text && t.location_text.trim() !== '') || t.seat_no != null).length
+  return {
+    mapped,
+    total: teams.length,
+    rooms: dataset.value?.rooms?.length ?? 0,
   }
 })
 
@@ -883,6 +895,14 @@ function onSessionCreated(s: LiveTrackerSession) {
           </div>
 
           <div class="flex items-center gap-1.5">
+            <Button variant="outline" size="sm" class="h-7 text-xs" @click="seatMapOpen = true">
+              <MapPin class="mr-1 size-3" :class="seatCoverage.mapped > 0 ? 'text-emerald-600' : 'text-amber-600'" />
+              {{
+                seatCoverage.mapped > 0
+                  ? `座位表 (${seatCoverage.mapped}/${seatCoverage.total} · ${seatCoverage.rooms}机房)`
+                  : '导入座位表'
+              }}
+            </Button>
             <Button variant="outline" size="sm" class="h-7 text-xs" :disabled="sendingQuickTest" @click="handleQuickTestNotify">
               <Loader2 v-if="sendingQuickTest" class="mr-1 size-3 animate-spin" />
               <Send v-else class="mr-1 size-3" />
@@ -1371,6 +1391,17 @@ function onSessionCreated(s: LiveTrackerSession) {
       v-model:open="createOpen"
       :initial-contest-id="createInitialContestId"
       @created="onSessionCreated"
+    />
+
+    <!-- 座位表绑定与导入弹窗 -->
+    <SeatMapImportDialog
+      v-if="activeSession"
+      v-model:open="seatMapOpen"
+      :session-id="activeSession.id"
+      :mapped-count="seatCoverage.mapped"
+      :total-teams="seatCoverage.total"
+      :linked-room-count="seatCoverage.rooms"
+      @updated="activeSessionId && loadState(activeSessionId, true)"
     />
 
     <!-- 规则与机器人配置弹窗 -->

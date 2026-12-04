@@ -1044,12 +1044,475 @@ public class LiveTrackerService {
     // ==================== 数据集拉取（本地比赛 / OJ 直连 / 滚榜槽位） ====================
 
     private LiveTrackerDataset fetchDatasetForSession(LiveTrackerSession session) throws IOException, InterruptedException {
-        return switch (session.getSourceType()) {
+        LiveTrackerDataset ds = switch (session.getSourceType()) {
             case "rollcall_slot" -> buildFromRollcallSlot(session);
             case "contest" -> buildFromLocalContest(session);
             case "oj_direct" -> buildFromOjDirect(session);
             default -> throw ApiException.badRequest("不支持的数据源: " + session.getSourceType());
         };
+        List<SeatMapEntry> customSeats = readSeatMap(session.getId());
+        if (!customSeats.isEmpty()) {
+            ds = applyCustomSeatMapToDataset(ds, customSeats).dataset();
+        }
+        return ds;
+    }
+
+    // ==================== 自定义座位表导入与 2D 机房自动绑定 ====================
+
+    public record SeatMapEntry(
+            String key,
+            String teamName,
+            String roomName,
+            Integer seatNo,
+            String locationText
+    ) {
+    }
+
+    public record SeatMapApplyResult(
+            LiveTrackerDataset dataset,
+            int matchedCount,
+            int totalTeams,
+            List<String> linkedRooms,
+            List<String> unmatchedSample
+    ) {
+    }
+
+    public Map<String, Object> importSeatMapFromFile(Long sessionId, String filename, byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            throw ApiException.badRequest("上传的座位表文件为空");
+        }
+        String lower = filename == null ? "" : filename.toLowerCase(Locale.ROOT);
+        List<List<String>> table = (lower.endsWith(".xlsx") || lower.endsWith(".xls"))
+                ? parseExcelTable(bytes)
+                : parseDelimitedText(decodeCsvBytes(bytes));
+        List<SeatMapEntry> entries = extractSeatEntriesFromTable(table);
+        if (entries.isEmpty()) {
+            throw ApiException.badRequest("未解析到有效座位记录，请确认表格包含「账号/队名」「机房」「座号」列");
+        }
+        return saveAndApplySeatMap(sessionId, entries);
+    }
+
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> importSeatMapFromPayload(Long sessionId, Map<String, Object> body) {
+        List<SeatMapEntry> entries = new ArrayList<>();
+        if (body.get("entries") instanceof List<?> rawList && !rawList.isEmpty()) {
+            for (Object item : rawList) {
+                if (!(item instanceof Map<?, ?> m)) continue;
+                String key = strOr(m.get("key"), strOr(m.get("team_id"), strOr(m.get("username"), ""))).trim();
+                String teamName = strOr(m.get("team_name"), strOr(m.get("name"), "")).trim();
+                String roomName = strOr(m.get("room_name"), strOr(m.get("room"), "")).trim();
+                Integer seatNo = toInt(m.get("seat_no"), toInt(m.get("seat"), null));
+                String locText = strOr(m.get("location_text"), "").trim();
+                if (!key.isEmpty() || !teamName.isEmpty()) {
+                    entries.add(new SeatMapEntry(key, teamName, roomName, seatNo, locText));
+                }
+            }
+        } else if (body.get("text") instanceof String text && !text.isBlank()) {
+            entries = extractSeatEntriesFromTable(parseDelimitedText(text));
+        }
+        if (entries.isEmpty()) {
+            throw ApiException.badRequest("未解析到有效座位记录（示例：账号/队名, 机房, 座号）");
+        }
+        return saveAndApplySeatMap(sessionId, entries);
+    }
+
+    public Map<String, Object> clearSeatMap(Long sessionId) {
+        synchronized (lockFor(sessionId)) {
+            LiveTrackerSession s = getSession(sessionId);
+            try {
+                Files.deleteIfExists(seatMapPath(sessionId));
+            } catch (IOException ignored) {
+            }
+            // 重新拉取/恢复原始数据集
+            try {
+                syncSession(sessionId, true);
+            } catch (Exception ignored) {
+            }
+            s.setDataRevision(s.getDataRevision() + 1);
+            s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+            sessions.save(s);
+            return Map.of("ok", true);
+        }
+    }
+
+    private Map<String, Object> saveAndApplySeatMap(Long sessionId, List<SeatMapEntry> entries) {
+        synchronized (lockFor(sessionId)) {
+            LiveTrackerSession s = getSession(sessionId);
+            writeSeatMap(sessionId, entries);
+
+            LiveTrackerDataset ds = readDataset(sessionId);
+            if (ds == null) {
+                try {
+                    ds = fetchDatasetForSession(s);
+                } catch (Exception e) {
+                    throw ApiException.badRequest("当前会话暂无榜单数据，请先同步比赛后再导入座位表");
+                }
+            }
+            SeatMapApplyResult applied = applyCustomSeatMapToDataset(ds, entries);
+            writeDataset(sessionId, applied.dataset());
+
+            // 同步更新已落库任务的位置与 2D 坐标
+            Map<String, LiveTrackerDataset.TeamItem> teamById = new HashMap<>();
+            for (LiveTrackerDataset.TeamItem t : applied.dataset().teams()) {
+                teamById.put(t.id(), t);
+            }
+            List<LiveTrackerTask> existingTasks = tasks.findBySessionIdOrderBySeqNoAsc(sessionId);
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+            for (LiveTrackerTask t : existingTasks) {
+                LiveTrackerDataset.TeamItem ti = teamById.get(t.getTeamId());
+                if (ti != null) {
+                    t.setRoomId(ti.roomId());
+                    t.setRoomName(ti.roomName());
+                    t.setSeatId(ti.seatId());
+                    t.setSeatNo(ti.seatNo());
+                    t.setSeatX(ti.seatX());
+                    t.setSeatY(ti.seatY());
+                    t.setLocationText(ti.locationText());
+                    t.setUpdatedAt(now);
+                    tasks.save(t);
+                }
+            }
+
+            s.setDataRevision(s.getDataRevision() + 1);
+            s.setUpdatedAt(now);
+            sessions.save(s);
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("imported_rows", entries.size());
+            out.put("matched_count", applied.matchedCount());
+            out.put("total_teams", applied.totalTeams());
+            out.put("linked_rooms", applied.linkedRooms());
+            out.put("unmatched_sample", applied.unmatchedSample());
+            return out;
+        }
+    }
+
+    private SeatMapApplyResult applyCustomSeatMapToDataset(LiveTrackerDataset ds, List<SeatMapEntry> entries) {
+        Map<String, SeatMapEntry> byExactKey = new HashMap<>();
+        Map<String, SeatMapEntry> byNameNorm = new HashMap<>();
+        for (SeatMapEntry e : entries) {
+            if (e.key() != null && !e.key().isBlank()) {
+                byExactKey.put(e.key().trim().toLowerCase(Locale.ROOT), e);
+                byNameNorm.putIfAbsent(normalizeMatchKey(e.key()), e);
+            }
+            if (e.teamName() != null && !e.teamName().isBlank()) {
+                byExactKey.putIfAbsent(e.teamName().trim().toLowerCase(Locale.ROOT), e);
+                byNameNorm.putIfAbsent(normalizeMatchKey(e.teamName()), e);
+            }
+        }
+
+        // 加载本地「机房管理」全部机房与座位，按机房名/编号自动匹配 2D 坐标
+        List<Room> allRooms = rooms.findAll();
+        Map<Long, List<Seat>> seatsByRoom = new HashMap<>();
+        Map<Long, Map<Integer, Seat>> seatByNoInRoom = new HashMap<>();
+        for (Room r : allRooms) {
+            List<Seat> rSeats = seats.findByRoomIdOrderByYAscXAsc(r.getId());
+            seatsByRoom.put(r.getId(), rSeats);
+            Map<Integer, Seat> noMap = new HashMap<>();
+            for (Seat st : rSeats) {
+                if (st.getSeatNo() != null) noMap.put(st.getSeatNo(), st);
+            }
+            seatByNoInRoom.put(r.getId(), noMap);
+        }
+
+        List<LiveTrackerDataset.TeamItem> enriched = new ArrayList<>();
+        Map<Long, List<LiveTrackerDataset.RoomSeatAssignItem>> assignsByRoomId = new LinkedHashMap<>();
+        Map<Long, Room> linkedRoomMap = new LinkedHashMap<>();
+        int matched = 0;
+        int visibleTotal = 0;
+        List<String> unmatchedSample = new ArrayList<>();
+
+        for (LiveTrackerDataset.TeamItem t : ds.teams()) {
+            if (!t.hidden()) visibleTotal++;
+            SeatMapEntry hit = matchSeatEntry(t, byExactKey, byNameNorm);
+            if (hit == null) {
+                enriched.add(t);
+                if (!t.hidden() && unmatchedSample.size() < 10) {
+                    unmatchedSample.add(t.name() + " (" + t.id() + ")");
+                }
+                continue;
+            }
+            matched++;
+            Room matchedRoom = matchLocalRoom(hit.roomName(), allRooms);
+            Long roomId = matchedRoom != null ? matchedRoom.getId() : t.roomId();
+            String roomName = matchedRoom != null ? matchedRoom.getName()
+                    : (hit.roomName() != null && !hit.roomName().isBlank() ? hit.roomName().trim() : t.roomName());
+            Integer seatNo = hit.seatNo() != null ? hit.seatNo() : t.seatNo();
+            Long seatId = t.seatId();
+            Integer seatX = t.seatX();
+            Integer seatY = t.seatY();
+
+            if (matchedRoom != null && seatNo != null) {
+                Seat st = seatByNoInRoom.getOrDefault(matchedRoom.getId(), Map.of()).get(seatNo);
+                if (st != null) {
+                    seatId = st.getId();
+                    seatX = st.getX();
+                    seatY = st.getY();
+                }
+                linkedRoomMap.put(matchedRoom.getId(), matchedRoom);
+            }
+
+            String locText = hit.locationText() != null && !hit.locationText().isBlank()
+                    ? hit.locationText().trim()
+                    : (roomName != null && !roomName.isBlank()
+                            ? (seatNo != null ? (roomName + " #" + String.format("%03d", seatNo)) : roomName)
+                            : t.locationText());
+
+            LiveTrackerDataset.TeamItem updatedTeam = new LiveTrackerDataset.TeamItem(
+                    t.id(), t.name(), t.displayName(), t.org(), t.group(), t.starred(), t.hidden(),
+                    roomId, roomName, seatId, seatNo, seatX, seatY, locText
+            );
+            enriched.add(updatedTeam);
+
+            if (matchedRoom != null && seatId != null) {
+                assignsByRoomId.computeIfAbsent(matchedRoom.getId(), k -> new ArrayList<>())
+                        .add(new LiveTrackerDataset.RoomSeatAssignItem(seatId, t.id(), t.name(), locText));
+            }
+        }
+
+        List<LiveTrackerDataset.RoomLayoutItem> roomLayouts = new ArrayList<>();
+        if (!linkedRoomMap.isEmpty()) {
+            for (Room r : linkedRoomMap.values()) {
+                List<LiveTrackerDataset.RoomSeatItem> seatItems = new ArrayList<>();
+                for (Seat st : seatsByRoom.getOrDefault(r.getId(), List.of())) {
+                    seatItems.add(new LiveTrackerDataset.RoomSeatItem(st.getId(), st.getX(), st.getY(), st.getSeatNo()));
+                }
+                roomLayouts.add(new LiveTrackerDataset.RoomLayoutItem(
+                        r.getId(), r.getName(), seatItems, assignsByRoomId.getOrDefault(r.getId(), List.of())));
+            }
+        } else if (ds.rooms() != null) {
+            roomLayouts = ds.rooms();
+        }
+
+        LiveTrackerDataset updatedDs = new LiveTrackerDataset(
+                ds.contestName(), ds.sourceType(), ds.durationSec(), ds.penaltyTime(),
+                ds.startedAt(), ds.frozen(), ds.contestTimeSec(), ds.syncedAt(),
+                ds.problems(), enriched, ds.submissions(), roomLayouts
+        );
+        List<String> linkedNames = linkedRoomMap.values().stream().map(Room::getName).toList();
+        return new SeatMapApplyResult(updatedDs, matched, visibleTotal, linkedNames, unmatchedSample);
+    }
+
+    private static SeatMapEntry matchSeatEntry(LiveTrackerDataset.TeamItem t,
+                                               Map<String, SeatMapEntry> byExact,
+                                               Map<String, SeatMapEntry> byNorm) {
+        List<String> exactCandidates = List.of(
+                t.id() == null ? "" : t.id().trim().toLowerCase(Locale.ROOT),
+                t.displayName() == null ? "" : t.displayName().trim().toLowerCase(Locale.ROOT),
+                t.name() == null ? "" : t.name().trim().toLowerCase(Locale.ROOT)
+        );
+        for (String c : exactCandidates) {
+            if (!c.isEmpty() && byExact.containsKey(c)) return byExact.get(c);
+        }
+        // 兼容「学校-姓名」vs 纯「姓名」匹配
+        String[] normCandidates = new String[] {
+                normalizeMatchKey(t.name()),
+                normalizeMatchKey(t.displayName()),
+                stripSchoolPrefix(t.name())
+        };
+        for (String c : normCandidates) {
+            if (c != null && !c.isEmpty() && byNorm.containsKey(c)) return byNorm.get(c);
+        }
+        return null;
+    }
+
+    private static String normalizeMatchKey(String s) {
+        if (s == null) return "";
+        return s.trim().toLowerCase(Locale.ROOT).replaceAll("[\\s\\-_—·()（）]+", "");
+    }
+
+    private static String stripSchoolPrefix(String name) {
+        if (name == null) return "";
+        int idx = Math.max(name.lastIndexOf('-'), name.lastIndexOf('—'));
+        if (idx >= 0 && idx + 1 < name.length()) {
+            return normalizeMatchKey(name.substring(idx + 1));
+        }
+        return "";
+    }
+
+    private static Room matchLocalRoom(String roomName, List<Room> allRooms) {
+        if (roomName == null || roomName.isBlank() || allRooms == null || allRooms.isEmpty()) return null;
+        String target = roomName.trim();
+        for (Room r : allRooms) {
+            if (r.getName().equalsIgnoreCase(target)) return r;
+        }
+        // 提取 3 位教室号（如 141 / 242 / 258 / 358 / 149）匹配本地机房名
+        Matcher m = Pattern.compile("(\\d{3})").matcher(target);
+        String digits = m.find() ? m.group(1) : "";
+        for (Room r : allRooms) {
+            if (r.getName().contains(target) || target.contains(r.getName())) return r;
+            if (!digits.isEmpty() && r.getName().contains(digits)) return r;
+        }
+        return null;
+    }
+
+    private static String decodeCsvBytes(byte[] bytes) {
+        String utf8 = new String(bytes, StandardCharsets.UTF_8);
+        if (utf8.startsWith("\uFEFF")) utf8 = utf8.substring(1);
+        if (!utf8.contains("\uFFFD")) return utf8;
+        return new String(bytes, java.nio.charset.Charset.forName("GB18030"));
+    }
+
+    private static List<List<String>> parseDelimitedText(String text) {
+        List<List<String>> rows = new ArrayList<>();
+        if (text == null) return rows;
+        String[] lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n");
+        for (String line : lines) {
+            if (line.isBlank()) continue;
+            char delim = line.contains("\t") ? '\t' : ',';
+            rows.add(splitCsvLine(line, delim));
+        }
+        return rows;
+    }
+
+    private static List<String> splitCsvLine(String line, char delim) {
+        List<String> cols = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        boolean inQuotes = false;
+        for (int i = 0; i < line.length(); i++) {
+            char ch = line.charAt(i);
+            if (ch == '"') {
+                if (inQuotes && i + 1 < line.length() && line.charAt(i + 1) == '"') {
+                    cur.append('"');
+                    i++;
+                } else {
+                    inQuotes = !inQuotes;
+                }
+            } else if (ch == delim && !inQuotes) {
+                cols.add(cur.toString().trim());
+                cur.setLength(0);
+            } else {
+                cur.append(ch);
+            }
+        }
+        cols.add(cur.toString().trim());
+        return cols;
+    }
+
+    private static List<List<String>> parseExcelTable(byte[] bytes) {
+        List<List<String>> rows = new ArrayList<>();
+        DataFormatter fmt = new DataFormatter();
+        try (Workbook wb = WorkbookFactory.create(new java.io.ByteArrayInputStream(bytes))) {
+            Sheet sheet = wb.getSheetAt(0);
+            for (Row row : sheet) {
+                List<String> cols = new ArrayList<>();
+                short last = row.getLastCellNum();
+                boolean any = false;
+                for (int c = 0; c < last; c++) {
+                    Cell cell = row.getCell(c);
+                    String v = cell == null ? "" : fmt.formatCellValue(cell).trim();
+                    if (!v.isEmpty()) any = true;
+                    cols.add(v);
+                }
+                if (any) rows.add(cols);
+            }
+        } catch (Exception e) {
+            throw ApiException.badRequest("解析 Excel 座位表失败: " + e.getMessage());
+        }
+        return rows;
+    }
+
+    private static List<SeatMapEntry> extractSeatEntriesFromTable(List<List<String>> table) {
+        if (table == null || table.isEmpty()) return List.of();
+        int keyCol = -1, nameCol = -1, roomCol = -1, seatCol = -1, locCol = -1;
+        int startRow = 0;
+        List<String> first = table.get(0);
+        for (int i = 0; i < first.size(); i++) {
+            String h = first.get(i).trim().toLowerCase(Locale.ROOT);
+            if (h.contains("账号") || h.contains("帐号") || h.equals("username") || h.equals("team_id") || h.equals("id") || h.contains("登录名")) {
+                if (keyCol < 0) keyCol = i;
+            } else if (h.contains("队名") || h.contains("姓名") || h.contains("选手") || h.equals("name") || h.equals("team")) {
+                if (nameCol < 0) nameCol = i;
+            } else if (h.contains("机房") || h.contains("考场") || h.contains("教室") || h.contains("房间") || h.equals("room")) {
+                if (roomCol < 0) roomCol = i;
+            } else if (h.contains("座号") || h.contains("座位") || h.contains("机位") || h.equals("seat") || h.equals("seat_no")) {
+                if (seatCol < 0) seatCol = i;
+            } else if (h.contains("位置") || h.equals("location")) {
+                if (locCol < 0) locCol = i;
+            }
+        }
+        boolean hasHeader = (keyCol >= 0 || nameCol >= 0 || roomCol >= 0 || seatCol >= 0 || locCol >= 0);
+        if (hasHeader) {
+            startRow = 1;
+        } else {
+            // 无表头默认按 3 列或 4 列顺序：[账号/队名, 机房, 座号] 或 [账号, 队名, 机房, 座号]
+            if (first.size() >= 4 && toInt(first.get(3).replaceAll("\\D+", ""), null) != null) {
+                keyCol = 0; nameCol = 1; roomCol = 2; seatCol = 3;
+            } else if (first.size() >= 3) {
+                keyCol = 0; roomCol = 1; seatCol = 2;
+            } else if (first.size() == 2) {
+                keyCol = 0; locCol = 1;
+            }
+        }
+
+        List<SeatMapEntry> out = new ArrayList<>();
+        for (int r = startRow; r < table.size(); r++) {
+            List<String> row = table.get(r);
+            String key = cellAt(row, keyCol);
+            String name = cellAt(row, nameCol);
+            String room = cellAt(row, roomCol);
+            String seatRaw = cellAt(row, seatCol);
+            String loc = cellAt(row, locCol);
+            if (key.isEmpty() && name.isEmpty()) continue;
+            Integer seatNo = parseSeatNumber(seatRaw);
+            // 若未拆出机房与座号但有合并位置如 "141 #012" 或 "141-12"
+            if (room.isEmpty() && seatNo == null && !loc.isEmpty()) {
+                ExtractedLocation ex = extractFallbackLocation(loc, "", "", "(\\d{3})[-#_\\s]+(\\d{1,3})");
+                if (ex.roomName() != null) room = ex.roomName();
+                if (ex.seatNo() != null) seatNo = ex.seatNo();
+            }
+            if (room.isEmpty() && seatNo == null && loc.isEmpty()) continue;
+            out.add(new SeatMapEntry(key, name, room, seatNo, loc));
+        }
+        return out;
+    }
+
+    private static String cellAt(List<String> row, int idx) {
+        return (idx >= 0 && idx < row.size()) ? row.get(idx).trim() : "";
+    }
+
+    private static Integer parseSeatNumber(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String digits = raw.replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return null;
+        try {
+            int n = Integer.parseInt(digits);
+            return n > 0 ? n : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private Path seatMapPath(Long sessionId) {
+        return Paths.get(props.getDataDir(), "live-tracker", "session-" + sessionId, "seat-map.json");
+    }
+
+    private List<SeatMapEntry> readSeatMap(Long sessionId) {
+        Path p = seatMapPath(sessionId);
+        if (!Files.isRegularFile(p)) return List.of();
+        try {
+            return mapper.readValue(Files.readString(p, StandardCharsets.UTF_8),
+                    new com.fasterxml.jackson.core.type.TypeReference<List<SeatMapEntry>>() {});
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private void writeSeatMap(Long sessionId, List<SeatMapEntry> entries) {
+        Path p = seatMapPath(sessionId);
+        try {
+            Files.createDirectories(p.getParent());
+            Path tmp = p.resolveSibling("seat-map.json.tmp");
+            Files.writeString(tmp, mapper.writeValueAsString(entries), StandardCharsets.UTF_8);
+            try {
+                Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ex) {
+                Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            throw ApiException.badRequest("保存座位表失败: " + e.getMessage());
+        }
     }
 
     @SuppressWarnings("unchecked")

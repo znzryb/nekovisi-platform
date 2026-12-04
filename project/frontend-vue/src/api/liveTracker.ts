@@ -168,6 +168,43 @@ export function pushReplaySample(
   )
 }
 
+export interface SeatMapImportResult {
+  ok: boolean
+  imported_rows: number
+  matched_count: number
+  total_teams: number
+  linked_rooms: string[]
+  unmatched_sample: string[]
+}
+
+export async function uploadTrackerSeatMapFile(sessionId: number, file: File): Promise<SeatMapImportResult> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await fetch(`/api/live-tracker/sessions/${sessionId}/seat-map/upload`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    body: form,
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data?.detail || `上传失败（HTTP ${res.status}）`)
+  }
+  return data as SeatMapImportResult
+}
+
+export function importTrackerSeatMapText(sessionId: number, text: string) {
+  return request<SeatMapImportResult>(`/api/live-tracker/sessions/${sessionId}/seat-map`, {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  })
+}
+
+export function clearTrackerSeatMap(sessionId: number) {
+  return request<{ ok: boolean }>(`/api/live-tracker/sessions/${sessionId}/seat-map`, {
+    method: 'DELETE',
+  })
+}
+
 export function simulateGroupReply(
   sessionId: number,
   payload: {
