@@ -38,7 +38,7 @@ public class LiveTrackerScheduler {
         this.trackerService = trackerService;
     }
 
-    @Scheduled(fixedDelay = 3000, initialDelay = 5000)
+    @Scheduled(fixedDelay = 2000, initialDelay = 4000)
     public void tick() {
         List<LiveTrackerSession> active;
         try {
@@ -70,7 +70,7 @@ public class LiveTrackerScheduler {
     }
 
     static boolean isDue(LiveTrackerSession s, LocalDateTime now) {
-        int interval = s.getAutoRefreshIntervalSec() == null ? 10 : Math.max(5, Math.min(60, s.getAutoRefreshIntervalSec()));
+        int interval = s.getAutoRefreshIntervalSec() == null ? 10 : Math.max(2, Math.min(60, s.getAutoRefreshIntervalSec()));
         LocalDateTime lastRef = s.getLastAttemptAt() != null ? s.getLastAttemptAt() : s.getLastSyncAt();
         if (lastRef == null) return true;
         return Duration.between(lastRef, now).getSeconds() >= interval;

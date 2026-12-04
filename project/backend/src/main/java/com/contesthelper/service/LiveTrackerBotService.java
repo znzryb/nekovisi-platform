@@ -89,6 +89,82 @@ public class LiveTrackerBotService {
     ) {
     }
 
+    /** 查询 OneBot 在线状态、登录账号及已加入的 QQ 群列表（供前端下拉直接选群）。 */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> fetchOneBotStatusAndGroups(Map<String, Object> cfg) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        String baseUrl = cfg == null ? "" : strOrEmpty(cfg.get("onebot_http_url")).trim().replaceAll("/+$", "");
+        String token = cfg == null ? "" : strOrEmpty(cfg.get("onebot_access_token")).trim();
+        out.put("enabled", cfg != null && boolVal(cfg.get("onebot_enabled"), false));
+        out.put("http_url", baseUrl);
+        out.put("online", false);
+        out.put("groups", List.of());
+
+        if (baseUrl.isEmpty()) {
+            out.put("error", "未配置 OneBot HTTP 地址");
+            return out;
+        }
+        try {
+            Map<String, Object> statusResp = callOneBotApi(baseUrl, token, "/get_status", Map.of());
+            Map<String, Object> statusData = statusResp.get("data") instanceof Map<?, ?> m
+                    ? (Map<String, Object>) m : Map.of();
+            boolean online = boolVal(statusData.get("online"), false) && boolVal(statusData.get("good"), true);
+            out.put("online", online);
+
+            try {
+                Map<String, Object> loginResp = callOneBotApi(baseUrl, token, "/get_login_info", Map.of());
+                if (loginResp.get("data") instanceof Map<?, ?> lm) {
+                    out.put("user_id", strOrEmpty(lm.get("user_id")));
+                    out.put("nickname", strOrEmpty(lm.get("nickname")));
+                }
+            } catch (Exception ignored) {
+            }
+
+            try {
+                Map<String, Object> groupResp = callOneBotApi(baseUrl, token, "/get_group_list", Map.of());
+                List<Map<String, Object>> groups = new ArrayList<>();
+                if (groupResp.get("data") instanceof List<?> rawList) {
+                    for (Object item : rawList) {
+                        if (!(item instanceof Map<?, ?> gm)) continue;
+                        Map<String, Object> g = new LinkedHashMap<>();
+                        g.put("group_id", strOrEmpty(gm.get("group_id")));
+                        g.put("group_name", strOrEmpty(gm.get("group_name")));
+                        g.put("member_count", gm.get("member_count"));
+                        groups.add(g);
+                    }
+                }
+                out.put("groups", groups);
+            } catch (Exception ignored) {
+            }
+            return out;
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            out.put("error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            return out;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> callOneBotApi(String baseUrl, String token, String path, Map<String, Object> payload)
+            throws Exception {
+        String json = mapper.writeValueAsString(payload == null ? Map.of() : payload);
+        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl + path))
+                .timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "application/json; charset=utf-8")
+                .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8));
+        if (token != null && !token.isEmpty()) {
+            reqBuilder.header("Authorization", "Bearer " + token);
+        }
+        HttpResponse<String> resp = httpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IllegalStateException("OneBot HTTP " + resp.statusCode());
+        }
+        return mapper.readValue(resp.body(), Map.class);
+    }
+
     // ==================== 格式化消息 ====================
 
     public String formatNewTaskMessage(LiveTrackerTask task) {

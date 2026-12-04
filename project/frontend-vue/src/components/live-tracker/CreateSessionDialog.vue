@@ -27,7 +27,7 @@ const sourceType = ref<TrackerSourceType>('rollcall_slot')
 const title = ref('')
 const mode = ref<TrackerMode>('replay')
 const catchupMode = ref<CatchupMode>('all')
-const autoRefreshEnabled = ref(false)
+const autoRefreshEnabled = ref(true)
 const autoRefreshIntervalSec = ref('10')
 
 const slots = ref<RollcallSlotMeta[]>([])
@@ -95,6 +95,7 @@ watch(sourceType, (val) => {
     autoRefreshEnabled.value = false
   } else {
     mode.value = 'live'
+    autoRefreshEnabled.value = true
   }
   if (val === 'oj_direct' && selectedOjConfigId.value) {
     void loadOjContests(selectedOjConfigId.value)
@@ -133,7 +134,7 @@ async function handleCreate() {
     mode: mode.value,
     catchup_mode: catchupMode.value,
     auto_refresh_enabled: mode.value === 'live' && autoRefreshEnabled.value,
-    auto_refresh_interval_sec: Math.max(5, Math.min(60, Number(autoRefreshIntervalSec.value) || 10)),
+    auto_refresh_interval_sec: Math.max(2, Math.min(60, Number(autoRefreshIntervalSec.value) || 10)),
   }
 
   if (sourceType.value === 'rollcall_slot') {
@@ -365,11 +366,11 @@ async function handleCreate() {
             <div class="flex items-center justify-between gap-2 pt-3 sm:pt-4">
               <label class="flex cursor-pointer items-center gap-2 text-xs">
                 <input v-model="autoRefreshEnabled" type="checkbox" class="size-4 accent-primary" />
-                <span>创建后立即开启自动拉取</span>
+                <span>默认开启自动拉取（推荐）</span>
               </label>
               <div class="flex items-center gap-1 text-xs">
                 <span>每</span>
-                <Input v-model="autoRefreshIntervalSec" type="number" min="5" max="60" class="h-7 w-14 text-center text-xs" />
+                <Input v-model="autoRefreshIntervalSec" type="number" min="2" max="60" class="h-7 w-14 text-center text-xs" />
                 <span>秒</span>
               </div>
             </div>

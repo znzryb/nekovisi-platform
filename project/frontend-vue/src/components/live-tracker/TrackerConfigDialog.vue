@@ -3,7 +3,13 @@ import { computed, ref, watch } from 'vue'
 import { Bot, Copy, Plus, RefreshCw, Send, Sparkles, Trash2, X } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 
-import { getTrackerPresets, sendTrackerTestNotify, updateTrackerSession } from '@/api/liveTracker'
+import {
+  getTrackerBotStatus,
+  getTrackerPresets,
+  sendTrackerTestNotify,
+  updateTrackerSession,
+  type TrackerBotStatusResponse,
+} from '@/api/liveTracker'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import type { LiveTrackerBotConfig, LiveTrackerRule, LiveTrackerSession } from '@/types/liveTracker'
@@ -11,6 +17,7 @@ import type { LiveTrackerBotConfig, LiveTrackerRule, LiveTrackerSession } from '
 const props = defineProps<{
   open: boolean
   session: LiveTrackerSession
+  initialTab?: 'rules' | 'bot'
 }>()
 
 const emit = defineEmits<{
@@ -21,6 +28,8 @@ const emit = defineEmits<{
 const activeTab = ref<'rules' | 'bot'>('rules')
 const draftTitle = ref('')
 const draftInterval = ref('10')
+const botStatus = ref<TrackerBotStatusResponse | null>(null)
+const loadingGroups = ref(false)
 const draftCatchup = ref<'all' | 'new_only'>('all')
 const draftRules = ref<LiveTrackerRule[]>([])
 const draftBot = ref<LiveTrackerBotConfig>({
@@ -79,10 +88,25 @@ function initDraft() {
   }
 }
 
+async function loadBotGroups() {
+  loadingGroups.value = true
+  try {
+    botStatus.value = await getTrackerBotStatus(props.session.id)
+  } catch {
+    botStatus.value = null
+  } finally {
+    loadingGroups.value = false
+  }
+}
+
 watch(
-  () => [props.open, props.session.id],
+  () => [props.open, props.session.id, props.initialTab],
   () => {
-    if (props.open) initDraft()
+    if (props.open) {
+      activeTab.value = props.initialTab ?? 'rules'
+      initDraft()
+      void loadBotGroups()
+    }
   },
   { immediate: true },
 )
@@ -128,7 +152,7 @@ async function handleSave() {
   try {
     const updated = await updateTrackerSession(props.session.id, {
       title: draftTitle.value.trim() || props.session.title,
-      auto_refresh_interval_sec: Math.max(5, Math.min(60, Number(draftInterval.value) || 10)),
+      auto_refresh_interval_sec: Math.max(2, Math.min(60, Number(draftInterval.value) || 10)),
       catchup_mode: draftCatchup.value,
       rules_config: draftRules.value,
       bot_config: draftBot.value,
@@ -215,8 +239,8 @@ async function handleTestSend() {
                 <Input v-model="draftTitle" class="h-8 text-xs" />
               </div>
               <div class="space-y-1">
-                <label class="text-xs font-medium text-muted-foreground">自动拉取间隔（5–60 秒）</label>
-                <Input v-model="draftInterval" type="number" min="5" max="60" class="h-8 text-xs" />
+                <label class="text-xs font-medium text-muted-foreground">自动拉取间隔（2–60 秒）</label>
+                <Input v-model="draftInterval" type="number" min="2" max="60" class="h-8 text-xs" />
               </div>
               <div class="space-y-1">
                 <label class="text-xs font-medium text-muted-foreground">中途接入策略</label>
@@ -334,15 +358,34 @@ async function handleTestSend() {
           <!-- Tab 2: QQ 机器人与 Webhook -->
           <template v-else>
             <div class="space-y-3 rounded-lg border p-4">
-              <div class="flex items-center justify-between">
-                <label class="flex cursor-pointer items-center gap-2 text-sm font-semibold">
-                  <input v-model="draftBot.onebot_enabled" type="checkbox" class="size-4 accent-primary" />
-                  <span>启用 QQ 群机器人（OneBot v11 · 兼容 NapCat / Lagrange）</span>
-                </label>
-                <Button variant="outline" size="sm" class="h-7 text-xs" :disabled="testing" @click="handleTestSend">
-                  <Send class="mr-1 size-3" />
-                  发测试消息到测试群
-                </Button>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="flex cursor-pointer items-center gap-2 text-sm font-semibold">
+                    <input v-model="draftBot.onebot_enabled" type="checkbox" class="size-4 accent-primary" />
+                    <span>启用 QQ 群机器人（OneBot v11）</span>
+                  </label>
+                  <span
+                    v-if="botStatus"
+                    class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                    :class="
+                      botStatus.online
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-destructive/15 text-destructive'
+                    "
+                  >
+                    {{ botStatus.online ? `在线：${botStatus.nickname || botStatus.user_id}` : `未连接${botStatus.error ? ` (${botStatus.error})` : ''}` }}
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <Button variant="outline" size="sm" class="h-7 text-xs" :disabled="loadingGroups" @click="loadBotGroups">
+                    <RefreshCw class="mr-1 size-3" :class="loadingGroups && 'animate-spin'" />
+                    刷新群列表
+                  </Button>
+                  <Button variant="outline" size="sm" class="h-7 text-xs" :disabled="testing" @click="handleTestSend">
+                    <Send class="mr-1 size-3" />
+                    发测试消息到测试群
+                  </Button>
+                </div>
               </div>
 
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -355,12 +398,32 @@ async function handleTestSend() {
                   <Input v-model="draftBot.onebot_access_token" type="password" placeholder="若 NapCat 未设可留空" class="h-8 text-xs font-mono" />
                 </div>
                 <div class="space-y-1">
-                  <label class="text-[11px] text-muted-foreground">正式志愿者总群 QQ 号</label>
-                  <Input v-model="draftBot.default_group_id" placeholder="例如 123456789" class="h-8 text-xs font-mono" />
+                  <label class="text-[11px] text-muted-foreground">正式志愿者总群（实时模式发送目标）</label>
+                  <select
+                    v-if="(botStatus?.groups?.length ?? 0) > 0"
+                    v-model="draftBot.default_group_id"
+                    class="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="">-- 请选择 QQ 群 --</option>
+                    <option v-for="g in botStatus!.groups" :key="g.group_id" :value="g.group_id">
+                      {{ g.group_name }} ({{ g.group_id }}{{ g.member_count ? ` · ${g.member_count}人` : '' }})
+                    </option>
+                  </select>
+                  <Input v-model="draftBot.default_group_id" placeholder="或直接输入群号，如 1131041530" class="h-8 text-xs font-mono" />
                 </div>
                 <div class="space-y-1">
-                  <label class="text-[11px] text-muted-foreground">测试/演练专用 QQ 群号</label>
-                  <Input v-model="draftBot.test_group_id" placeholder="用于试发与回放测试，隔离正式群" class="h-8 text-xs font-mono" />
+                  <label class="text-[11px] text-muted-foreground">测试/演练专用群（点「试发到测试群」发送目标）</label>
+                  <select
+                    v-if="(botStatus?.groups?.length ?? 0) > 0"
+                    v-model="draftBot.test_group_id"
+                    class="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="">-- 请选择测试 QQ 群 --</option>
+                    <option v-for="g in botStatus!.groups" :key="g.group_id" :value="g.group_id">
+                      {{ g.group_name }} ({{ g.group_id }}{{ g.member_count ? ` · ${g.member_count}人` : '' }})
+                    </option>
+                  </select>
+                  <Input v-model="draftBot.test_group_id" placeholder="或直接输入测试群号，如 1131041530" class="h-8 text-xs font-mono" />
                 </div>
               </div>
 
@@ -407,7 +470,17 @@ async function handleTestSend() {
                 </div>
                 <div v-for="(rt, idx) in draftBot.room_group_routes" :key="idx" class="flex items-center gap-2">
                   <Input v-model="rt.room_pattern" placeholder="机房关键词/正则，如 141" class="h-8 text-xs" />
-                  <Input v-model="rt.group_id" placeholder="对应 QQ 群号" class="h-8 font-mono text-xs" />
+                  <select
+                    v-if="(botStatus?.groups?.length ?? 0) > 0"
+                    v-model="rt.group_id"
+                    class="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="">选择对应 QQ 群</option>
+                    <option v-for="g in botStatus!.groups" :key="g.group_id" :value="g.group_id">
+                      {{ g.group_name }} ({{ g.group_id }})
+                    </option>
+                  </select>
+                  <Input v-else v-model="rt.group_id" placeholder="对应 QQ 群号" class="h-8 font-mono text-xs" />
                   <Button variant="ghost" size="icon" class="size-8 shrink-0" @click="removeRoomRoute(idx)">
                     <Trash2 class="size-3.5 text-destructive" />
                   </Button>

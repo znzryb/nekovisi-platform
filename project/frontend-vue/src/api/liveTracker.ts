@@ -105,6 +105,26 @@ export function retryTrackerTaskPush(sessionId: number, taskId: number, useTestG
   )
 }
 
+export interface OneBotGroupInfo {
+  group_id: string
+  group_name: string
+  member_count?: number
+}
+
+export interface TrackerBotStatusResponse {
+  enabled: boolean
+  http_url: string
+  online: boolean
+  user_id?: string
+  nickname?: string
+  groups: OneBotGroupInfo[]
+  error?: string
+}
+
+export function getTrackerBotStatus(sessionId: number) {
+  return request<TrackerBotStatusResponse>(`/api/live-tracker/sessions/${sessionId}/bot-status`)
+}
+
 export function sendTrackerTestNotify(sessionId: number, useTestGroup = true, message?: string) {
   return request<{ ok: boolean; channel: string; target: string; error?: string }>(
     `/api/live-tracker/sessions/${sessionId}/test-notify`,

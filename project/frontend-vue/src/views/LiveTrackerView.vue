@@ -33,15 +33,18 @@ import { toast } from 'vue-sonner'
 import {
   applyTrackerTaskAction,
   deleteTrackerSession,
+  getTrackerBotStatus,
   getTrackerExportUrl,
   getTrackerSessionState,
   listTrackerSessions,
   pushReplaySample,
   resetTrackerTasks,
   retryTrackerTaskPush,
+  sendTrackerTestNotify,
   simulateGroupReply,
   syncTrackerSession,
   updateTrackerSession,
+  type TrackerBotStatusResponse,
 } from '@/api/liveTracker'
 import CreateSessionDialog from '@/components/live-tracker/CreateSessionDialog.vue'
 import TrackerConfigDialog from '@/components/live-tracker/TrackerConfigDialog.vue'
@@ -76,6 +79,10 @@ const syncing = ref(false)
 const createOpen = ref(false)
 const createInitialContestId = ref<number | null>(null)
 const configOpen = ref(false)
+const configInitialTab = ref<'rules' | 'bot'>('rules')
+const botStatus = ref<TrackerBotStatusResponse | null>(null)
+const pushingTaskKey = ref<string | null>(null)
+const sendingQuickTest = ref(false)
 
 const workspaceTab = ref<'tasks' | 'map' | 'scoreboard' | 'logs'>('tasks')
 const soundMuted = ref(false)
@@ -288,16 +295,63 @@ async function loadState(id: number, silent = false) {
   }
 }
 
+async function loadBotStatus(id: number) {
+  try {
+    botStatus.value = await getTrackerBotStatus(id)
+  } catch {
+    botStatus.value = null
+  }
+}
+
 watch(activeSessionId, (id) => {
   if (id != null) {
     void loadState(id)
+    void loadBotStatus(id)
   } else {
     activeSession.value = null
     dataset.value = null
     persistedTasks.value = []
     pushLogs.value = []
+    botStatus.value = null
   }
 })
+
+async function handleQuickSelectGroup(groupId: string) {
+  if (!activeSession.value) return
+  try {
+    const field = isReplayMode.value ? 'test_group_id' : 'default_group_id'
+    const updated = await updateTrackerSession(activeSession.value.id, {
+      bot_config: {
+        ...activeSession.value.bot_config,
+        onebot_enabled: true,
+        [field]: groupId,
+      },
+    })
+    activeSession.value = updated
+    const grpName = botStatus.value?.groups.find((g) => g.group_id === groupId)?.group_name || groupId
+    toast.success(`已将${isReplayMode.value ? '测试演练群' : '正式通知群'}切换为「${grpName}」`)
+  } catch (err) {
+    toast.error(`切换群聊失败：${(err as Error).message}`)
+  }
+}
+
+async function handleQuickTestNotify() {
+  if (!activeSession.value) return
+  sendingQuickTest.value = true
+  try {
+    const res = await sendTrackerTestNotify(activeSession.value.id, isReplayMode.value)
+    await loadState(activeSession.value.id, true)
+    if (res.ok) {
+      toast.success(`测试消息已发往 QQ 群 ${res.target}（通道：${res.channel}）`)
+    } else {
+      toast.error(`发送失败：${res.error || '请检查机器人配置'}`)
+    }
+  } catch (err) {
+    toast.error(`发送失败：${(err as Error).message}`)
+  } finally {
+    sendingQuickTest.value = false
+  }
+}
 
 function startFrontendPoll() {
   stopFrontendPoll()
@@ -363,7 +417,10 @@ async function switchMode(nextMode: 'live' | 'replay') {
   if (!activeSession.value || activeSession.value.mode === nextMode) return
   stopPlayback()
   try {
-    const updated = await updateTrackerSession(activeSession.value.id, { mode: nextMode })
+    const updated = await updateTrackerSession(activeSession.value.id, {
+      mode: nextMode,
+      ...(nextMode === 'live' ? { auto_refresh_enabled: true } : {}),
+    })
     activeSession.value = updated
     if (nextMode === 'replay') {
       cursorSec.value = 0
@@ -371,7 +428,7 @@ async function switchMode(nextMode: 'live' | 'replay') {
       toast.info('已进入「历史时间轴回放」模式（默认静音防炸群）')
     } else {
       await loadState(updated.id, true)
-      toast.success('已切换回「实时追踪」模式')
+      toast.success(`已切换回「实时追踪」模式（自动更新已默认开启，每 ${updated.auto_refresh_interval_sec} 秒拉取）`)
     }
   } catch (err) {
     toast.error(`切换模式失败：${(err as Error).message}`)
@@ -499,11 +556,13 @@ async function handleTaskAction(
 
 async function handleTestPushTask(task: LiveTrackerTask) {
   if (!activeSession.value) return
+  const key = `${task.id}-${task.dedupe_key}`
+  pushingTaskKey.value = key
   try {
     if (isReplayMode.value) {
-      const realSend = activeSession.value.bot_config?.onebot_enabled || activeSession.value.bot_config?.webhook_enabled
+      // 用户主动点击「试发到测试群」时，始终要求后端真发到测试群（不依赖前端可能滞后的缓存开关）
       const res = await pushReplaySample(activeSession.value.id, {
-        real_send: Boolean(realSend),
+        real_send: true,
         seq_no: task.seq_no,
         rule_type: task.rule_type,
         title: task.title,
@@ -517,16 +576,22 @@ async function handleTestPushTask(task: LiveTrackerTask) {
         trigger_time_sec: task.trigger_time_sec,
       })
       await loadState(activeSession.value.id, true)
-      if (res.ok) toast.success(`演练任务 #${task.seq_no} 已${res.channel === 'simulated' ? '记录模拟日志' : `试发至测试群 ${res.target}`}`)
-      else toast.error(`试发失败：${res.error}`)
+      if (res.ok) {
+        const grpName = botStatus.value?.groups.find((g) => g.group_id === res.target)?.group_name
+        toast.success(`任务 #${task.seq_no} 已发送到测试群 ${grpName ? `${grpName} (${res.target})` : res.target}`)
+      } else {
+        toast.error(`试发失败：${res.error || '请检查 QQ 机器人与测试群配置'}`)
+      }
     } else {
       const res = await retryTrackerTaskPush(activeSession.value.id, task.id, false)
       await loadState(activeSession.value.id, true)
-      if (res.ok) toast.success(`任务 #${task.seq_no} 推送成功（${res.channel}）`)
-      else toast.error(`推送失败：${res.error}`)
+      if (res.ok) toast.success(`任务 #${task.seq_no} 已推送到群 ${res.target || ''}（${res.channel}）`)
+      else toast.error(`推送失败：${res.error || '请检查机器人配置'}`)
     }
   } catch (err) {
     toast.error(`推送失败：${(err as Error).message}`)
+  } finally {
+    pushingTaskKey.value = null
   }
 }
 
@@ -651,7 +716,7 @@ function onSessionCreated(s: LiveTrackerSession) {
             <VolumeX v-if="soundMuted" class="size-3.5 text-muted-foreground" />
             <Volume2 v-else class="size-3.5 text-primary" />
           </Button>
-          <Button variant="outline" size="sm" class="h-8 text-xs" @click="configOpen = true">
+          <Button variant="outline" size="sm" class="h-8 text-xs" @click="configInitialTab = 'rules'; configOpen = true">
             <Settings2 class="mr-1 size-3.5" />
             规则 / 机器人
           </Button>
@@ -737,6 +802,61 @@ function onSessionCreated(s: LiveTrackerSession) {
               <AlertTriangle class="size-3.5" />
               {{ activeSession.last_error }}
             </span>
+          </div>
+        </div>
+
+        <!-- 快捷 QQ 机器人状态与群聊选择条（随时可见，不用翻弹窗即可选群） -->
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/25 px-3 py-2 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              class="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
+              :class="
+                botStatus?.online
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              "
+            >
+              <span class="size-2 rounded-full" :class="botStatus?.online ? 'bg-emerald-500' : 'bg-amber-500'" />
+              {{ botStatus?.online ? `QQ 机器人在线：${botStatus.nickname || botStatus.user_id}` : 'QQ 机器人未连接' }}
+            </span>
+
+            <span class="text-muted-foreground">
+              {{ isReplayMode ? '测试发送群：' : '正式派发群：' }}
+            </span>
+
+            <select
+              v-if="(botStatus?.groups?.length ?? 0) > 0"
+              :value="isReplayMode ? (activeSession.bot_config?.test_group_id || '') : (activeSession.bot_config?.default_group_id || '')"
+              class="h-7 max-w-64 rounded-md border border-input bg-background px-2 text-xs font-medium"
+              @change="(e) => handleQuickSelectGroup((e.target as HTMLSelectElement).value)"
+            >
+              <option value="">-- 请选择发送目标 QQ 群 --</option>
+              <option v-for="g in botStatus!.groups" :key="g.group_id" :value="g.group_id">
+                {{ g.group_name }} ({{ g.group_id }})
+              </option>
+            </select>
+            <span v-else class="font-mono text-xs font-medium">
+              {{ (isReplayMode ? activeSession.bot_config?.test_group_id : activeSession.bot_config?.default_group_id) || '未选择群聊' }}
+            </span>
+
+            <span
+              v-if="activeSession.source_type === 'rollcall_slot'"
+              class="rounded bg-blue-500/10 px-2 py-0.5 text-[11px] text-blue-700 dark:text-blue-300"
+            >
+              当前为历史离线槽位；正式赛请点「新建追踪会话」选本地比赛或 OJ 直连，默认每 10 秒自动实时拉取 DOMjudge
+            </span>
+          </div>
+
+          <div class="flex items-center gap-1.5">
+            <Button variant="outline" size="sm" class="h-7 text-xs" :disabled="sendingQuickTest" @click="handleQuickTestNotify">
+              <Loader2 v-if="sendingQuickTest" class="mr-1 size-3 animate-spin" />
+              <Send v-else class="mr-1 size-3" />
+              发测试消息
+            </Button>
+            <Button variant="outline" size="sm" class="h-7 text-xs" @click="configInitialTab = 'bot'; configOpen = true">
+              <Bot class="mr-1 size-3" />
+              配置群聊 / 分机房路由
+            </Button>
           </div>
         </div>
 
@@ -1094,8 +1214,15 @@ function onSessionCreated(s: LiveTrackerSession) {
                     <RotateCcw class="mr-1 size-3" />退回
                   </Button>
                 </template>
-                <Button variant="outline" size="sm" class="h-7 text-xs" @click="handleTestPushTask(t)">
-                  <Send class="mr-1 size-3" />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  class="h-7 text-xs"
+                  :disabled="pushingTaskKey === `${t.id}-${t.dedupe_key}`"
+                  @click="handleTestPushTask(t)"
+                >
+                  <Loader2 v-if="pushingTaskKey === `${t.id}-${t.dedupe_key}`" class="mr-1 size-3 animate-spin" />
+                  <Send v-else class="mr-1 size-3" />
                   {{ isReplayMode ? '试发到测试群' : t.notified ? '重推群' : '推群' }}
                 </Button>
               </div>
@@ -1216,7 +1343,8 @@ function onSessionCreated(s: LiveTrackerSession) {
       v-if="activeSession"
       v-model:open="configOpen"
       :session="activeSession"
-      @updated="(u) => { activeSession = u; void loadState(u.id, true) }"
+      :initial-tab="configInitialTab"
+      @updated="(u) => { activeSession = u; void loadState(u.id, true); void loadBotStatus(u.id) }"
     />
   </div>
 </template>

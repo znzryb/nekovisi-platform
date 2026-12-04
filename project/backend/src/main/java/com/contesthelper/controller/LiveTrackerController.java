@@ -91,6 +91,11 @@ public class LiveTrackerController {
         return trackerService.retryTaskPush(id, taskId, useTestGroup);
     }
 
+    @GetMapping("/sessions/{id}/bot-status")
+    public Map<String, Object> botStatus(@PathVariable Long id) {
+        return trackerService.getBotStatusAndGroups(id);
+    }
+
     @PostMapping("/sessions/{id}/test-notify")
     public Map<String, Object> testNotify(@PathVariable Long id,
                                           @RequestBody(required = false) Map<String, Object> body) {

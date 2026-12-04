@@ -156,7 +156,7 @@ public class LiveTrackerService {
         if (!Set.of("all", "new_only").contains(catchupMode)) catchupMode = "all";
 
         int interval = clampInterval(toInt(body.get("auto_refresh_interval_sec"), 10));
-        boolean autoRefresh = "live".equals(mode) && boolVal(body.get("auto_refresh_enabled"), false);
+        boolean autoRefresh = "live".equals(mode) && boolVal(body.get("auto_refresh_enabled"), true);
 
         List<Map<String, Object>> rules = body.get("rules_config") instanceof List<?> list && !list.isEmpty()
                 ? (List<Map<String, Object>>) list
@@ -211,9 +211,13 @@ public class LiveTrackerService {
             if (body.containsKey("mode")) {
                 String m = strOr(body.get("mode"), s.getMode()).trim().toLowerCase(Locale.ROOT);
                 if (Set.of("live", "replay").contains(m)) {
+                    String prevMode = s.getMode();
                     s.setMode(m);
                     if ("replay".equals(m)) {
                         s.setAutoRefreshEnabled(false);
+                    } else if ("live".equals(m) && !"live".equals(prevMode) && !body.containsKey("auto_refresh_enabled")) {
+                        // 切换到实时追踪模式默认开启自动更新
+                        s.setAutoRefreshEnabled(true);
                     }
                 }
             }
@@ -823,10 +827,26 @@ public class LiveTrackerService {
         return out;
     }
 
+    /** 查询当前会话绑定的 OneBot 在线状态及 QQ 群列表（供前端下拉选择群聊）。 */
+    public Map<String, Object> getBotStatusAndGroups(Long sessionId) {
+        LiveTrackerSession s = getSession(sessionId);
+        return botService.fetchOneBotStatusAndGroups(s.getBotConfig());
+    }
+
     /** 历史时间轴回放时单条试发或演练日志写入（强制仅发测试群或静音记录，绝不炸正式群）。 */
     public Map<String, Object> pushReplaySample(Long sessionId, Map<String, Object> body) {
         LiveTrackerSession s = getSession(sessionId);
-        boolean realSend = boolVal(body.get("real_send"), false);
+        boolean realSend = boolVal(body.get("real_send"), true);
+        Map<String, Object> cfg = s.getBotConfig() == null ? Map.of() : s.getBotConfig();
+        boolean anyChannelOn = boolVal(cfg.get("onebot_enabled"), false) || boolVal(cfg.get("webhook_enabled"), false);
+        if (realSend && !anyChannelOn) {
+            return Map.of(
+                    "ok", false,
+                    "channel", "none",
+                    "target", "",
+                    "error", "尚未启用 QQ 机器人或 Webhook，请先点击「配置群聊 / 机器人」开启并选择测试群"
+            );
+        }
         int seqNo = toInt(body.get("seq_no"), 1);
         LiveTrackerTask virtualTask = LiveTrackerTask.builder()
                 .sessionId(sessionId)
@@ -849,6 +869,7 @@ public class LiveTrackerService {
                 "ok", outcome.ok(),
                 "channel", outcome.channel(),
                 "target", strOr(outcome.target(), ""),
+                "remote_message_id", strOr(outcome.remoteMessageId(), ""),
                 "error", strOr(outcome.errorMessage(), "")
         );
     }
@@ -1603,7 +1624,7 @@ public class LiveTrackerService {
     }
 
     private static int clampInterval(int v) {
-        return Math.max(5, Math.min(60, v));
+        return Math.max(2, Math.min(60, v));
     }
 
     static int parseReltimeToSec(String raw) {
