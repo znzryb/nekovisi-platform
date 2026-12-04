@@ -431,16 +431,10 @@ async function handleManualSync() {
   try {
     const res = await syncTrackerSession(activeSession.value.id)
     await loadState(activeSession.value.id, true)
-    if (res.flood_guarded) {
-      toast.warning(
-        `🛡️ 已触发防炸群保护：本轮新增 ${res.created_tasks} 条任务（超过 5 条阈值），已全部入库但未批量推群`,
-      )
-    } else {
-      toast.success(
-        `已同步：${res.team_count} 队 / ${res.submission_count} 提交` +
-          (res.created_tasks > 0 ? `，新增 ${res.created_tasks} 条派发任务` : ''),
-      )
-    }
+    toast.success(
+      `已同步：${res.team_count} 队 / ${res.submission_count} 提交` +
+        (res.created_tasks > 0 ? `，新增 ${res.created_tasks} 条派发任务` : ''),
+    )
   } catch (err) {
     toast.error(`同步失败：${(err as Error).message}`)
   } finally {
@@ -496,7 +490,7 @@ async function switchMode(nextMode: 'live' | 'replay') {
   if (!activeSession.value || activeSession.value.mode === nextMode) return
   if (nextMode === 'live' && activeSession.value.source_type === 'rollcall_slot') {
     const ok = window.confirm(
-      '当前为历史比赛离线槽位，切换到「实时追踪模式」会立即对账任务（后端已内置单轮 >5 条自动防炸群保护）。确认切换？',
+      '当前为历史比赛离线槽位，切换到「实时追踪模式」会立即对账任务（如需随时中止可点红色「紧急急停」）。确认切换？',
     )
     if (!ok) return
   }
