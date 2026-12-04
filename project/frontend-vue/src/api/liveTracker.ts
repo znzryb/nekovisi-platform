@@ -77,7 +77,20 @@ export function syncTrackerSession(id: number) {
     created_tasks: number
     cancelled_tasks: number
     anomaly_tasks: number
+    flood_guarded?: boolean
   }>(`/api/live-tracker/sessions/${id}/sync`, { method: 'POST' })
+}
+
+export function emergencyStopTracker(id: number) {
+  return request<LiveTrackerSession>(`/api/live-tracker/sessions/${id}/emergency-stop`, {
+    method: 'POST',
+  })
+}
+
+export function resumeTracker(id: number, autoRefresh = true) {
+  return request<LiveTrackerSession>(`/api/live-tracker/sessions/${id}/resume?auto_refresh=${autoRefresh}`, {
+    method: 'POST',
+  })
 }
 
 export function resetTrackerTasks(id: number, reEvaluate = false) {

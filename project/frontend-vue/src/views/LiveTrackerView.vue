@@ -14,6 +14,7 @@ import {
   ListChecks,
   Loader2,
   MapPin,
+  OctagonAlert,
   Pause,
   Play,
   Plus,
@@ -33,12 +34,14 @@ import { toast } from 'vue-sonner'
 import {
   applyTrackerTaskAction,
   deleteTrackerSession,
+  emergencyStopTracker,
   getTrackerBotStatus,
   getTrackerExportUrl,
   getTrackerSessionState,
   listTrackerSessions,
   pushReplaySample,
   resetTrackerTasks,
+  resumeTracker,
   retryTrackerTaskPush,
   sendTrackerTestNotify,
   simulateGroupReply,
@@ -116,6 +119,8 @@ const simMessage = ref('接 1')
 const simRunning = ref(false)
 
 const isReplayMode = computed(() => activeSession.value?.mode === 'replay')
+const isEmergencyStopped = computed(() => Boolean(activeSession.value?.bot_config?.emergency_stopped))
+const emergencyBusy = ref(false)
 
 const maxDurationSec = computed(() => {
   const fromDs = dataset.value?.duration_sec ?? 0
@@ -426,10 +431,16 @@ async function handleManualSync() {
   try {
     const res = await syncTrackerSession(activeSession.value.id)
     await loadState(activeSession.value.id, true)
-    toast.success(
-      `已同步：${res.team_count} 队 / ${res.submission_count} 提交` +
-        (res.created_tasks > 0 ? `，新增 ${res.created_tasks} 条派发任务` : ''),
-    )
+    if (res.flood_guarded) {
+      toast.warning(
+        `🛡️ 已触发防炸群保护：本轮新增 ${res.created_tasks} 条任务（超过 5 条阈值），已全部入库但未批量推群`,
+      )
+    } else {
+      toast.success(
+        `已同步：${res.team_count} 队 / ${res.submission_count} 提交` +
+          (res.created_tasks > 0 ? `，新增 ${res.created_tasks} 条派发任务` : ''),
+      )
+    }
   } catch (err) {
     toast.error(`同步失败：${(err as Error).message}`)
   } finally {
@@ -452,13 +463,48 @@ async function toggleAutoRefresh() {
   }
 }
 
+async function handleEmergencyStop() {
+  if (!activeSession.value) return
+  emergencyBusy.value = true
+  try {
+    const updated = await emergencyStopTracker(activeSession.value.id)
+    activeSession.value = updated
+    stopPlayback()
+    toast.error('🛑 已触发紧急急停：自动拉取与 QQ 群自动推送已立即熔断！')
+  } catch (err) {
+    toast.error(`急停失败：${(err as Error).message}`)
+  } finally {
+    emergencyBusy.value = false
+  }
+}
+
+async function handleResumeFromEmergencyStop() {
+  if (!activeSession.value) return
+  emergencyBusy.value = true
+  try {
+    const updated = await resumeTracker(activeSession.value.id, !isReplayMode.value)
+    activeSession.value = updated
+    toast.success('✅ 已解除急停并恢复正常运行')
+  } catch (err) {
+    toast.error(`恢复失败：${(err as Error).message}`)
+  } finally {
+    emergencyBusy.value = false
+  }
+}
+
 async function switchMode(nextMode: 'live' | 'replay') {
   if (!activeSession.value || activeSession.value.mode === nextMode) return
+  if (nextMode === 'live' && activeSession.value.source_type === 'rollcall_slot') {
+    const ok = window.confirm(
+      '当前为历史比赛离线槽位，切换到「实时追踪模式」会立即对账任务（后端已内置单轮 >5 条自动防炸群保护）。确认切换？',
+    )
+    if (!ok) return
+  }
   stopPlayback()
   try {
     const updated = await updateTrackerSession(activeSession.value.id, {
       mode: nextMode,
-      ...(nextMode === 'live' ? { auto_refresh_enabled: true } : {}),
+      ...(nextMode === 'live' ? { auto_refresh_enabled: !isEmergencyStopped.value } : {}),
     })
     activeSession.value = updated
     if (nextMode === 'replay') {
@@ -797,6 +843,20 @@ function onSessionCreated(s: LiveTrackerSession) {
     </div>
 
     <template v-else-if="activeSession">
+      <!-- 急停熔断警示横幅 -->
+      <div
+        v-if="isEmergencyStopped"
+        class="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-destructive bg-destructive/10 px-4 py-3 text-destructive"
+      >
+        <div class="flex items-center gap-2.5 text-sm font-semibold">
+          <OctagonAlert class="size-5 shrink-0" />
+          <span>🛑 当前处于紧急急停状态：后台自动拉取与 QQ 群自动推送已全部熔断，不会向任何群发送消息</span>
+        </div>
+        <Button size="sm" variant="destructive" :disabled="emergencyBusy" @click="handleResumeFromEmergencyStop">
+          解除急停并恢复运行
+        </Button>
+      </div>
+
       <!-- 模式控制条 + 实时状态 / 历史时间轴控制条 -->
       <div class="space-y-3 rounded-xl border bg-card p-3.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -833,12 +893,36 @@ function onSessionCreated(s: LiveTrackerSession) {
                 :variant="activeSession.auto_refresh_enabled ? 'default' : 'outline'"
                 size="sm"
                 class="h-8 text-xs"
+                :disabled="isEmergencyStopped"
                 @click="toggleAutoRefresh"
               >
                 <Clock class="mr-1 size-3.5" />
                 {{ activeSession.auto_refresh_enabled ? `自动更新中 (${activeSession.auto_refresh_interval_sec}s)` : '开启自动更新' }}
               </Button>
             </template>
+
+            <!-- 醒目红色紧急急停按钮（无论实时还是回放，一键秒断所有自动拉取与 QQ 推群） -->
+            <Button
+              v-if="!isEmergencyStopped"
+              variant="destructive"
+              size="sm"
+              class="h-8 px-3 text-xs font-bold shadow-sm"
+              :disabled="emergencyBusy"
+              @click="handleEmergencyStop"
+            >
+              <OctagonAlert class="mr-1.5 size-4" />
+              紧急急停（熔断推群）
+            </Button>
+            <Button
+              v-else
+              variant="outline"
+              size="sm"
+              class="h-8 border-destructive text-xs font-semibold text-destructive"
+              :disabled="emergencyBusy"
+              @click="handleResumeFromEmergencyStop"
+            >
+              已急停 · 点击恢复
+            </Button>
           </div>
 
           <div class="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">

@@ -70,6 +70,17 @@ public class LiveTrackerController {
         return trackerService.syncSession(id, false);
     }
 
+    @PostMapping("/sessions/{id}/emergency-stop")
+    public LiveTrackerSession emergencyStop(@PathVariable Long id) {
+        return trackerService.emergencyStop(id);
+    }
+
+    @PostMapping("/sessions/{id}/resume")
+    public LiveTrackerSession resume(@PathVariable Long id,
+                                     @RequestParam(name = "auto_refresh", defaultValue = "true") boolean autoRefresh) {
+        return trackerService.resumeFromEmergencyStop(id, autoRefresh);
+    }
+
     @PostMapping("/sessions/{id}/reset-tasks")
     public Map<String, Object> resetTasks(@PathVariable Long id,
                                           @RequestParam(name = "re_evaluate", defaultValue = "false") boolean reEvaluate) {

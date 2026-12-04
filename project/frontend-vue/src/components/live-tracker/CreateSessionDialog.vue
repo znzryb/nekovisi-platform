@@ -26,7 +26,7 @@ const emit = defineEmits<{
 const sourceType = ref<TrackerSourceType>('rollcall_slot')
 const title = ref('')
 const mode = ref<TrackerMode>('replay')
-const catchupMode = ref<CatchupMode>('all')
+const catchupMode = ref<CatchupMode>('new_only')
 const autoRefreshEnabled = ref(true)
 const autoRefreshIntervalSec = ref('10')
 

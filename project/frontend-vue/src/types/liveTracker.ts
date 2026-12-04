@@ -42,6 +42,7 @@ export interface LiveTrackerBotConfig {
   webhook_secret: string
   location_regex: string
   sound_enabled: boolean
+  emergency_stopped?: boolean
 }
 
 export interface LiveTrackerSession {

@@ -57,6 +57,10 @@ public class LiveTrackerService {
     private final LiveTrackerBotService botService;
 
     private final ConcurrentHashMap<Long, Object> sessionLocks = new ConcurrentHashMap<>();
+    /** 急停熔断标记：按下急停后 0.1s 内立刻打断正在进行的推送循环 */
+    private final ConcurrentHashMap<Long, java.util.concurrent.atomic.AtomicBoolean> emergencyStopFlags = new ConcurrentHashMap<>();
+    /** 单轮同步自动推群上限：超过该阈值（如历史赛误切实时模式）自动熔断防炸群 */
+    private static final int MAX_AUTO_PUSH_PER_SYNC = 5;
 
     public LiveTrackerService(AppProperties props,
                               ObjectMapper mapper,
@@ -152,7 +156,7 @@ public class LiveTrackerService {
         String mode = strOr(body.get("mode"), defaultMode).trim().toLowerCase(Locale.ROOT);
         if (!Set.of("live", "replay").contains(mode)) mode = defaultMode;
 
-        String catchupMode = strOr(body.get("catchup_mode"), "all").trim().toLowerCase(Locale.ROOT);
+        String catchupMode = strOr(body.get("catchup_mode"), "new_only").trim().toLowerCase(Locale.ROOT);
         if (!Set.of("all", "new_only").contains(catchupMode)) catchupMode = "all";
 
         int interval = clampInterval(toInt(body.get("auto_refresh_interval_sec"), 10));
@@ -330,7 +334,7 @@ public class LiveTrackerService {
 
                 ReconcileSummary summary = "live".equals(s.getMode())
                         ? reconcileTasks(s, ds)
-                        : new ReconcileSummary(0, 0, 0);
+                        : new ReconcileSummary(0, 0, 0, false);
 
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("session", s);
@@ -340,6 +344,7 @@ public class LiveTrackerService {
                 out.put("created_tasks", summary.created());
                 out.put("cancelled_tasks", summary.cancelled());
                 out.put("anomaly_tasks", summary.anomalies());
+                out.put("flood_guarded", summary.floodGuarded());
                 return out;
             } catch (Exception e) {
                 s.setLastAttemptOk(false);
@@ -356,7 +361,48 @@ public class LiveTrackerService {
         }
     }
 
-    public record ReconcileSummary(int created, int cancelled, int anomalies) {
+    public record ReconcileSummary(int created, int cancelled, int anomalies, boolean floodGuarded) {
+    }
+
+    /** 紧急急停：立刻中断正在运行的推群循环，关闭自动轮询并持久化急停标记。 */
+    public LiveTrackerSession emergencyStop(Long sessionId) {
+        // 先置内存急停标记（不等待锁），立刻打断可能正在持锁发送的循环
+        emergencyStopFlags.computeIfAbsent(sessionId, k -> new java.util.concurrent.atomic.AtomicBoolean(false)).set(true);
+        synchronized (lockFor(sessionId)) {
+            LiveTrackerSession s = getSession(sessionId);
+            s.setAutoRefreshEnabled(false);
+            Map<String, Object> cfg = new LinkedHashMap<>(LiveTrackerRuleEngine.defaultBotConfig());
+            if (s.getBotConfig() != null) cfg.putAll(s.getBotConfig());
+            cfg.put("emergency_stopped", true);
+            s.setBotConfig(cfg);
+            s.setDataRevision(s.getDataRevision() + 1);
+            s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+            return sessions.save(s);
+        }
+    }
+
+    /** 解除急停并可选恢复自动轮询（不补发急停前已入库的历史任务）。 */
+    public LiveTrackerSession resumeFromEmergencyStop(Long sessionId, boolean enableAutoRefresh) {
+        synchronized (lockFor(sessionId)) {
+            emergencyStopFlags.computeIfAbsent(sessionId, k -> new java.util.concurrent.atomic.AtomicBoolean(false)).set(false);
+            LiveTrackerSession s = getSession(sessionId);
+            Map<String, Object> cfg = new LinkedHashMap<>(LiveTrackerRuleEngine.defaultBotConfig());
+            if (s.getBotConfig() != null) cfg.putAll(s.getBotConfig());
+            cfg.put("emergency_stopped", false);
+            s.setBotConfig(cfg);
+            if ("live".equals(s.getMode()) && enableAutoRefresh) {
+                s.setAutoRefreshEnabled(true);
+            }
+            s.setDataRevision(s.getDataRevision() + 1);
+            s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+            return sessions.save(s);
+        }
+    }
+
+    private boolean isEmergencyStopped(LiveTrackerSession session) {
+        java.util.concurrent.atomic.AtomicBoolean mem = emergencyStopFlags.get(session.getId());
+        if (mem != null && mem.get()) return true;
+        return session.getBotConfig() != null && boolVal(session.getBotConfig().get("emergency_stopped"), false);
     }
 
     /**
@@ -437,7 +483,8 @@ public class LiveTrackerService {
             }
         }
 
-        // 2. 新增（或恢复）期望任务并推送通知
+        // 2. 新增（或恢复）期望任务并推送通知（带急停检测与单轮批量防炸群熔断）
+        List<LiveTrackerTask> toNotify = new ArrayList<>();
         for (LiveTrackerRuleEngine.DesiredTask d : desiredList) {
             LiveTrackerTask existing = existingByKey.get(d.dedupeKey());
             if (existing != null) {
@@ -447,7 +494,7 @@ public class LiveTrackerService {
                     existing.setUpdatedAt(now);
                     existing = tasks.save(existing);
                     if (d.notifyEnabled()) {
-                        dispatchNewTaskNotification(session, existing);
+                        toNotify.add(existing);
                     }
                 }
                 continue;
@@ -492,11 +539,43 @@ public class LiveTrackerService {
             existingByKey.put(created.getDedupeKey(), created);
             createdCount++;
             if (d.notifyEnabled()) {
-                dispatchNewTaskNotification(session, created);
+                toNotify.add(created);
             }
         }
 
-        return new ReconcileSummary(createdCount, cancelledCount, anomalyCount);
+        boolean floodGuarded = false;
+        if (!toNotify.isEmpty()) {
+            if (isEmergencyStopped(session)) {
+                log.info("会话 {} 处于急停状态，已跳过 {} 条任务的自动推送", session.getId(), toNotify.size());
+            } else if (toNotify.size() > MAX_AUTO_PUSH_PER_SYNC) {
+                floodGuarded = true;
+                log.warn("会话 {} 单轮新增 {} 条任务超过防炸群阈值 {}，已自动熔断拦截批量推送",
+                        session.getId(), toNotify.size(), MAX_AUTO_PUSH_PER_SYNC);
+                botService.pushTaskNotification(session, null, "test",
+                        "🛡️【防炸群自动保护】本轮一次性检测到 " + toNotify.size()
+                                + " 条新增任务（超过单轮上限 " + MAX_AUTO_PUSH_PER_SYNC
+                                + " 条），已自动拦截批量推群避免刷屏。任务均已入库，如需发送请在页面单条点击推群。",
+                        true, true);
+            } else {
+                for (int i = 0; i < toNotify.size(); i++) {
+                    if (isEmergencyStopped(session)) {
+                        log.info("会话 {} 推送中途收到急停信号，立即中止剩余 {} 条推送", session.getId(), toNotify.size() - i);
+                        break;
+                    }
+                    dispatchNewTaskNotification(session, toNotify.get(i));
+                    if (i + 1 < toNotify.size()) {
+                        try {
+                            Thread.sleep(400);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        return new ReconcileSummary(createdCount, cancelledCount, anomalyCount, floodGuarded);
     }
 
     private void dispatchNewTaskNotification(LiveTrackerSession session, LiveTrackerTask task) {
