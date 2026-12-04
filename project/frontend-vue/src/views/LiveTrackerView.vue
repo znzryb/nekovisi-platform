@@ -128,10 +128,37 @@ const timelineSnapshot = computed(() => {
   return evaluateTimeline(dataset.value, activeSession.value.rules_config ?? [], limit, activeSession.value.id)
 })
 
-/** 当前展示的任务清单：实时模式取 PostgreSQL 持久化任务；回放模式取时间轴实时计算出的虚拟任务。 */
+/** 当前展示的任务清单：实时模式取持久化任务；回放模式以时间轴虚拟任务为主，同时合并已试发落库任务的实时认领/送达状态。 */
+const persistedByDedupeKey = computed(() => {
+  const map = new Map<string, LiveTrackerTask>()
+  for (const t of persistedTasks.value) {
+    map.set(t.dedupe_key, t)
+  }
+  return map
+})
+
 const activeTasks = computed<LiveTrackerTask[]>(() => {
   if (isReplayMode.value) {
-    return [...(timelineSnapshot.value?.tasks ?? [])].reverse()
+    return [...(timelineSnapshot.value?.tasks ?? [])]
+      .map((vt) => {
+        const persisted = persistedByDedupeKey.value.get(vt.dedupe_key)
+        if (!persisted) return vt
+        return {
+          ...vt,
+          id: persisted.id,
+          seq_no: persisted.seq_no,
+          status: persisted.status,
+          claimed_by: persisted.claimed_by,
+          claimed_by_qq: persisted.claimed_by_qq,
+          claimed_at: persisted.claimed_at,
+          delivered_by: persisted.delivered_by,
+          delivered_at: persisted.delivered_at,
+          notified: persisted.notified,
+          bot_message_id: persisted.bot_message_id,
+          bot_group_id: persisted.bot_group_id,
+        }
+      })
+      .reverse()
   }
   return persistedTasks.value
 })
@@ -356,7 +383,7 @@ async function handleQuickTestNotify() {
 function startFrontendPoll() {
   stopFrontendPoll()
   pollTimer = setInterval(() => {
-    if (activeSessionId.value != null && activeSession.value?.mode === 'live') {
+    if (activeSessionId.value != null && (activeSession.value?.mode === 'live' || persistedTasks.value.length > 0)) {
       void loadState(activeSessionId.value, true)
     }
   }, 3000)
@@ -537,7 +564,8 @@ async function handleTaskAction(
   task: LiveTrackerTask,
   action: 'claim' | 'deliver' | 'unclaim' | 'undo_deliver' | 'cancel',
 ) {
-  if (!activeSession.value || isReplayMode.value) return
+  if (!activeSession.value) return
+  if (isReplayMode.value && !persistedByDedupeKey.value.has(task.dedupe_key)) return
   try {
     await applyTrackerTaskAction(activeSession.value.id, task.id, action, '管理员')
     await loadState(activeSession.value.id, true)
@@ -560,13 +588,20 @@ async function handleTestPushTask(task: LiveTrackerTask) {
   pushingTaskKey.value = key
   try {
     if (isReplayMode.value) {
-      // 用户主动点击「试发到测试群」时，始终要求后端真发到测试群（不依赖前端可能滞后的缓存开关）
+      // 用户主动点击「试发到测试群」时，始终要求后端真发到测试群并落库，方便直接测 QQ 群引用回复核销
       const res = await pushReplaySample(activeSession.value.id, {
         real_send: true,
         seq_no: task.seq_no,
+        dedupe_key: task.dedupe_key,
+        rule_id: task.rule_id,
         rule_type: task.rule_type,
         title: task.title,
         item_label: task.item_label,
+        problem_id: task.problem_id,
+        problem_label: task.problem_label,
+        problem_color: task.problem_color,
+        milestone_count: task.milestone_count,
+        team_id: task.team_id,
         team_name: task.team_name,
         team_org: task.team_org,
         team_group: task.team_group,
@@ -1059,7 +1094,7 @@ function onSessionCreated(s: LiveTrackerSession) {
 
           <div class="flex items-center gap-2 pb-1">
             <Button variant="ghost" size="sm" class="h-7 text-xs" @click="downloadExport('csv')">导出 CSV</Button>
-            <Button v-if="!isReplayMode" variant="ghost" size="sm" class="h-7 text-xs text-muted-foreground" @click="handleResetTasks">
+            <Button v-if="!isReplayMode || persistedTasks.length > 0" variant="ghost" size="sm" class="h-7 text-xs text-muted-foreground" @click="handleResetTasks">
               清空记录
             </Button>
           </div>
@@ -1186,7 +1221,7 @@ function onSessionCreated(s: LiveTrackerSession) {
               </div>
 
               <div class="flex flex-wrap items-center gap-1.5">
-                <template v-if="!isReplayMode && t.status !== 'cancelled'">
+                <template v-if="(!isReplayMode || persistedByDedupeKey.has(t.dedupe_key)) && t.status !== 'cancelled'">
                   <Button
                     v-if="t.status === 'pending'"
                     variant="outline"

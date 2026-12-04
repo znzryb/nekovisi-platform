@@ -140,9 +140,16 @@ export function pushReplaySample(
   payload: {
     real_send: boolean
     seq_no: number
+    dedupe_key?: string
+    rule_id?: string
     rule_type: string
     title: string
     item_label: string
+    problem_id?: string | null
+    problem_label?: string | null
+    problem_color?: string | null
+    milestone_count?: number | null
+    team_id?: string
     team_name: string
     team_org?: string | null
     team_group?: string | null
@@ -152,7 +159,7 @@ export function pushReplaySample(
     trigger_time_sec: number
   },
 ) {
-  return request<{ ok: boolean; channel: string; target: string; error?: string }>(
+  return request<{ ok: boolean; channel: string; target: string; task_seq_no?: number; error?: string }>(
     `/api/live-tracker/sessions/${sessionId}/replay-push`,
     {
       method: 'POST',

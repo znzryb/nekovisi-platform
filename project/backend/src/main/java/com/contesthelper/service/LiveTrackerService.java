@@ -690,6 +690,8 @@ public class LiveTrackerService {
         if (cmd == null) {
             return Map.of("ok", true, "handled", false, "reason", "not_a_command");
         }
+        log.info("收到 OneBot 群指令: action={}, seqNo={}, replyMsgId={}, group={}, sender={}({})",
+                cmd.action(), cmd.seqNo(), cmd.replyMessageId(), cmd.groupId(), cmd.senderName(), cmd.senderQq());
         return executeInboundCommand(authorized, cmd, false);
     }
 
@@ -835,43 +837,109 @@ public class LiveTrackerService {
 
     /** 历史时间轴回放时单条试发或演练日志写入（强制仅发测试群或静音记录，绝不炸正式群）。 */
     public Map<String, Object> pushReplaySample(Long sessionId, Map<String, Object> body) {
-        LiveTrackerSession s = getSession(sessionId);
-        boolean realSend = boolVal(body.get("real_send"), true);
-        Map<String, Object> cfg = s.getBotConfig() == null ? Map.of() : s.getBotConfig();
-        boolean anyChannelOn = boolVal(cfg.get("onebot_enabled"), false) || boolVal(cfg.get("webhook_enabled"), false);
-        if (realSend && !anyChannelOn) {
+        synchronized (lockFor(sessionId)) {
+            LiveTrackerSession s = getSession(sessionId);
+            boolean realSend = boolVal(body.get("real_send"), true);
+            Map<String, Object> cfg = s.getBotConfig() == null ? Map.of() : s.getBotConfig();
+            boolean anyChannelOn = boolVal(cfg.get("onebot_enabled"), false) || boolVal(cfg.get("webhook_enabled"), false);
+            if (realSend && !anyChannelOn) {
+                return Map.of(
+                        "ok", false,
+                        "channel", "none",
+                        "target", "",
+                        "error", "尚未启用 QQ 机器人或 Webhook，请先点击「配置群聊 / 机器人」开启并选择测试群"
+                );
+            }
+
+            int requestedSeq = Math.max(1, toInt(body.get("seq_no"), 1));
+            String ruleType = strOr(body.get("rule_type"), "first_blood");
+            String teamName = strOr(body.get("team_name"), "测试队伍");
+            String title = strOr(body.get("title"), "首 A 气球");
+            String dedupeKey = strOr(body.get("dedupe_key"),
+                    "replay:" + requestedSeq + ":" + ruleType + ":" + teamName).trim();
+
+            LiveTrackerTask task;
+            if (realSend) {
+                // 落库演练任务并绑定 bot_message_id，支持在测试群直接引用回复「接」「已送」「退回」或发「接 1」「送 1」
+                LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+                Optional<LiveTrackerTask> existingOpt = tasks.findBySessionIdAndDedupeKey(sessionId, dedupeKey);
+                if (existingOpt.isPresent()) {
+                    task = existingOpt.get();
+                } else {
+                    int seqToUse = tasks.findBySessionIdAndSeqNo(sessionId, requestedSeq).isEmpty()
+                            ? requestedSeq
+                            : (tasks.findMaxSeqNoBySessionId(sessionId) + 1);
+                    task = LiveTrackerTask.builder()
+                            .sessionId(sessionId)
+                            .seqNo(seqToUse)
+                            .dedupeKey(dedupeKey)
+                            .ruleId(strOr(body.get("rule_id"), "replay"))
+                            .ruleType(ruleType)
+                            .title(title)
+                            .itemLabel(strOr(body.get("item_label"), "16寸金色字母气球"))
+                            .problemId(strOr(body.get("problem_id"), null))
+                            .problemLabel(strOr(body.get("problem_label"), null))
+                            .problemColor(strOr(body.get("problem_color"), null))
+                            .milestoneCount(toInt(body.get("milestone_count"), null))
+                            .teamId(strOr(body.get("team_id"), "replay-team-" + seqToUse))
+                            .teamName(teamName)
+                            .teamOrg(strOr(body.get("team_org"), ""))
+                            .teamGroup(strOr(body.get("team_group"), ""))
+                            .teamStarred(boolVal(body.get("team_starred"), false))
+                            .roomName(strOr(body.get("room_name"), null))
+                            .locationText(strOr(body.get("location_text"), "未分配座位"))
+                            .triggerTimeSec(toInt(body.get("trigger_time_sec"), 0))
+                            .status("pending")
+                            .rejudgeAnomaly(false)
+                            .notified(false)
+                            .createdAt(now)
+                            .updatedAt(now)
+                            .build();
+                    task = tasks.save(task);
+                }
+            } else {
+                task = LiveTrackerTask.builder()
+                        .sessionId(sessionId)
+                        .seqNo(requestedSeq)
+                        .ruleType(ruleType)
+                        .title(title)
+                        .itemLabel(strOr(body.get("item_label"), "16寸金色字母气球"))
+                        .teamName(teamName)
+                        .teamOrg(strOr(body.get("team_org"), ""))
+                        .teamGroup(strOr(body.get("team_group"), ""))
+                        .teamStarred(boolVal(body.get("team_starred"), false))
+                        .roomName(strOr(body.get("room_name"), ""))
+                        .locationText(strOr(body.get("location_text"), "未分配座位"))
+                        .triggerTimeSec(toInt(body.get("trigger_time_sec"), 0))
+                        .build();
+            }
+
+            String msg = "【历史演练】" + botService.formatNewTaskMessage(task);
+            LiveTrackerBotService.PushOutcome outcome =
+                    botService.pushTaskNotification(s, task, "new_task", msg, true, !realSend);
+
+            if (realSend && outcome.ok() && !"simulated".equals(outcome.channel())) {
+                task.setNotified(true);
+                task.setNotifiedAt(LocalDateTime.now(ZoneOffset.UTC));
+                if (outcome.remoteMessageId() != null && !outcome.remoteMessageId().isBlank()) {
+                    task.setBotMessageId(outcome.remoteMessageId());
+                }
+                if ("onebot".equals(outcome.channel()) && outcome.target() != null && !outcome.target().isBlank()) {
+                    task.setBotGroupId(outcome.target());
+                }
+                task.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+                tasks.save(task);
+            }
+
             return Map.of(
-                    "ok", false,
-                    "channel", "none",
-                    "target", "",
-                    "error", "尚未启用 QQ 机器人或 Webhook，请先点击「配置群聊 / 机器人」开启并选择测试群"
+                    "ok", outcome.ok(),
+                    "channel", outcome.channel(),
+                    "target", strOr(outcome.target(), ""),
+                    "remote_message_id", strOr(outcome.remoteMessageId(), ""),
+                    "task_seq_no", task.getSeqNo(),
+                    "error", strOr(outcome.errorMessage(), "")
             );
         }
-        int seqNo = toInt(body.get("seq_no"), 1);
-        LiveTrackerTask virtualTask = LiveTrackerTask.builder()
-                .sessionId(sessionId)
-                .seqNo(seqNo)
-                .ruleType(strOr(body.get("rule_type"), "first_blood"))
-                .title(strOr(body.get("title"), "首 A 气球"))
-                .itemLabel(strOr(body.get("item_label"), "16寸金色字母气球"))
-                .teamName(strOr(body.get("team_name"), "测试队伍"))
-                .teamOrg(strOr(body.get("team_org"), ""))
-                .teamGroup(strOr(body.get("team_group"), ""))
-                .teamStarred(boolVal(body.get("team_starred"), false))
-                .roomName(strOr(body.get("room_name"), ""))
-                .locationText(strOr(body.get("location_text"), "未分配座位"))
-                .triggerTimeSec(toInt(body.get("trigger_time_sec"), 0))
-                .build();
-        String msg = "【历史演练】" + botService.formatNewTaskMessage(virtualTask);
-        LiveTrackerBotService.PushOutcome outcome =
-                botService.pushTaskNotification(s, virtualTask, "new_task", msg, true, !realSend);
-        return Map.of(
-                "ok", outcome.ok(),
-                "channel", outcome.channel(),
-                "target", strOr(outcome.target(), ""),
-                "remote_message_id", strOr(outcome.remoteMessageId(), ""),
-                "error", strOr(outcome.errorMessage(), "")
-        );
     }
 
     public Map<String, Object> retryTaskPush(Long sessionId, Long taskId, boolean useTestGroup) {
