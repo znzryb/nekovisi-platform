@@ -720,7 +720,7 @@ public class LiveTrackerService {
         }
         LiveTrackerBotService.ParsedCommand cmd = botService.parseOneBotEvent(fakeEvent);
         if (cmd == null) {
-            throw ApiException.badRequest("未识别到有效群指令（示例：「接 1」「送 1」「退 1」或带引用回复「已送」）");
+            throw ApiException.badRequest("未识别到有效群指令（示例：「接 1」「已送 1」「退 1」或带引用回复「已送」）");
         }
         return executeInboundCommand(List.of(s), cmd, true);
     }
@@ -860,7 +860,7 @@ public class LiveTrackerService {
 
             LiveTrackerTask task;
             if (realSend) {
-                // 落库演练任务并绑定 bot_message_id，支持在测试群直接引用回复「接」「已送」「退回」或发「接 1」「送 1」
+                // 落库演练任务并绑定 bot_message_id，支持在测试群直接引用回复「接」「已送」「退回」或发「接 1」「已送 1」
                 LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
                 Optional<LiveTrackerTask> existingOpt = tasks.findBySessionIdAndDedupeKey(sessionId, dedupeKey);
                 if (existingOpt.isPresent()) {

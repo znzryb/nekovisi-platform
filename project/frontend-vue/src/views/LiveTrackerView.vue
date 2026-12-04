@@ -1290,7 +1290,7 @@ function onSessionCreated(s: LiveTrackerSession) {
               <span class="text-sm font-semibold">模拟 QQ 群志愿者回复指令</span>
             </div>
             <p class="text-xs text-muted-foreground">
-              无需先开 QQ，可直接在此模拟志愿者在群里发送「接 1」「送 1」「退 1」，测试后端状态流转、防撞单拦截与机器人回执文案（仅实时模式下存在持久化任务编号）。
+              无需先开 QQ，可直接在此模拟志愿者在群里发送「接 1」「已送 1」「退 1」，测试后端状态流转、防撞单拦截与机器人回执文案（仅实时模式下存在持久化任务编号）。
             </p>
             <div class="space-y-2">
               <div class="grid grid-cols-2 gap-2">
@@ -1309,7 +1309,7 @@ function onSessionCreated(s: LiveTrackerSession) {
               </div>
               <div class="flex flex-wrap gap-1.5">
                 <button
-                  v-for="preset in ['接 1', '送 1', '退 1']"
+                  v-for="preset in ['接 1', '已送 1', '退 1']"
                   :key="preset"
                   type="button"
                   class="rounded border px-2 py-0.5 text-[11px] hover:bg-accent"

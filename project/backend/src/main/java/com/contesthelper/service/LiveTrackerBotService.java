@@ -188,7 +188,7 @@ public class LiveTrackerBotService {
         sb.append("位置：").append(loc).append('\n');
         sb.append("选手：").append(teamLine).append('\n');
         sb.append("时间：").append(formatRelTime(task.getTriggerTimeSec())).append('\n');
-        sb.append("👉 群内回复「接 ").append(task.getSeqNo()).append("」认领，「送 ").append(task.getSeqNo())
+        sb.append("👉 群内回复「接 ").append(task.getSeqNo()).append("」认领，「已送 ").append(task.getSeqNo())
                 .append("」核销（或直接引用本条回复「接」「已送」）");
         return sb.toString();
     }
