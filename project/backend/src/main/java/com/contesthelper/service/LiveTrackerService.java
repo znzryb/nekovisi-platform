@@ -469,7 +469,7 @@ public class LiveTrackerService {
                     existing.setUpdatedAt(now);
                     tasks.save(existing);
                     cancelledCount++;
-                    if (Boolean.TRUE.equals(existing.getNotified())) {
+                    if (Boolean.TRUE.equals(existing.getNotified()) && !isEmergencyStopped(session)) {
                         String msg = botService.formatCancelMessage(existing, reason);
                         botService.pushTaskNotification(session, existing, "rejudge_cancel", msg, false, false);
                     }
@@ -848,8 +848,9 @@ public class LiveTrackerService {
             freshSession.setDataRevision(freshSession.getDataRevision() + 1);
             sessions.save(freshSession);
 
-            boolean replyAck = freshSession.getBotConfig() == null
-                    || boolVal(freshSession.getBotConfig().get("reply_ack_enabled"), true);
+            boolean replyAck = !isEmergencyStopped(freshSession)
+                    && (freshSession.getBotConfig() == null
+                        || boolVal(freshSession.getBotConfig().get("reply_ack_enabled"), true));
             if (replyAck && res.ackMessage() != null) {
                 if (simulated) {
                     botService.pushTaskNotification(freshSession, res.task(), "reply_ack", res.ackMessage(), true, true);
