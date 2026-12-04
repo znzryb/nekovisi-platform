@@ -1,0 +1,78 @@
+package com.contesthelper.service;
+
+import com.contesthelper.model.LiveTrackerSession;
+import com.contesthelper.repository.LiveTrackerSessionRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * 实时榜单追踪后台静默自动轮询调度器。
+ *
+ * <ul>
+ *   <li>每 3 秒扫描开启了 {@code autoRefreshEnabled} 且处于 {@code live} 模式的会话</li>
+ *   <li>按单会话 {@code autoRefreshIntervalSec}（5s..60s）节流触发</li>
+ *   <li>同会话防重入；拉取失败静默保留上次成功数据、绝不关停自动更新</li>
+ * </ul>
+ */
+@Component
+public class LiveTrackerScheduler {
+
+    private static final Logger log = LoggerFactory.getLogger(LiveTrackerScheduler.class);
+
+    private final LiveTrackerSessionRepository sessions;
+    private final LiveTrackerService trackerService;
+    private final ConcurrentHashMap<Long, AtomicBoolean> inFlight = new ConcurrentHashMap<>();
+
+    public LiveTrackerScheduler(LiveTrackerSessionRepository sessions,
+                                LiveTrackerService trackerService) {
+        this.sessions = sessions;
+        this.trackerService = trackerService;
+    }
+
+    @Scheduled(fixedDelay = 3000, initialDelay = 5000)
+    public void tick() {
+        List<LiveTrackerSession> active;
+        try {
+            active = sessions.findByModeAndAutoRefreshEnabledTrue("live");
+        } catch (Exception e) {
+            log.debug("读取实时追踪会话失败，跳过本轮调度: {}", e.getMessage());
+            return;
+        }
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        for (LiveTrackerSession s : active) {
+            if ("rollcall_slot".equals(s.getSourceType())) {
+                // 滚榜离线槽位无远端可拉（除非槽位本身更新，此时可手动或随槽位拉取）；跳过高频空轮询，按常规间隔也可同步槽位
+            }
+            if (!isDue(s, now)) {
+                continue;
+            }
+            AtomicBoolean guard = inFlight.computeIfAbsent(s.getId(), k -> new AtomicBoolean(false));
+            if (!guard.compareAndSet(false, true)) {
+                continue;
+            }
+            try {
+                trackerService.syncSession(s.getId(), true);
+            } catch (Throwable t) {
+                log.debug("实时追踪会话 {} 自动轮询异常（已静默忽略）: {}", s.getId(), t.getMessage());
+            } finally {
+                guard.set(false);
+            }
+        }
+    }
+
+    static boolean isDue(LiveTrackerSession s, LocalDateTime now) {
+        int interval = s.getAutoRefreshIntervalSec() == null ? 10 : Math.max(5, Math.min(60, s.getAutoRefreshIntervalSec()));
+        LocalDateTime lastRef = s.getLastAttemptAt() != null ? s.getLastAttemptAt() : s.getLastSyncAt();
+        if (lastRef == null) return true;
+        return Duration.between(lastRef, now).getSeconds() >= interval;
+    }
+}

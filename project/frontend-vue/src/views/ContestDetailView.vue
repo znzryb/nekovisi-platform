@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 比赛详情 /contests/:contestId（05 §8）：页头状态区（分级 ConfirmDialog 含归档确认词）+ 5 Tab + 归档清理 AsyncTaskCard
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowLeft, ChevronDown } from 'lucide-vue-next'
+import { ArrowLeft, ChevronDown, Radio } from 'lucide-vue-next'
 import {
   DropdownMenuContent,
   DropdownMenuItem,
@@ -185,7 +185,18 @@ const transitionLabel = (s: ContestStatus) => CONTEST_STATUS_LABELS[s]
         <StatusBadge :status="contest.status" />
       </div>
 
-      <DropdownMenuRoot v-if="allowedTransitions.length > 0 && !isArchiving" v-model:open="transitionMenuOpen">
+      <div class="flex items-center gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          class="h-8 text-xs"
+          @click="router.push({ path: '/live-tracker', query: { contestId: String(contest.id) } })"
+        >
+          <Radio class="mr-1.5 size-3.5 text-primary" />
+          实时追踪与派发
+        </Button>
+
+        <DropdownMenuRoot v-if="allowedTransitions.length > 0 && !isArchiving" v-model:open="transitionMenuOpen">
         <DropdownMenuTrigger as-child>
           <!-- 用原生 button（reka as-child 对组件子节点的 pointerdown 合并在该版本不可靠） -->
           <button
@@ -213,6 +224,7 @@ const transitionLabel = (s: ContestStatus) => CONTEST_STATUS_LABELS[s]
           </DropdownMenuContent>
         </DropdownMenuPortal>
       </DropdownMenuRoot>
+      </div>
     </div>
 
     <!-- 归档清理任务卡（AsyncTaskBar card 形态，轮询 cleanup-status） -->

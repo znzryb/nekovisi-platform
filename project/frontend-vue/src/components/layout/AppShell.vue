@@ -12,6 +12,7 @@ import {
   ListOrdered,
   Monitor,
   Radar,
+  Radio,
   Settings,
   Trophy,
   Wrench,
@@ -79,6 +80,7 @@ const navGroups: NavGroup[] = [
       { to: '/lottery', label: '抽奖', icon: Dices as Component },
       { to: '/award', label: '颁奖', icon: Award as Component },
       { to: '/rollcall', label: '滚榜', icon: ListOrdered as Component },
+      { to: '/live-tracker', label: '实时追踪', icon: Radio as Component },
     ],
   },
   {

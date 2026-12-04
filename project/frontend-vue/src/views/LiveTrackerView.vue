@@ -1,0 +1,1222 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import {
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  Clock,
+  Crown,
+  Download,
+  FastForward,
+  Hand,
+  History,
+  ListChecks,
+  Loader2,
+  MapPin,
+  Pause,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Settings2,
+  SkipForward,
+  Table2,
+  Trash2,
+  Volume2,
+  VolumeX,
+} from 'lucide-vue-next'
+import { toast } from 'vue-sonner'
+
+import {
+  applyTrackerTaskAction,
+  deleteTrackerSession,
+  getTrackerExportUrl,
+  getTrackerSessionState,
+  listTrackerSessions,
+  pushReplaySample,
+  resetTrackerTasks,
+  retryTrackerTaskPush,
+  simulateGroupReply,
+  syncTrackerSession,
+  updateTrackerSession,
+} from '@/api/liveTracker'
+import CreateSessionDialog from '@/components/live-tracker/CreateSessionDialog.vue'
+import TrackerConfigDialog from '@/components/live-tracker/TrackerConfigDialog.vue'
+import TrackerRoomMap from '@/components/live-tracker/TrackerRoomMap.vue'
+import TrackerScoreboardPanel from '@/components/live-tracker/TrackerScoreboardPanel.vue'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { evaluateTimeline, formatRelTime } from '@/lib/liveTrackerEngine'
+import { playFirstBloodSound, playMilestoneSound, playWarningSound } from '@/lib/trackerSound'
+import type {
+  LiveTrackerDataset,
+  LiveTrackerPushLog,
+  LiveTrackerSession,
+  LiveTrackerTask,
+  TaskStatus,
+} from '@/types/liveTracker'
+
+const route = useRoute()
+const router = useRouter()
+
+const sessions = ref<LiveTrackerSession[]>([])
+const activeSessionId = ref<number | null>(null)
+const activeSession = ref<LiveTrackerSession | null>(null)
+const dataset = ref<LiveTrackerDataset | null>(null)
+const persistedTasks = ref<LiveTrackerTask[]>([])
+const pushLogs = ref<LiveTrackerPushLog[]>([])
+
+const loadingList = ref(true)
+const loadingState = ref(false)
+const syncing = ref(false)
+
+const createOpen = ref(false)
+const createInitialContestId = ref<number | null>(null)
+const configOpen = ref(false)
+
+const workspaceTab = ref<'tasks' | 'map' | 'scoreboard' | 'logs'>('tasks')
+const soundMuted = ref(false)
+
+// 任务队列筛选
+const statusFilter = ref<'ALL' | TaskStatus | 'ANOMALY'>('ALL')
+const ruleFilter = ref<'ALL' | 'first_blood' | 'milestone' | 'problem_balloon'>('ALL')
+const problemFilter = ref<string>('ALL')
+const roomFilter = ref<string>('ALL')
+const searchQuery = ref('')
+
+// 历史时间轴播放状态
+const cursorSec = ref(0)
+const isPlaying = ref(false)
+const playSpeed = ref(30) // 1x / 10x / 30x / 60x / 300x
+let playTimer: ReturnType<typeof setInterval> | undefined
+let pollTimer: ReturnType<typeof setInterval> | undefined
+
+// 声音去重记录
+const seenLiveTaskIds = new Set<number>()
+const seenAnomalyTaskIds = new Set<number>()
+const seenReplayKeys = new Set<string>()
+let lastReplayPushAt = 0
+
+// 模拟群回复测试框
+const simSenderName = ref('志愿者小王')
+const simSenderQq = ref('10086')
+const simMessage = ref('接 1')
+const simRunning = ref(false)
+
+const isReplayMode = computed(() => activeSession.value?.mode === 'replay')
+
+const maxDurationSec = computed(() => {
+  const fromDs = dataset.value?.duration_sec ?? 0
+  const fromSession = activeSession.value?.contest_duration_sec ?? 14400
+  const maxSub = (dataset.value?.submissions ?? []).reduce((m, s) => Math.max(m, s.time_sec), 0)
+  return Math.max(fromDs, fromSession, maxSub, 60)
+})
+
+const timelineSnapshot = computed(() => {
+  if (!activeSession.value || !dataset.value) return null
+  const limit = isReplayMode.value ? cursorSec.value : null
+  return evaluateTimeline(dataset.value, activeSession.value.rules_config ?? [], limit, activeSession.value.id)
+})
+
+/** 当前展示的任务清单：实时模式取 PostgreSQL 持久化任务；回放模式取时间轴实时计算出的虚拟任务。 */
+const activeTasks = computed<LiveTrackerTask[]>(() => {
+  if (isReplayMode.value) {
+    return [...(timelineSnapshot.value?.tasks ?? [])].reverse()
+  }
+  return persistedTasks.value
+})
+
+const roomNames = computed(() => {
+  const set = new Set<string>()
+  for (const t of activeTasks.value) {
+    if (t.room_name) set.add(t.room_name)
+  }
+  return [...set].sort()
+})
+
+const filteredTasks = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  return activeTasks.value.filter((t) => {
+    if (statusFilter.value === 'ANOMALY') {
+      if (!t.rejudge_anomaly && t.status !== 'cancelled') return false
+    } else if (statusFilter.value !== 'ALL' && t.status !== statusFilter.value) {
+      return false
+    }
+    if (ruleFilter.value !== 'ALL' && t.rule_type !== ruleFilter.value) return false
+    if (problemFilter.value !== 'ALL' && t.problem_id !== problemFilter.value) return false
+    if (roomFilter.value !== 'ALL' && (t.room_name || '') !== roomFilter.value) return false
+    if (!q) return true
+    return (
+      `#${t.seq_no}`.includes(q) ||
+      t.team_name.toLowerCase().includes(q) ||
+      (t.team_org || '').toLowerCase().includes(q) ||
+      (t.location_text || '').toLowerCase().includes(q) ||
+      t.title.toLowerCase().includes(q) ||
+      (t.claimed_by || '').toLowerCase().includes(q)
+    )
+  })
+})
+
+/** 顶部首 A 气球灯带 */
+const firstBloodStrip = computed(() => {
+  const problems = dataset.value?.problems ?? []
+  const fbMap = new Map<string, LiveTrackerTask>()
+  for (const t of activeTasks.value) {
+    if (t.rule_type === 'first_blood' && t.status !== 'cancelled' && t.problem_id && !fbMap.has(t.problem_id)) {
+      fbMap.set(t.problem_id, t)
+    }
+  }
+  return problems.map((p) => ({
+    problem: p,
+    task: fbMap.get(p.id) ?? null,
+  }))
+})
+
+/** 顶部棒棒糖/里程碑库存进度 */
+const lollipopStats = computed(() => {
+  const rule = (activeSession.value?.rules_config ?? []).find((r) => r.type === 'milestone')
+  const list = activeTasks.value.filter((t) => t.rule_type === 'milestone' && t.status !== 'cancelled')
+  const pending = list.filter((t) => t.status === 'pending').length
+  const claimed = list.filter((t) => t.status === 'claimed').length
+  const delivered = list.filter((t) => t.status === 'delivered').length
+  const stockLimit = rule?.stock_limit && rule.stock_limit > 0 ? rule.stock_limit : 200
+  return {
+    name: rule?.name || '过题棒棒糖',
+    totalTriggered: list.length,
+    pending,
+    claimed,
+    delivered,
+    stockLimit,
+    pct: Math.min(100, Math.round((list.length / stockLimit) * 100)),
+  }
+})
+
+const taskCounts = computed(() => {
+  const list = activeTasks.value
+  return {
+    all: list.length,
+    pending: list.filter((t) => t.status === 'pending').length,
+    claimed: list.filter((t) => t.status === 'claimed').length,
+    delivered: list.filter((t) => t.status === 'delivered').length,
+    anomaly: list.filter((t) => t.rejudge_anomaly || t.status === 'cancelled').length,
+  }
+})
+
+// ==================== 数据加载与轮询 ====================
+
+async function loadSessions(selectId?: number) {
+  loadingList.value = true
+  try {
+    sessions.value = await listTrackerSessions()
+    const qContestId = route.query.contestId ? Number(route.query.contestId) : null
+    if (selectId) {
+      activeSessionId.value = selectId
+    } else if (qContestId && Number.isFinite(qContestId)) {
+      const matched = sessions.value.find((s) => s.contest_id === qContestId)
+      if (matched) {
+        activeSessionId.value = matched.id
+      } else {
+        createInitialContestId.value = qContestId
+        createOpen.value = true
+      }
+      void router.replace({ query: {} })
+    } else if (activeSessionId.value == null || !sessions.value.some((s) => s.id === activeSessionId.value)) {
+      activeSessionId.value = sessions.value[0]?.id ?? null
+    }
+  } catch (err) {
+    toast.error(`加载追踪会话失败：${(err as Error).message}`)
+  } finally {
+    loadingList.value = false
+  }
+}
+
+async function loadState(id: number, silent = false) {
+  if (!silent) loadingState.value = true
+  try {
+    const res = await getTrackerSessionState(id)
+    const isInitialForSession = activeSession.value?.id !== res.session.id
+    activeSession.value = res.session
+    dataset.value = res.dataset
+    persistedTasks.value = res.tasks ?? []
+    pushLogs.value = res.push_logs ?? []
+
+    // 更新列表中的摘要
+    const idx = sessions.value.findIndex((s) => s.id === res.session.id)
+    if (idx >= 0) sessions.value[idx] = res.session
+
+    if (isInitialForSession) {
+      seenLiveTaskIds.clear()
+      seenAnomalyTaskIds.clear()
+      for (const t of persistedTasks.value) {
+        seenLiveTaskIds.add(t.id)
+        if (t.rejudge_anomaly || t.status === 'cancelled') seenAnomalyTaskIds.add(t.id)
+      }
+      stopPlayback()
+      cursorSec.value = res.session.mode === 'replay' ? 0 : (res.dataset?.duration_sec ?? 0)
+      seenReplayKeys.clear()
+    } else if (res.session.mode === 'live') {
+      // 实时模式检测新增任务与重判异常并播放提示音
+      let hasNewFb = false
+      let hasNewOther = false
+      let hasNewWarn = false
+      for (const t of persistedTasks.value) {
+        if (!seenLiveTaskIds.has(t.id)) {
+          seenLiveTaskIds.add(t.id)
+          if (t.status !== 'cancelled') {
+            if (t.rule_type === 'first_blood') hasNewFb = true
+            else hasNewOther = true
+          }
+        }
+        if ((t.rejudge_anomaly || t.status === 'cancelled') && !seenAnomalyTaskIds.has(t.id)) {
+          seenAnomalyTaskIds.add(t.id)
+          hasNewWarn = true
+        }
+      }
+      if (!soundMuted.value) {
+        if (hasNewWarn) playWarningSound()
+        else if (hasNewFb) playFirstBloodSound()
+        else if (hasNewOther) playMilestoneSound()
+      }
+    }
+  } catch (err) {
+    if (!silent) toast.error(`读取会话详情失败：${(err as Error).message}`)
+  } finally {
+    loadingState.value = false
+  }
+}
+
+watch(activeSessionId, (id) => {
+  if (id != null) {
+    void loadState(id)
+  } else {
+    activeSession.value = null
+    dataset.value = null
+    persistedTasks.value = []
+    pushLogs.value = []
+  }
+})
+
+function startFrontendPoll() {
+  stopFrontendPoll()
+  pollTimer = setInterval(() => {
+    if (activeSessionId.value != null && activeSession.value?.mode === 'live') {
+      void loadState(activeSessionId.value, true)
+    }
+  }, 3000)
+}
+
+function stopFrontendPoll() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+}
+
+onMounted(() => {
+  void loadSessions()
+  startFrontendPoll()
+})
+
+onBeforeUnmount(() => {
+  stopFrontendPoll()
+  stopPlayback()
+})
+
+// ==================== 同步、模式与时间轴回放 ====================
+
+async function handleManualSync() {
+  if (!activeSession.value) return
+  syncing.value = true
+  try {
+    const res = await syncTrackerSession(activeSession.value.id)
+    await loadState(activeSession.value.id, true)
+    toast.success(
+      `已同步：${res.team_count} 队 / ${res.submission_count} 提交` +
+        (res.created_tasks > 0 ? `，新增 ${res.created_tasks} 条派发任务` : ''),
+    )
+  } catch (err) {
+    toast.error(`同步失败：${(err as Error).message}`)
+  } finally {
+    syncing.value = false
+  }
+}
+
+async function toggleAutoRefresh() {
+  if (!activeSession.value) return
+  try {
+    const next = !activeSession.value.auto_refresh_enabled
+    const updated = await updateTrackerSession(activeSession.value.id, {
+      mode: 'live',
+      auto_refresh_enabled: next,
+    })
+    activeSession.value = updated
+    toast.success(next ? `已开启后台自动拉取（每 ${updated.auto_refresh_interval_sec} 秒）` : '已暂停后台自动拉取')
+  } catch (err) {
+    toast.error(`切换自动拉取失败：${(err as Error).message}`)
+  }
+}
+
+async function switchMode(nextMode: 'live' | 'replay') {
+  if (!activeSession.value || activeSession.value.mode === nextMode) return
+  stopPlayback()
+  try {
+    const updated = await updateTrackerSession(activeSession.value.id, { mode: nextMode })
+    activeSession.value = updated
+    if (nextMode === 'replay') {
+      cursorSec.value = 0
+      seenReplayKeys.clear()
+      toast.info('已进入「历史时间轴回放」模式（默认静音防炸群）')
+    } else {
+      await loadState(updated.id, true)
+      toast.success('已切换回「实时追踪」模式')
+    }
+  } catch (err) {
+    toast.error(`切换模式失败：${(err as Error).message}`)
+  }
+}
+
+function stopPlayback() {
+  isPlaying.value = false
+  if (playTimer) {
+    clearInterval(playTimer)
+    playTimer = undefined
+  }
+}
+
+function togglePlay() {
+  if (isPlaying.value) {
+    stopPlayback()
+    return
+  }
+  if (cursorSec.value >= maxDurationSec.value) {
+    cursorSec.value = 0
+    seenReplayKeys.clear()
+  }
+  isPlaying.value = true
+  playTimer = setInterval(() => {
+    const step = Math.max(1, Math.round(playSpeed.value * 0.25))
+    const next = Math.min(maxDurationSec.value, cursorSec.value + step)
+    cursorSec.value = next
+    if (next >= maxDurationSec.value) {
+      stopPlayback()
+    }
+  }, 250)
+}
+
+function jumpToNextEvent() {
+  const times = timelineSnapshot.value?.all_event_times ?? []
+  const next = times.find((t) => t > cursorSec.value)
+  if (next == null) {
+    toast.info('已到达最后一条任务触发点')
+    return
+  }
+  cursorSec.value = next
+}
+
+function resetTimeline() {
+  stopPlayback()
+  cursorSec.value = 0
+  seenReplayKeys.clear()
+}
+
+// 监听回放模式的新增触发事件：播放区分音效 + 若显式开启了测试群限速发送则自动推测试群
+watch(
+  () => timelineSnapshot.value?.tasks.length ?? 0,
+  () => {
+    if (!isReplayMode.value || !activeSession.value || !timelineSnapshot.value) return
+    const currentTasks = timelineSnapshot.value.tasks
+    if (currentTasks.length < seenReplayKeys.size) {
+      // 用户往回拖了时间轴，重建已见集合
+      seenReplayKeys.clear()
+      for (const t of currentTasks) seenReplayKeys.add(t.dedupe_key)
+      return
+    }
+    const newlyTriggered: LiveTrackerTask[] = []
+    for (const t of currentTasks) {
+      if (!seenReplayKeys.has(t.dedupe_key)) {
+        seenReplayKeys.add(t.dedupe_key)
+        newlyTriggered.push(t)
+      }
+    }
+    if (newlyTriggered.length === 0) return
+
+    if (!soundMuted.value && isPlaying.value) {
+      if (newlyTriggered.some((t) => t.rule_type === 'first_blood')) playFirstBloodSound()
+      else playMilestoneSound()
+    }
+
+    // 回放模式下，仅当用户显式开启 test_group_throttled 且在播放时才限速发测试群
+    if (isPlaying.value && activeSession.value.bot_config?.replay_send_mode === 'test_group_throttled') {
+      const now = Date.now()
+      const throttle = Math.max(800, activeSession.value.bot_config?.replay_throttle_ms ?? 1500)
+      if (now - lastReplayPushAt >= throttle) {
+        lastReplayPushAt = now
+        const sample = newlyTriggered[newlyTriggered.length - 1]
+        void pushReplaySample(activeSession.value.id, {
+          real_send: true,
+          seq_no: sample.seq_no,
+          rule_type: sample.rule_type,
+          title: sample.title,
+          item_label: sample.item_label,
+          team_name: sample.team_name,
+          team_org: sample.team_org,
+          team_group: sample.team_group,
+          team_starred: sample.team_starred,
+          room_name: sample.room_name,
+          location_text: sample.location_text,
+          trigger_time_sec: sample.trigger_time_sec,
+        })
+      }
+    }
+  },
+)
+
+// ==================== 任务操作与测试 ====================
+
+async function handleTaskAction(
+  task: LiveTrackerTask,
+  action: 'claim' | 'deliver' | 'unclaim' | 'undo_deliver' | 'cancel',
+) {
+  if (!activeSession.value || isReplayMode.value) return
+  try {
+    await applyTrackerTaskAction(activeSession.value.id, task.id, action, '管理员')
+    await loadState(activeSession.value.id, true)
+    const labelMap: Record<string, string> = {
+      claim: '已认领',
+      deliver: '已标记送达',
+      unclaim: '已退回待认领',
+      undo_deliver: '已撤销送达',
+      cancel: '已取消',
+    }
+    toast.success(`任务 #${task.seq_no} ${labelMap[action]}`)
+  } catch (err) {
+    toast.error(`操作失败：${(err as Error).message}`)
+  }
+}
+
+async function handleTestPushTask(task: LiveTrackerTask) {
+  if (!activeSession.value) return
+  try {
+    if (isReplayMode.value) {
+      const realSend = activeSession.value.bot_config?.onebot_enabled || activeSession.value.bot_config?.webhook_enabled
+      const res = await pushReplaySample(activeSession.value.id, {
+        real_send: Boolean(realSend),
+        seq_no: task.seq_no,
+        rule_type: task.rule_type,
+        title: task.title,
+        item_label: task.item_label,
+        team_name: task.team_name,
+        team_org: task.team_org,
+        team_group: task.team_group,
+        team_starred: task.team_starred,
+        room_name: task.room_name,
+        location_text: task.location_text,
+        trigger_time_sec: task.trigger_time_sec,
+      })
+      await loadState(activeSession.value.id, true)
+      if (res.ok) toast.success(`演练任务 #${task.seq_no} 已${res.channel === 'simulated' ? '记录模拟日志' : `试发至测试群 ${res.target}`}`)
+      else toast.error(`试发失败：${res.error}`)
+    } else {
+      const res = await retryTrackerTaskPush(activeSession.value.id, task.id, false)
+      await loadState(activeSession.value.id, true)
+      if (res.ok) toast.success(`任务 #${task.seq_no} 推送成功（${res.channel}）`)
+      else toast.error(`推送失败：${res.error}`)
+    }
+  } catch (err) {
+    toast.error(`推送失败：${(err as Error).message}`)
+  }
+}
+
+async function handleSimulateReply() {
+  if (!activeSession.value || !simMessage.value.trim()) return
+  simRunning.value = true
+  try {
+    const res = await simulateGroupReply(activeSession.value.id, {
+      message: simMessage.value.trim(),
+      sender_name: simSenderName.value.trim() || '志愿者小王',
+      sender_qq: simSenderQq.value.trim() || '10086',
+    })
+    await loadState(activeSession.value.id, true)
+    if (res.handled) {
+      toast.success(res.ack_message || '已处理群指令')
+    } else {
+      toast.warning(`未命中任务（原因：${res.reason || '无匹配任务编号'}）`)
+    }
+  } catch (err) {
+    toast.error(`模拟失败：${(err as Error).message}`)
+  } finally {
+    simRunning.value = false
+  }
+}
+
+async function handleResetTasks() {
+  if (!activeSession.value) return
+  if (!window.confirm('确认清空当前会话的全部派发任务与推送日志？')) return
+  try {
+    await resetTrackerTasks(activeSession.value.id, false)
+    await loadState(activeSession.value.id, true)
+    toast.success('已清空任务记录与推送日志')
+  } catch (err) {
+    toast.error(`清空失败：${(err as Error).message}`)
+  }
+}
+
+async function handleDeleteSession() {
+  if (!activeSession.value) return
+  if (!window.confirm(`确认删除追踪会话「${activeSession.value.title}」？`)) return
+  const delId = activeSession.value.id
+  try {
+    await deleteTrackerSession(delId)
+    toast.success('已删除追踪会话')
+    await loadSessions()
+  } catch (err) {
+    toast.error(`删除失败：${(err as Error).message}`)
+  }
+}
+
+function downloadExport(format: 'xlsx' | 'csv') {
+  if (!activeSession.value) return
+  window.open(getTrackerExportUrl(activeSession.value.id, format), '_blank')
+}
+
+function onSessionCreated(s: LiveTrackerSession) {
+  void loadSessions(s.id)
+}
+</script>
+
+<template>
+  <div class="flex min-h-0 flex-1 flex-col gap-4">
+    <!-- 顶栏：标题 + 会话选择 + 控制按钮 -->
+    <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card px-4 py-3">
+      <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+        <div class="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+          <Radio class="size-5" />
+        </div>
+        <div class="min-w-0">
+          <div class="flex items-center gap-2">
+            <h1 class="truncate text-base font-semibold">实时榜单跟踪与派发任务</h1>
+            <span
+              v-if="activeSession"
+              class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+              :class="
+                isReplayMode
+                  ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                  : activeSession.auto_refresh_enabled
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-muted text-muted-foreground'
+              "
+            >
+              {{
+                isReplayMode
+                  ? '历史时间轴回放'
+                  : activeSession.auto_refresh_enabled
+                    ? `自动轮询 ${activeSession.auto_refresh_interval_sec}s`
+                    : '实时手动模式'
+              }}
+            </span>
+          </div>
+          <p class="text-xs text-muted-foreground">
+            首 A 气球与过题棒棒糖实时跟踪 · QQ 群机器人双向认领防撞单 · 支持滚榜槽位历史回放演练
+          </p>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <select
+          v-if="sessions.length > 0"
+          v-model="activeSessionId"
+          class="h-8 max-w-60 rounded-md border border-input bg-background px-2.5 text-xs font-medium"
+        >
+          <option v-for="s in sessions" :key="s.id" :value="s.id">
+            {{ s.title }}
+          </option>
+        </select>
+
+        <Button size="sm" class="h-8 text-xs" @click="createInitialContestId = null; createOpen = true">
+          <Plus class="mr-1 size-3.5" />
+          新建追踪会话
+        </Button>
+
+        <template v-if="activeSession">
+          <Button
+            variant="outline"
+            size="sm"
+            class="h-8 text-xs"
+            :title="soundMuted ? '已静音，点击开启提示音' : '已开启区分音效，点击静音'"
+            @click="soundMuted = !soundMuted"
+          >
+            <VolumeX v-if="soundMuted" class="size-3.5 text-muted-foreground" />
+            <Volume2 v-else class="size-3.5 text-primary" />
+          </Button>
+          <Button variant="outline" size="sm" class="h-8 text-xs" @click="configOpen = true">
+            <Settings2 class="mr-1 size-3.5" />
+            规则 / 机器人
+          </Button>
+          <Button variant="outline" size="sm" class="h-8 text-xs" @click="downloadExport('xlsx')">
+            <Download class="mr-1 size-3.5" />
+            导出 Excel
+          </Button>
+          <Button variant="ghost" size="icon" class="h-8 w-8 text-destructive" title="删除当前会话" @click="handleDeleteSession">
+            <Trash2 class="size-3.5" />
+          </Button>
+        </template>
+      </div>
+    </div>
+
+    <!-- 空态引导 -->
+    <div
+      v-if="!loadingList && !activeSession"
+      class="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-card/50 p-10 text-center"
+    >
+      <div class="flex size-14 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+        <Radio class="size-7" />
+      </div>
+      <h2 class="text-base font-semibold">还没有实时追踪或演练会话</h2>
+      <p class="max-w-lg text-xs text-muted-foreground">
+        点击下方按钮可直接复用「滚榜控制台」槽位 1（例如金马五校联赛 167 队历史数据）马上拖动时间轴演练首 A 气球与棒棒糖任务，或绑定正式比赛开启实时自动更新与 QQ 群双向派单。
+      </p>
+      <Button size="sm" @click="createOpen = true">
+        <Plus class="mr-1.5 size-4" />
+        立即创建追踪会话
+      </Button>
+    </div>
+
+    <template v-else-if="activeSession">
+      <!-- 模式控制条 + 实时状态 / 历史时间轴控制条 -->
+      <div class="space-y-3 rounded-xl border bg-card p-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <!-- 实时 / 回放模式切换 -->
+            <div class="inline-flex rounded-md border bg-muted/40 p-0.5 text-xs">
+              <button
+                type="button"
+                class="flex items-center gap-1 rounded px-2.5 py-1 font-medium transition-colors"
+                :class="!isReplayMode ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+                @click="switchMode('live')"
+              >
+                <Radio class="size-3.5" />
+                实时追踪模式
+              </button>
+              <button
+                type="button"
+                class="flex items-center gap-1 rounded px-2.5 py-1 font-medium transition-colors"
+                :class="isReplayMode ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+                @click="switchMode('replay')"
+              >
+                <History class="size-3.5" />
+                历史时间轴回放
+              </button>
+            </div>
+
+            <Button variant="outline" size="sm" class="h-8 text-xs" :disabled="syncing" @click="handleManualSync">
+              <RefreshCw class="mr-1 size-3.5" :class="syncing && 'animate-spin'" />
+              {{ isReplayMode ? '重载数据' : '立即拉取' }}
+            </Button>
+
+            <template v-if="!isReplayMode">
+              <Button
+                :variant="activeSession.auto_refresh_enabled ? 'default' : 'outline'"
+                size="sm"
+                class="h-8 text-xs"
+                @click="toggleAutoRefresh"
+              >
+                <Clock class="mr-1 size-3.5" />
+                {{ activeSession.auto_refresh_enabled ? `自动更新中 (${activeSession.auto_refresh_interval_sec}s)` : '开启自动更新' }}
+              </Button>
+            </template>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+            <span v-if="dataset">
+              {{ dataset.contest_name }} · {{ dataset.teams.length }} 队 · {{ dataset.problems.length }} 题 · {{ dataset.submissions.length }} 提交
+            </span>
+            <span v-if="activeSession.last_error" class="flex items-center gap-1 text-destructive">
+              <AlertTriangle class="size-3.5" />
+              {{ activeSession.last_error }}
+            </span>
+          </div>
+        </div>
+
+        <!-- 历史时间轴播放条（回放模式展开） -->
+        <div v-if="isReplayMode" class="space-y-2.5 rounded-lg border bg-muted/30 p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Button size="sm" class="h-8 text-xs" @click="togglePlay">
+                <Pause v-if="isPlaying" class="mr-1 size-3.5" />
+                <Play v-else class="mr-1 size-3.5" />
+                {{ isPlaying ? '暂停回放' : '播放时间轴' }}
+              </Button>
+              <Button variant="outline" size="sm" class="h-8 text-xs" @click="jumpToNextEvent">
+                <SkipForward class="mr-1 size-3.5" />
+                跳到下一任务事件
+              </Button>
+              <Button variant="ghost" size="sm" class="h-8 text-xs" @click="resetTimeline">
+                <RotateCcw class="mr-1 size-3.5" />
+                归零
+              </Button>
+
+              <div class="ml-1 flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 text-xs">
+                <FastForward class="size-3.5 text-muted-foreground" />
+                <button
+                  v-for="sp in [1, 10, 30, 60, 300]"
+                  :key="sp"
+                  type="button"
+                  class="rounded px-1.5 py-0.5 font-mono text-[11px]"
+                  :class="playSpeed === sp ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-muted'"
+                  @click="playSpeed = sp"
+                >
+                  {{ sp }}x
+                </button>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2 text-xs">
+              <span
+                class="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                :class="
+                  activeSession.bot_config?.replay_send_mode === 'test_group_throttled'
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                "
+              >
+                {{
+                  activeSession.bot_config?.replay_send_mode === 'test_group_throttled'
+                    ? '回放保护：限速推送到测试群'
+                    : '回放保护：静音演练（绝不向 QQ 群刷屏）'
+                }}
+              </span>
+              <span class="font-mono text-sm font-bold text-primary">
+                {{ formatRelTime(cursorSec) }} / {{ formatRelTime(maxDurationSec) }}
+              </span>
+            </div>
+          </div>
+
+          <!-- 带首 A 刻度标记的进度条 -->
+          <div class="relative pt-1">
+            <input
+              v-model.number="cursorSec"
+              type="range"
+              :min="0"
+              :max="maxDurationSec"
+              class="h-2 w-full cursor-pointer accent-primary"
+            />
+            <div class="pointer-events-none relative mt-1 h-2 w-full">
+              <span
+                v-for="t in (timelineSnapshot?.all_event_times ?? []).slice(0, 120)"
+                :key="t"
+                class="absolute top-0 h-1.5 w-0.5 rounded-full bg-amber-500/70"
+                :style="{ left: `${Math.min(100, (t / maxDurationSec) * 100)}%` }"
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 顶部物资看板：A-J 首 A 气球状态灯带 + 棒棒糖库存进度 -->
+      <div class="grid grid-cols-1 gap-3 lg:grid-cols-12">
+        <div class="space-y-2 rounded-xl border bg-card p-3.5 lg:col-span-8">
+          <div class="flex items-center justify-between text-xs">
+            <span class="flex items-center gap-1.5 font-semibold">
+              <Crown class="size-4 text-amber-500" />
+              首 A 气球进度（点击题号筛选任务）
+            </span>
+            <span class="text-muted-foreground">
+              已产生 {{ firstBloodStrip.filter((x) => x.task).length }} / {{ firstBloodStrip.length }} 题
+            </span>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="item in firstBloodStrip"
+              :key="item.problem.id"
+              type="button"
+              class="flex min-w-16 flex-col items-center rounded-lg border px-2 py-1.5 text-center transition-all"
+              :class="[
+                problemFilter === item.problem.id ? 'ring-2 ring-primary' : '',
+                !item.task
+                  ? 'border-dashed bg-muted/20 text-muted-foreground'
+                  : item.task.status === 'delivered'
+                    ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : item.task.status === 'claimed'
+                      ? 'border-blue-500/60 bg-blue-500/10 text-blue-700 dark:text-blue-300'
+                      : 'border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-200',
+              ]"
+              :title="item.task ? `${item.task.team_name} · ${item.task.location_text || '未分配座位'}` : '暂无人 AC'"
+              @click="problemFilter = problemFilter === item.problem.id ? 'ALL' : item.problem.id; workspaceTab = 'tasks'"
+            >
+              <div class="flex items-center gap-1 text-xs font-bold">
+                <span class="size-2 rounded-full" :style="{ backgroundColor: item.problem.color || '#f59e0b' }" />
+                <span>{{ item.problem.label }}</span>
+              </div>
+              <span class="max-w-16 truncate text-[10px]">
+                {{
+                  !item.task
+                    ? '待破蛋'
+                    : item.task.status === 'delivered'
+                      ? '已送达'
+                      : item.task.status === 'claimed'
+                        ? '配送中'
+                        : '待派发'
+                }}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-col justify-between gap-2 rounded-xl border bg-card p-3.5 lg:col-span-4">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-semibold">🍭 {{ lollipopStats.name }}物资进度</span>
+            <span class="font-mono font-semibold">
+              {{ lollipopStats.totalTriggered }} / {{ lollipopStats.stockLimit }}
+            </span>
+          </div>
+          <div class="h-2.5 w-full overflow-hidden rounded-full bg-muted">
+            <div
+              class="h-full rounded-full transition-all"
+              :class="lollipopStats.pct >= 85 ? 'bg-destructive' : 'bg-pink-500'"
+              :style="{ width: `${lollipopStats.pct}%` }"
+            />
+          </div>
+          <div class="flex items-center justify-between text-[11px] text-muted-foreground">
+            <span>待认领 <strong class="text-amber-600">{{ lollipopStats.pending }}</strong></span>
+            <span>配送中 <strong class="text-blue-600">{{ lollipopStats.claimed }}</strong></span>
+            <span>已送达 <strong class="text-emerald-600">{{ lollipopStats.delivered }}</strong></span>
+            <span>余量 <strong>{{ Math.max(0, lollipopStats.stockLimit - lollipopStats.totalTriggered) }}</strong></span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 主工作区 4 标签页 -->
+      <div class="flex min-h-0 flex-1 flex-col gap-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b">
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors"
+              :class="workspaceTab === 'tasks' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'"
+              @click="workspaceTab = 'tasks'"
+            >
+              <ListChecks class="size-3.5" />
+              任务派发队列
+              <span class="rounded-full bg-amber-500/15 px-1.5 text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                {{ taskCounts.pending + taskCounts.claimed }}
+              </span>
+            </button>
+            <button
+              type="button"
+              class="flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors"
+              :class="workspaceTab === 'map' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'"
+              @click="workspaceTab = 'map'"
+            >
+              <MapPin class="size-3.5" />
+              2D 机房座位图
+              <span v-if="(dataset?.rooms?.length ?? 0) > 0" class="rounded-full bg-muted px-1.5 text-[10px]">
+                {{ dataset?.rooms.length }} 间
+              </span>
+            </button>
+            <button
+              type="button"
+              class="flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors"
+              :class="workspaceTab === 'scoreboard' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'"
+              @click="workspaceTab = 'scoreboard'"
+            >
+              <Table2 class="size-3.5" />
+              动态实时榜单
+            </button>
+            <button
+              type="button"
+              class="flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors"
+              :class="workspaceTab === 'logs' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'"
+              @click="workspaceTab = 'logs'"
+            >
+              <Bot class="size-3.5" />
+              推送日志与群指令模拟
+              <span class="rounded-full bg-muted px-1.5 text-[10px]">{{ pushLogs.length }}</span>
+            </button>
+          </div>
+
+          <div class="flex items-center gap-2 pb-1">
+            <Button variant="ghost" size="sm" class="h-7 text-xs" @click="downloadExport('csv')">导出 CSV</Button>
+            <Button v-if="!isReplayMode" variant="ghost" size="sm" class="h-7 text-xs text-muted-foreground" @click="handleResetTasks">
+              清空记录
+            </Button>
+          </div>
+        </div>
+
+        <div v-if="loadingState" class="flex items-center justify-center py-12 text-xs text-muted-foreground">
+          <Loader2 class="mr-2 size-4 animate-spin" />
+          正在加载追踪数据...
+        </div>
+
+        <!-- Tab 1: 任务派发队列 -->
+        <div v-else-if="workspaceTab === 'tasks'" class="space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                v-for="pill in [
+                  { k: 'ALL', label: `全部 (${taskCounts.all})` },
+                  { k: 'pending', label: `待认领 (${taskCounts.pending})` },
+                  { k: 'claimed', label: `配送中 (${taskCounts.claimed})` },
+                  { k: 'delivered', label: `已送达 (${taskCounts.delivered})` },
+                  { k: 'ANOMALY', label: `异常/撤销 (${taskCounts.anomaly})` },
+                ]"
+                :key="pill.k"
+                type="button"
+                class="rounded-full border px-2.5 py-1 text-xs font-medium transition-colors"
+                :class="
+                  statusFilter === pill.k
+                    ? 'border-primary bg-primary text-primary-foreground'
+                    : 'bg-background text-muted-foreground hover:bg-accent'
+                "
+                @click="statusFilter = pill.k as typeof statusFilter"
+              >
+                {{ pill.label }}
+              </button>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <select v-model="ruleFilter" class="h-8 rounded-md border border-input bg-background px-2 text-xs">
+                <option value="ALL">全部规则</option>
+                <option value="first_blood">首 A 气球</option>
+                <option value="milestone">过题棒棒糖</option>
+                <option value="problem_balloon">普通气球</option>
+              </select>
+              <select v-if="roomNames.length > 0" v-model="roomFilter" class="h-8 rounded-md border border-input bg-background px-2 text-xs">
+                <option value="ALL">全部机房</option>
+                <option v-for="r in roomNames" :key="r" :value="r">{{ r }}</option>
+              </select>
+              <Button v-if="problemFilter !== 'ALL'" variant="outline" size="sm" class="h-8 text-xs" @click="problemFilter = 'ALL'">
+                清除题号筛选
+              </Button>
+              <Input v-model="searchQuery" placeholder="搜 #编号 / 姓名 / 座号..." class="h-8 w-48 text-xs" />
+            </div>
+          </div>
+
+          <div v-if="filteredTasks.length === 0" class="rounded-xl border border-dashed py-12 text-center text-xs text-muted-foreground">
+            {{ isReplayMode && cursorSec === 0 ? '拖动上方时间轴或点击「播放 / 跳到下一任务事件」查看任务实时触发' : '当前筛选条件下暂无派发任务' }}
+          </div>
+
+          <div v-else class="space-y-2">
+            <div
+              v-for="t in filteredTasks"
+              :key="`${t.id}-${t.dedupe_key}`"
+              class="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card p-3.5 transition-colors"
+              :class="
+                t.status === 'cancelled'
+                  ? 'border-destructive/40 bg-destructive/5 opacity-75'
+                  : t.rejudge_anomaly
+                    ? 'border-amber-500 bg-amber-500/5'
+                    : t.status === 'pending'
+                      ? 'border-l-4 border-l-amber-500'
+                      : t.status === 'claimed'
+                        ? 'border-l-4 border-l-blue-500'
+                        : 'border-l-4 border-l-emerald-500'
+              "
+            >
+              <div class="min-w-0 flex-1 space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-mono text-xs font-bold text-primary">#{{ t.seq_no }}</span>
+                  <span
+                    class="rounded px-1.5 py-0.5 text-[11px] font-semibold"
+                    :class="
+                      t.rule_type === 'first_blood'
+                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        : 'bg-pink-500/15 text-pink-700 dark:text-pink-300'
+                    "
+                  >
+                    {{ t.rule_type === 'first_blood' ? '🎈 首 A 气球' : t.rule_type === 'milestone' ? '🍭 棒棒糖' : '🎈 气球' }}
+                  </span>
+                  <span class="text-sm font-semibold">{{ t.title }}</span>
+                  <span class="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">{{ t.item_label }}</span>
+                  <span
+                    v-if="t.team_starred"
+                    class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                  >
+                    打星
+                  </span>
+                  <span
+                    v-if="t.rejudge_anomaly"
+                    class="inline-flex items-center gap-1 rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-semibold text-destructive"
+                  >
+                    <AlertTriangle class="size-3" />
+                    重判异常
+                  </span>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                  <span class="font-medium text-foreground">
+                    📍 {{ t.location_text || '未分配座位' }}
+                  </span>
+                  <span>选手：{{ t.team_name }}<template v-if="t.team_org">（{{ t.team_org }}）</template></span>
+                  <span v-if="t.team_group">组别：{{ t.team_group }}</span>
+                  <span class="font-mono">触发时间：{{ formatRelTime(t.trigger_time_sec) }}</span>
+                  <span v-if="t.claimed_by && t.status === 'claimed'" class="font-medium text-blue-600 dark:text-blue-400">
+                    配送中：{{ t.claimed_by }}
+                  </span>
+                  <span v-if="t.delivered_by && t.status === 'delivered'" class="font-medium text-emerald-600 dark:text-emerald-400">
+                    已送达（{{ t.delivered_by }}）
+                  </span>
+                </div>
+
+                <p v-if="t.cancel_reason || t.anomaly_reason" class="text-xs text-destructive">
+                  {{ t.cancel_reason || t.anomaly_reason }}
+                </p>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5">
+                <template v-if="!isReplayMode && t.status !== 'cancelled'">
+                  <Button
+                    v-if="t.status === 'pending'"
+                    variant="outline"
+                    size="sm"
+                    class="h-7 text-xs"
+                    @click="handleTaskAction(t, 'claim')"
+                  >
+                    <Hand class="mr-1 size-3" />认领
+                  </Button>
+                  <Button
+                    v-if="t.status !== 'delivered'"
+                    size="sm"
+                    class="h-7 text-xs"
+                    @click="handleTaskAction(t, 'deliver')"
+                  >
+                    <CheckCircle2 class="mr-1 size-3" />已送达
+                  </Button>
+                  <Button
+                    v-if="t.status !== 'pending'"
+                    variant="ghost"
+                    size="sm"
+                    class="h-7 text-xs"
+                    @click="handleTaskAction(t, t.status === 'delivered' ? 'undo_deliver' : 'unclaim')"
+                  >
+                    <RotateCcw class="mr-1 size-3" />退回
+                  </Button>
+                </template>
+                <Button variant="outline" size="sm" class="h-7 text-xs" @click="handleTestPushTask(t)">
+                  <Send class="mr-1 size-3" />
+                  {{ isReplayMode ? '试发到测试群' : t.notified ? '重推群' : '推群' }}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: 2D 机房座位图 -->
+        <TrackerRoomMap
+          v-else-if="workspaceTab === 'map'"
+          :rooms="dataset?.rooms ?? []"
+          :tasks="activeTasks"
+          :is-replay="isReplayMode"
+          @action="(t, act) => handleTaskAction(t, act)"
+        />
+
+        <!-- Tab 3: 动态实时榜单 -->
+        <TrackerScoreboardPanel
+          v-else-if="workspaceTab === 'scoreboard'"
+          :problems="dataset?.problems ?? []"
+          :rows="timelineSnapshot?.rows ?? []"
+        />
+
+        <!-- Tab 4: 推送日志与双向群指令模拟 -->
+        <div v-else class="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          <!-- 左侧模拟群指令测试台 -->
+          <div class="space-y-3 rounded-xl border bg-card p-4 lg:col-span-4">
+            <div class="flex items-center gap-2 border-b pb-2">
+              <Bot class="size-4 text-primary" />
+              <span class="text-sm font-semibold">模拟 QQ 群志愿者回复指令</span>
+            </div>
+            <p class="text-xs text-muted-foreground">
+              无需先开 QQ，可直接在此模拟志愿者在群里发送「接 1」「送 1」「退 1」，测试后端状态流转、防撞单拦截与机器人回执文案（仅实时模式下存在持久化任务编号）。
+            </p>
+            <div class="space-y-2">
+              <div class="grid grid-cols-2 gap-2">
+                <div class="space-y-1">
+                  <label class="text-[11px] text-muted-foreground">模拟志愿者昵称</label>
+                  <Input v-model="simSenderName" class="h-8 text-xs" />
+                </div>
+                <div class="space-y-1">
+                  <label class="text-[11px] text-muted-foreground">模拟 QQ 号</label>
+                  <Input v-model="simSenderQq" class="h-8 font-mono text-xs" />
+                </div>
+              </div>
+              <div class="space-y-1">
+                <label class="text-[11px] text-muted-foreground">群消息内容</label>
+                <Input v-model="simMessage" placeholder="例如：接 1 / 已送 1 / 退 1" class="h-8 text-xs" @keyup.enter="handleSimulateReply" />
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                <button
+                  v-for="preset in ['接 1', '送 1', '退 1']"
+                  :key="preset"
+                  type="button"
+                  class="rounded border px-2 py-0.5 text-[11px] hover:bg-accent"
+                  @click="simMessage = preset"
+                >
+                  {{ preset }}
+                </button>
+              </div>
+              <Button size="sm" class="w-full text-xs" :disabled="simRunning" @click="handleSimulateReply">
+                <Send class="mr-1.5 size-3.5" />
+                发送模拟群指令
+              </Button>
+            </div>
+          </div>
+
+          <!-- 右侧推送日志 -->
+          <div class="space-y-2 rounded-xl border bg-card p-4 lg:col-span-8">
+            <div class="flex items-center justify-between border-b pb-2">
+              <span class="text-sm font-semibold">推送与回执日志（最近 200 条）</span>
+              <Button variant="ghost" size="sm" class="h-7 text-xs" @click="activeSessionId && loadState(activeSessionId, true)">
+                刷新日志
+              </Button>
+            </div>
+            <div v-if="pushLogs.length === 0" class="py-10 text-center text-xs text-muted-foreground">
+              暂无推送记录
+            </div>
+            <div v-else class="max-h-[520px] space-y-2 overflow-auto">
+              <div v-for="lg in pushLogs" :key="lg.id" class="space-y-1 rounded-lg border p-2.5 text-xs">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5">
+                    <span
+                      class="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+                      :class="
+                        lg.status === 'sent'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : lg.status === 'simulated'
+                            ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                            : 'bg-destructive/15 text-destructive'
+                      "
+                    >
+                      {{ lg.status }}
+                    </span>
+                    <span class="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">{{ lg.channel }}</span>
+                    <span class="text-[11px] text-muted-foreground">{{ lg.event_type }} · {{ lg.target || '-' }}</span>
+                  </div>
+                  <span class="font-mono text-[10px] text-muted-foreground">{{ lg.created_at }}</span>
+                </div>
+                <pre class="whitespace-pre-wrap break-words rounded bg-muted/40 p-2 font-sans text-xs">{{ lg.message }}</pre>
+                <p v-if="lg.error_message" class="text-[11px] text-destructive">错误：{{ lg.error_message }}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- 新建会话弹窗 -->
+    <CreateSessionDialog
+      v-model:open="createOpen"
+      :initial-contest-id="createInitialContestId"
+      @created="onSessionCreated"
+    />
+
+    <!-- 规则与机器人配置弹窗 -->
+    <TrackerConfigDialog
+      v-if="activeSession"
+      v-model:open="configOpen"
+      :session="activeSession"
+      @updated="(u) => { activeSession = u; void loadState(u.id, true) }"
+    />
+  </div>
+</template>

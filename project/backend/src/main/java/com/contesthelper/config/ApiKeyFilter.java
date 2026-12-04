@@ -45,7 +45,9 @@ public class ApiKeyFilter extends OncePerRequestFilter {
         // session-cookie 鉴权（未配置 apiKey 时全放行；配置后必须带 key
         // 才能查 me，与「密钥保护」的语义一致）。
         if ("/api/health".equals(path)
-                || path.startsWith("/api/auth/login")) {
+                || path.startsWith("/api/auth/login")
+                || "/api/live-tracker/onebot/webhook".equals(path)
+                || path.startsWith("/api/live-tracker/onebot/webhook/")) {
             return true;
         }
         return "OPTIONS".equalsIgnoreCase(request.getMethod());

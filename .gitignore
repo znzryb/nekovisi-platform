@@ -65,6 +65,8 @@ project/data/files/
 project/data/[0-9]*/
 # 滚榜缓存槽位（4 个 JSON 快照，运行时产物，每次刷新就变）
 project/data/rollcall-slots/
+# 实时追踪与历史回放数据集缓存（运行时产物）
+project/data/live-tracker/
 # ICPC Resolver 安装包（53MB，从 icpctools 官方 release 下载）
 project/data/tools/
 

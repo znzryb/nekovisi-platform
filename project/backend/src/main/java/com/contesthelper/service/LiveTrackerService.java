@@ -1,0 +1,1717 @@
+package com.contesthelper.service;
+
+import com.contesthelper.config.AppProperties;
+import com.contesthelper.exception.ApiException;
+import com.contesthelper.model.*;
+import com.contesthelper.repository.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 实时榜单跟踪与现场物资派发任务核心服务。
+ */
+@Service
+public class LiveTrackerService {
+
+    private static final Logger log = LoggerFactory.getLogger(LiveTrackerService.class);
+    private static final int TIMEOUT_SECONDS = 30;
+    private static final int HEAVY_TIMEOUT_SECONDS = 90;
+    private static final Pattern RELTIME_PATTERN = Pattern.compile("^(-)?(\\d+):(\\d{2}):(\\d{2})(?:\\.(\\d+))?$");
+    private static final DateTimeFormatter TS = DateTimeFormatter.ISO_OFFSET_DATE_TIME;
+
+    private final AppProperties props;
+    private final ObjectMapper mapper;
+    private final LiveTrackerSessionRepository sessions;
+    private final LiveTrackerTaskRepository tasks;
+    private final LiveTrackerPushLogRepository pushLogs;
+    private final ContestRepository contests;
+    private final OjConfigRepository ojConfigs;
+    private final ContestAccountRepository contestAccounts;
+    private final RegistrationRepository registrations;
+    private final RegistrationFormRepository registrationForms;
+    private final ContestRoomRepository contestRooms;
+    private final RoomRepository rooms;
+    private final SeatRepository seats;
+    private final SeatAssignmentRepository seatAssignments;
+    private final DomjudgeClient domjudgeClient;
+    private final RollcallSlotService rollcallSlotService;
+    private final LiveTrackerBotService botService;
+
+    private final ConcurrentHashMap<Long, Object> sessionLocks = new ConcurrentHashMap<>();
+
+    public LiveTrackerService(AppProperties props,
+                              ObjectMapper mapper,
+                              LiveTrackerSessionRepository sessions,
+                              LiveTrackerTaskRepository tasks,
+                              LiveTrackerPushLogRepository pushLogs,
+                              ContestRepository contests,
+                              OjConfigRepository ojConfigs,
+                              ContestAccountRepository contestAccounts,
+                              RegistrationRepository registrations,
+                              RegistrationFormRepository registrationForms,
+                              ContestRoomRepository contestRooms,
+                              RoomRepository rooms,
+                              SeatRepository seats,
+                              SeatAssignmentRepository seatAssignments,
+                              DomjudgeClient domjudgeClient,
+                              RollcallSlotService rollcallSlotService,
+                              LiveTrackerBotService botService) {
+        this.props = props;
+        this.mapper = mapper;
+        this.sessions = sessions;
+        this.tasks = tasks;
+        this.pushLogs = pushLogs;
+        this.contests = contests;
+        this.ojConfigs = ojConfigs;
+        this.contestAccounts = contestAccounts;
+        this.registrations = registrations;
+        this.registrationForms = registrationForms;
+        this.contestRooms = contestRooms;
+        this.rooms = rooms;
+        this.seats = seats;
+        this.seatAssignments = seatAssignments;
+        this.domjudgeClient = domjudgeClient;
+        this.rollcallSlotService = rollcallSlotService;
+        this.botService = botService;
+    }
+
+    // ==================== 会话 CRUD ====================
+
+    public List<LiveTrackerSession> listSessions() {
+        return sessions.findAllByOrderByUpdatedAtDesc();
+    }
+
+    public LiveTrackerSession getSession(Long id) {
+        return sessions.findById(id).orElseThrow(() -> ApiException.notFound("追踪会话不存在"));
+    }
+
+    @SuppressWarnings("unchecked")
+    public LiveTrackerSession createSession(Map<String, Object> body) {
+        String sourceType = strOr(body.get("source_type"), "").trim().toLowerCase(Locale.ROOT);
+        if (!Set.of("contest", "oj_direct", "rollcall_slot").contains(sourceType)) {
+            throw ApiException.badRequest("source_type 必须是 contest / oj_direct / rollcall_slot");
+        }
+
+        Long contestId = toLong(body.get("contest_id"));
+        Long ojConfigId = toLong(body.get("oj_config_id"));
+        String ojContestId = strOr(body.get("oj_contest_id"), "").trim();
+        Integer rollcallSlot = toInt(body.get("rollcall_slot"), null);
+
+        String autoTitle = strOr(body.get("title"), "").trim();
+        String defaultMode = "live";
+
+        switch (sourceType) {
+            case "contest" -> {
+                if (contestId == null) throw ApiException.badRequest("请选择本地比赛");
+                Contest c = contests.findById(contestId).orElseThrow(() -> ApiException.badRequest("本地比赛不存在"));
+                ojConfigId = c.getOjConfigId();
+                ojContestId = c.getOjContestId() == null ? "" : c.getOjContestId();
+                if (autoTitle.isEmpty()) autoTitle = c.getName() + " · 实时追踪";
+            }
+            case "oj_direct" -> {
+                if (ojConfigId == null || ojContestId.isEmpty()) {
+                    throw ApiException.badRequest("OJ 直连模式需要提供 oj_config_id 与 oj_contest_id");
+                }
+                ojConfigs.findById(ojConfigId).orElseThrow(() -> ApiException.badRequest("OJ 配置不存在"));
+                if (autoTitle.isEmpty()) autoTitle = "OJ 追踪 · " + ojContestId;
+            }
+            case "rollcall_slot" -> {
+                if (rollcallSlot == null || rollcallSlot < 1 || rollcallSlot > RollcallSlotService.SLOT_COUNT) {
+                    throw ApiException.badRequest("请选择有效的滚榜槽位 (1..8)");
+                }
+                RollcallSlotService.SlotContent slotContent = rollcallSlotService.readSlot(rollcallSlot);
+                if (autoTitle.isEmpty()) {
+                    String cname = slotContent.meta().contestName();
+                    autoTitle = (cname == null || cname.isBlank() ? ("槽位 " + rollcallSlot) : cname) + " · 演练回放";
+                }
+                defaultMode = "replay";
+                if (slotContent.meta().ojConfigId() != null) ojConfigId = slotContent.meta().ojConfigId();
+                if (slotContent.meta().ojContestId() != null) ojContestId = slotContent.meta().ojContestId();
+            }
+        }
+
+        String mode = strOr(body.get("mode"), defaultMode).trim().toLowerCase(Locale.ROOT);
+        if (!Set.of("live", "replay").contains(mode)) mode = defaultMode;
+
+        String catchupMode = strOr(body.get("catchup_mode"), "all").trim().toLowerCase(Locale.ROOT);
+        if (!Set.of("all", "new_only").contains(catchupMode)) catchupMode = "all";
+
+        int interval = clampInterval(toInt(body.get("auto_refresh_interval_sec"), 10));
+        boolean autoRefresh = "live".equals(mode) && boolVal(body.get("auto_refresh_enabled"), false);
+
+        List<Map<String, Object>> rules = body.get("rules_config") instanceof List<?> list && !list.isEmpty()
+                ? (List<Map<String, Object>>) list
+                : LiveTrackerRuleEngine.defaultFreshmen2026Rules();
+
+        Map<String, Object> botCfg = LiveTrackerRuleEngine.defaultBotConfig();
+        if (body.get("bot_config") instanceof Map<?, ?> incomingBot) {
+            for (Map.Entry<?, ?> e : incomingBot.entrySet()) {
+                if (e.getKey() != null) botCfg.put(String.valueOf(e.getKey()), e.getValue());
+            }
+        }
+
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        LiveTrackerSession entity = LiveTrackerSession.builder()
+                .title(autoTitle)
+                .sourceType(sourceType)
+                .contestId(contestId)
+                .ojConfigId(ojConfigId)
+                .ojContestId(ojContestId.isEmpty() ? null : ojContestId)
+                .rollcallSlot(rollcallSlot)
+                .mode(mode)
+                .autoRefreshEnabled(autoRefresh)
+                .autoRefreshIntervalSec(interval)
+                .catchupMode(catchupMode)
+                .rulesConfig(rules)
+                .botConfig(botCfg)
+                .dataRevision(0L)
+                .contestDurationSec(14400)
+                .penaltyTime(20)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        entity = sessions.save(entity);
+
+        // 滚榜槽位来源直接本地初始化数据集（无网络依赖），其他来源尽量做一次初始拉取
+        try {
+            syncSession(entity.getId(), false);
+        } catch (Exception e) {
+            log.warn("新建追踪会话 {} 初始同步失败（会话已保留，可稍后手动拉取）: {}", entity.getId(), e.getMessage());
+        }
+        return getSession(entity.getId());
+    }
+
+    @SuppressWarnings("unchecked")
+    public LiveTrackerSession updateSession(Long id, Map<String, Object> body) {
+        synchronized (lockFor(id)) {
+            LiveTrackerSession s = getSession(id);
+            if (body.containsKey("title")) {
+                String t = strOr(body.get("title"), "").trim();
+                if (!t.isEmpty()) s.setTitle(t);
+            }
+            if (body.containsKey("mode")) {
+                String m = strOr(body.get("mode"), s.getMode()).trim().toLowerCase(Locale.ROOT);
+                if (Set.of("live", "replay").contains(m)) {
+                    s.setMode(m);
+                    if ("replay".equals(m)) {
+                        s.setAutoRefreshEnabled(false);
+                    }
+                }
+            }
+            if (body.containsKey("auto_refresh_enabled")) {
+                boolean enabled = boolVal(body.get("auto_refresh_enabled"), false);
+                s.setAutoRefreshEnabled("live".equals(s.getMode()) && enabled);
+            }
+            if (body.containsKey("auto_refresh_interval_sec")) {
+                s.setAutoRefreshIntervalSec(clampInterval(toInt(body.get("auto_refresh_interval_sec"), 10)));
+            }
+            if (body.containsKey("catchup_mode")) {
+                String cm = strOr(body.get("catchup_mode"), s.getCatchupMode()).trim().toLowerCase(Locale.ROOT);
+                if (Set.of("all", "new_only").contains(cm)) {
+                    s.setCatchupMode(cm);
+                    if ("all".equals(cm)) {
+                        s.setBaselineTimeSec(null);
+                    }
+                }
+            }
+            boolean rulesChanged = false;
+            if (body.get("rules_config") instanceof List<?> list) {
+                s.setRulesConfig((List<Map<String, Object>>) list);
+                rulesChanged = true;
+            }
+            boolean regexChanged = false;
+            if (body.get("bot_config") instanceof Map<?, ?> incomingBot) {
+                Map<String, Object> merged = new LinkedHashMap<>(LiveTrackerRuleEngine.defaultBotConfig());
+                if (s.getBotConfig() != null) merged.putAll(s.getBotConfig());
+                String prevRegex = strOr(merged.get("location_regex"), "");
+                for (Map.Entry<?, ?> e : incomingBot.entrySet()) {
+                    if (e.getKey() != null) merged.put(String.valueOf(e.getKey()), e.getValue());
+                }
+                s.setBotConfig(merged);
+                regexChanged = !prevRegex.equals(strOr(merged.get("location_regex"), ""));
+            }
+            s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+            s = sessions.save(s);
+
+            // 若规则变化且已有本地缓存数据集，立即重新对账任务
+            if (rulesChanged || regexChanged) {
+                LiveTrackerDataset ds = readDataset(id);
+                if (ds != null) {
+                    if (regexChanged) {
+                        ds = reapplyLocationRegex(ds, s.getBotConfig());
+                        writeDataset(id, ds);
+                    }
+                    if ("live".equals(s.getMode())) {
+                        reconcileTasks(s, ds);
+                        s.setDataRevision(s.getDataRevision() + 1);
+                        sessions.save(s);
+                    }
+                }
+            }
+            return s;
+        }
+    }
+
+    @Transactional
+    public void deleteSession(Long id) {
+        synchronized (lockFor(id)) {
+            if (!sessions.existsById(id)) {
+                throw ApiException.notFound("追踪会话不存在");
+            }
+            pushLogs.deleteBySessionId(id);
+            tasks.deleteBySessionId(id);
+            sessions.deleteById(id);
+            deleteSessionDir(id);
+        }
+    }
+
+    /** 重置会话下的任务与推送日志（适合测试演练后清空重新来）。 */
+    @Transactional
+    public Map<String, Object> resetTasks(Long id, boolean reEvaluate) {
+        synchronized (lockFor(id)) {
+            LiveTrackerSession s = getSession(id);
+            pushLogs.deleteBySessionId(id);
+            tasks.deleteBySessionId(id);
+            s.setBaselineTimeSec(null);
+            s.setDataRevision(s.getDataRevision() + 1);
+            s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+            sessions.save(s);
+            if (reEvaluate && "live".equals(s.getMode())) {
+                LiveTrackerDataset ds = readDataset(id);
+                if (ds != null) {
+                    reconcileTasks(s, ds);
+                }
+            }
+            return Map.of("ok", true, "session_id", id);
+        }
+    }
+
+    // ==================== 同步与规则对账 ====================
+
+    public Map<String, Object> syncSession(Long id, boolean silent) {
+        synchronized (lockFor(id)) {
+            LiveTrackerSession s = getSession(id);
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+            s.setLastAttemptAt(now);
+            try {
+                LiveTrackerDataset ds = fetchDatasetForSession(s);
+                writeDataset(id, ds);
+                s.setContestDurationSec(ds.durationSec());
+                s.setPenaltyTime(ds.penaltyTime());
+                s.setLastSyncAt(now);
+                s.setLastAttemptOk(true);
+                s.setLastError(null);
+                s.setDataRevision(s.getDataRevision() + 1);
+                s.setUpdatedAt(now);
+                s = sessions.save(s);
+
+                ReconcileSummary summary = "live".equals(s.getMode())
+                        ? reconcileTasks(s, ds)
+                        : new ReconcileSummary(0, 0, 0);
+
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("session", s);
+                out.put("team_count", ds.teams().size());
+                out.put("problem_count", ds.problems().size());
+                out.put("submission_count", ds.submissions().size());
+                out.put("created_tasks", summary.created());
+                out.put("cancelled_tasks", summary.cancelled());
+                out.put("anomaly_tasks", summary.anomalies());
+                return out;
+            } catch (Exception e) {
+                s.setLastAttemptOk(false);
+                s.setLastError(truncate(e.getMessage(), 1000));
+                s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+                sessions.save(s);
+                if (silent) {
+                    log.debug("会话 {} 静默同步失败: {}", id, e.getMessage());
+                    return Map.of("ok", false, "error", strOr(e.getMessage(), "同步失败"));
+                }
+                if (e instanceof ApiException ae) throw ae;
+                throw ApiException.badGateway(e, log);
+            }
+        }
+    }
+
+    public record ReconcileSummary(int created, int cancelled, int anomalies) {
+    }
+
+    /**
+     * 核心对账逻辑：对比期望任务清单与数据库现有任务，完成幂等新增、重判撤销/异常标记与机器人推送。
+     */
+    public ReconcileSummary reconcileTasks(LiveTrackerSession session, LiveTrackerDataset ds) {
+        List<LiveTrackerRuleEngine.DesiredTask> desiredList =
+                LiveTrackerRuleEngine.evaluate(ds, session.getRulesConfig(), null);
+
+        // 若采用「仅追踪此后新增」模式，在首次同步时锁定基线时间
+        if ("new_only".equals(session.getCatchupMode()) && session.getBaselineTimeSec() == null) {
+            int maxSec = 0;
+            if (ds.submissions() != null) {
+                for (LiveTrackerDataset.SubmissionItem sub : ds.submissions()) {
+                    if (sub.timeSec() > maxSec) maxSec = sub.timeSec();
+                }
+            }
+            session.setBaselineTimeSec(maxSec);
+            sessions.save(session);
+        }
+        Integer baselineSec = "new_only".equals(session.getCatchupMode()) ? session.getBaselineTimeSec() : null;
+
+        Map<String, LiveTrackerRuleEngine.DesiredTask> desiredByKey = new LinkedHashMap<>();
+        Map<String, LiveTrackerRuleEngine.DesiredTask> desiredFbBySlot = new HashMap<>();
+        for (LiveTrackerRuleEngine.DesiredTask d : desiredList) {
+            desiredByKey.put(d.dedupeKey(), d);
+            if ("first_blood".equals(d.ruleType())) {
+                String slotKey = LiveTrackerRuleEngine.firstBloodSlotKey(d.dedupeKey());
+                if (slotKey != null) desiredFbBySlot.put(slotKey, d);
+            }
+        }
+
+        List<LiveTrackerTask> existingList = tasks.findBySessionIdOrderBySeqNoAsc(session.getId());
+        Map<String, LiveTrackerTask> existingByKey = new LinkedHashMap<>();
+        int nextSeq = tasks.findMaxSeqNoBySessionId(session.getId());
+        for (LiveTrackerTask t : existingList) {
+            existingByKey.put(t.getDedupeKey(), t);
+            if (t.getSeqNo() > nextSeq) nextSeq = t.getSeqNo();
+        }
+
+        int createdCount = 0;
+        int cancelledCount = 0;
+        int anomalyCount = 0;
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+
+        // 1. 检查已存在但不再成立的任务（DOMjudge 重判导致 AC 变 WA 或首 A 易主）
+        for (LiveTrackerTask existing : existingList) {
+            if ("cancelled".equals(existing.getStatus())) {
+                continue;
+            }
+            if (!desiredByKey.containsKey(existing.getDedupeKey())) {
+                String reason = buildRejudgeReason(existing, desiredFbBySlot);
+                if ("delivered".equals(existing.getStatus())) {
+                    if (!Boolean.TRUE.equals(existing.getRejudgeAnomaly())) {
+                        existing.setRejudgeAnomaly(true);
+                        existing.setAnomalyReason(reason);
+                        existing.setUpdatedAt(now);
+                        tasks.save(existing);
+                        anomalyCount++;
+                    }
+                } else {
+                    existing.setStatus("cancelled");
+                    existing.setCancelReason(reason);
+                    existing.setUpdatedAt(now);
+                    tasks.save(existing);
+                    cancelledCount++;
+                    if (Boolean.TRUE.equals(existing.getNotified())) {
+                        String msg = botService.formatCancelMessage(existing, reason);
+                        botService.pushTaskNotification(session, existing, "rejudge_cancel", msg, false, false);
+                    }
+                }
+            } else if (Boolean.TRUE.equals(existing.getRejudgeAnomaly())) {
+                // 重判后又恢复成立，清除异常角标
+                existing.setRejudgeAnomaly(false);
+                existing.setAnomalyReason(null);
+                existing.setUpdatedAt(now);
+                tasks.save(existing);
+            }
+        }
+
+        // 2. 新增（或恢复）期望任务并推送通知
+        for (LiveTrackerRuleEngine.DesiredTask d : desiredList) {
+            LiveTrackerTask existing = existingByKey.get(d.dedupeKey());
+            if (existing != null) {
+                if ("cancelled".equals(existing.getStatus())) {
+                    existing.setStatus("pending");
+                    existing.setCancelReason(null);
+                    existing.setUpdatedAt(now);
+                    existing = tasks.save(existing);
+                    if (d.notifyEnabled()) {
+                        dispatchNewTaskNotification(session, existing);
+                    }
+                }
+                continue;
+            }
+            if (baselineSec != null && d.triggerTimeSec() <= baselineSec) {
+                continue;
+            }
+            nextSeq++;
+            LiveTrackerTask created = LiveTrackerTask.builder()
+                    .sessionId(session.getId())
+                    .seqNo(nextSeq)
+                    .dedupeKey(d.dedupeKey())
+                    .ruleId(d.ruleId())
+                    .ruleType(d.ruleType())
+                    .title(d.title())
+                    .itemLabel(d.itemLabel())
+                    .problemId(d.problemId())
+                    .problemLabel(d.problemLabel())
+                    .problemColor(d.problemColor())
+                    .milestoneCount(d.milestoneCount())
+                    .teamId(d.teamId())
+                    .teamName(d.teamName())
+                    .teamOrg(d.teamOrg())
+                    .teamGroup(d.teamGroup())
+                    .teamStarred(d.teamStarred())
+                    .roomId(d.roomId())
+                    .roomName(d.roomName())
+                    .seatId(d.seatId())
+                    .seatNo(d.seatNo())
+                    .seatX(d.seatX())
+                    .seatY(d.seatY())
+                    .locationText(d.locationText())
+                    .submissionId(d.submissionId())
+                    .triggerTimeSec(d.triggerTimeSec())
+                    .status("pending")
+                    .rejudgeAnomaly(false)
+                    .notified(false)
+                    .createdAt(now)
+                    .updatedAt(now)
+                    .build();
+            created = tasks.save(created);
+            existingByKey.put(created.getDedupeKey(), created);
+            createdCount++;
+            if (d.notifyEnabled()) {
+                dispatchNewTaskNotification(session, created);
+            }
+        }
+
+        return new ReconcileSummary(createdCount, cancelledCount, anomalyCount);
+    }
+
+    private void dispatchNewTaskNotification(LiveTrackerSession session, LiveTrackerTask task) {
+        String msg = botService.formatNewTaskMessage(task);
+        LiveTrackerBotService.PushOutcome outcome =
+                botService.pushTaskNotification(session, task, "new_task", msg, false, false);
+        if (outcome.ok() && !"simulated".equals(outcome.channel())) {
+            task.setNotified(true);
+            task.setNotifiedAt(LocalDateTime.now(ZoneOffset.UTC));
+            if (outcome.remoteMessageId() != null) {
+                task.setBotMessageId(outcome.remoteMessageId());
+            }
+            if ("onebot".equals(outcome.channel()) && outcome.target() != null && !outcome.target().isBlank()) {
+                task.setBotGroupId(outcome.target());
+            }
+            tasks.save(task);
+        }
+    }
+
+    private String buildRejudgeReason(LiveTrackerTask existing,
+                                      Map<String, LiveTrackerRuleEngine.DesiredTask> desiredFbBySlot) {
+        if ("first_blood".equals(existing.getRuleType())) {
+            String slotKey = LiveTrackerRuleEngine.firstBloodSlotKey(existing.getDedupeKey());
+            LiveTrackerRuleEngine.DesiredTask newWinner = slotKey == null ? null : desiredFbBySlot.get(slotKey);
+            if (newWinner != null) {
+                return "DOMjudge 重判后首 A 易主，现归属「" + newWinner.teamName() + "」（"
+                        + LiveTrackerBotService.formatRelTime(newWinner.triggerTimeSec()) + "）";
+            }
+            return "DOMjudge 重判导致原首 A 提交失效（不再为 AC）";
+        }
+        if ("milestone".equals(existing.getRuleType())) {
+            return "DOMjudge 重判导致该选手有效过题数回落，不再满足第 " + existing.getMilestoneCount() + " 题条件";
+        }
+        return "DOMjudge 重判导致原 AC 提交失效";
+    }
+
+    // ==================== 状态流转与 OneBot 双向指令 ====================
+
+    public Map<String, Object> getSessionState(Long id) {
+        LiveTrackerSession s = getSession(id);
+        LiveTrackerDataset ds = readDataset(id);
+        List<LiveTrackerTask> taskList = tasks.findBySessionIdOrderBySeqNoDesc(id);
+        List<LiveTrackerPushLog> logList = pushLogs.findTop200BySessionIdOrderByCreatedAtDescIdDesc(id);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("session", s);
+        out.put("dataset", ds);
+        out.put("tasks", taskList);
+        out.put("push_logs", logList);
+        return out;
+    }
+
+    public LiveTrackerTask applyTaskAction(Long sessionId, Long taskId, String action, String actor, String actorQq) {
+        synchronized (lockFor(sessionId)) {
+            LiveTrackerTask task = tasks.findById(taskId)
+                    .filter(t -> t.getSessionId().equals(sessionId))
+                    .orElseThrow(() -> ApiException.notFound("任务不存在"));
+            TransitionResult res = transitionTask(task, action, actor, actorQq, true);
+            if (!res.changed() && res.error() != null) {
+                throw ApiException.badRequest(res.error());
+            }
+            return res.task();
+        }
+    }
+
+    public record TransitionResult(boolean changed, LiveTrackerTask task, String ackMessage, String error) {
+    }
+
+    private TransitionResult transitionTask(LiveTrackerTask task, String action, String actor, String actorQq, boolean allowAdminOverride) {
+        String act = strOr(action, "").trim().toLowerCase(Locale.ROOT);
+        String who = strOr(actor, "").trim();
+        if (who.isEmpty()) who = "管理员";
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        String loc = LiveTrackerBotService.buildLocationDisplay(task);
+
+        if ("cancelled".equals(task.getStatus()) && !"restore".equals(act)) {
+            return new TransitionResult(false, task,
+                    "⚠️ 任务 #" + task.getSeqNo() + " 已因重判作废，请勿配送",
+                    "该任务已因重判撤销");
+        }
+
+        switch (act) {
+            case "claim" -> {
+                if ("delivered".equals(task.getStatus())) {
+                    return new TransitionResult(false, task,
+                            "ℹ️ 任务 #" + task.getSeqNo() + " 已由 " + strOr(task.getDeliveredBy(), "志愿者") + " 送达，无需重复跑腿",
+                            "该任务已送达");
+                }
+                if ("claimed".equals(task.getStatus())) {
+                    boolean samePerson = actorQq != null && !actorQq.isBlank() && actorQq.equals(task.getClaimedByQq());
+                    if (!samePerson && !allowAdminOverride) {
+                        return new TransitionResult(false, task,
+                                "⚠️ 任务 #" + task.getSeqNo() + " 已由 " + strOr(task.getClaimedBy(), "其他志愿者") + " 认领配送中，请勿撞单～",
+                                "任务已被他人认领");
+                    }
+                }
+                task.setStatus("claimed");
+                task.setClaimedBy(who);
+                task.setClaimedByQq(actorQq);
+                task.setClaimedAt(now);
+                task.setUpdatedAt(now);
+                task = tasks.save(task);
+                return new TransitionResult(true, task,
+                        "✅ 任务 #" + task.getSeqNo() + "（" + loc + " · " + task.getTitle() + "）已由 " + who + " 认领配送中",
+                        null);
+            }
+            case "deliver" -> {
+                if ("delivered".equals(task.getStatus())) {
+                    return new TransitionResult(false, task,
+                            "ℹ️ 任务 #" + task.getSeqNo() + " 此前已标记送达（核销人：" + strOr(task.getDeliveredBy(), "志愿者") + "）",
+                            null);
+                }
+                task.setStatus("delivered");
+                if (task.getClaimedBy() == null || task.getClaimedBy().isBlank()) {
+                    task.setClaimedBy(who);
+                    task.setClaimedByQq(actorQq);
+                    task.setClaimedAt(now);
+                }
+                task.setDeliveredBy(who);
+                task.setDeliveredAt(now);
+                task.setUpdatedAt(now);
+                task = tasks.save(task);
+                return new TransitionResult(true, task,
+                        "🎉 任务 #" + task.getSeqNo() + "（" + loc + " · " + task.getTeamName() + "）已送达（核销人：" + who + "）",
+                        null);
+            }
+            case "unclaim", "undo_deliver", "reopen" -> {
+                if ("pending".equals(task.getStatus())) {
+                    return new TransitionResult(false, task,
+                            "ℹ️ 任务 #" + task.getSeqNo() + " 当前已是「待认领」状态",
+                            null);
+                }
+                task.setStatus("pending");
+                task.setClaimedBy(null);
+                task.setClaimedByQq(null);
+                task.setClaimedAt(null);
+                task.setDeliveredBy(null);
+                task.setDeliveredAt(null);
+                task.setUpdatedAt(now);
+                task = tasks.save(task);
+                return new TransitionResult(true, task,
+                        "↩️ 任务 #" + task.getSeqNo() + " 已退回「待认领」队列（操作人：" + who + "）",
+                        null);
+            }
+            case "cancel" -> {
+                task.setStatus("cancelled");
+                task.setCancelReason("由 " + who + " 手动取消");
+                task.setUpdatedAt(now);
+                task = tasks.save(task);
+                return new TransitionResult(true, task,
+                        "🚫 任务 #" + task.getSeqNo() + " 已手动取消",
+                        null);
+            }
+            default -> {
+                return new TransitionResult(false, task, null, "不支持的操作类型: " + act);
+            }
+        }
+    }
+
+    /** 处理 OneBot v11 HTTP Post 入站事件（真实回调）。 */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> handleOneBotWebhook(Long explicitSessionId,
+                                                   byte[] rawBody,
+                                                   String xSignature,
+                                                   String authHeader,
+                                                   String querySecret) {
+        Map<String, Object> event;
+        try {
+            event = mapper.readValue(rawBody == null ? "{}".getBytes(StandardCharsets.UTF_8) : rawBody, Map.class);
+        } catch (Exception e) {
+            throw ApiException.badRequest("无效的 OneBot JSON 报文");
+        }
+
+        List<LiveTrackerSession> candidates = explicitSessionId != null
+                ? List.of(getSession(explicitSessionId))
+                : sessions.findAllByOrderByUpdatedAtDesc();
+
+        // 校验 secret：必须至少命中一个配置了非空 onebot_webhook_secret 的会话
+        List<LiveTrackerSession> authorized = new ArrayList<>();
+        for (LiveTrackerSession s : candidates) {
+            String expected = s.getBotConfig() == null ? "" : strOr(s.getBotConfig().get("onebot_webhook_secret"), "");
+            if (!expected.isBlank() && botService.verifyWebhookSecret(expected, rawBody, xSignature, authHeader, querySecret)) {
+                authorized.add(s);
+            }
+        }
+        if (authorized.isEmpty()) {
+            throw new ApiException(401, "OneBot Webhook 签名或密钥校验失败");
+        }
+
+        LiveTrackerBotService.ParsedCommand cmd = botService.parseOneBotEvent(event);
+        if (cmd == null) {
+            return Map.of("ok", true, "handled", false, "reason", "not_a_command");
+        }
+        return executeInboundCommand(authorized, cmd, false);
+    }
+
+    /** 在本地控台「模拟一条群回复指令」—— 方便无 NapCat 时测试双向状态流转。 */
+    public Map<String, Object> simulateInboundCommand(Long sessionId, Map<String, Object> body) {
+        LiveTrackerSession s = getSession(sessionId);
+        Map<String, Object> fakeEvent = new LinkedHashMap<>();
+        fakeEvent.put("post_type", "message");
+        fakeEvent.put("message_type", "group");
+        fakeEvent.put("group_id", strOr(body.get("group_id"),
+                strOr(s.getBotConfig() == null ? null : s.getBotConfig().get("default_group_id"), "100001")));
+        fakeEvent.put("user_id", strOr(body.get("sender_qq"), "9990001"));
+        fakeEvent.put("sender", Map.of(
+                "card", strOr(body.get("sender_name"), "志愿者小王"),
+                "nickname", strOr(body.get("sender_name"), "志愿者小王")
+        ));
+        String text = strOr(body.get("message"), "").trim();
+        String replyMsgId = strOr(body.get("reply_message_id"), "").trim();
+        if (!replyMsgId.isEmpty()) {
+            fakeEvent.put("message", List.of(
+                    Map.of("type", "reply", "data", Map.of("id", replyMsgId)),
+                    Map.of("type", "text", "data", Map.of("text", text))
+            ));
+        } else {
+            fakeEvent.put("message", text);
+        }
+        LiveTrackerBotService.ParsedCommand cmd = botService.parseOneBotEvent(fakeEvent);
+        if (cmd == null) {
+            throw ApiException.badRequest("未识别到有效群指令（示例：「接 1」「送 1」「退 1」或带引用回复「已送」）");
+        }
+        return executeInboundCommand(List.of(s), cmd, true);
+    }
+
+    private Map<String, Object> executeInboundCommand(List<LiveTrackerSession> authorizedSessions,
+                                                      LiveTrackerBotService.ParsedCommand cmd,
+                                                      boolean simulated) {
+        // 1. 若带引用 reply_message_id，优先按 bot_message_id 精准定位任务
+        LiveTrackerTask targetTask = null;
+        LiveTrackerSession targetSession = null;
+        Set<Long> allowedSessionIds = new HashSet<>();
+        for (LiveTrackerSession s : authorizedSessions) allowedSessionIds.add(s.getId());
+
+        if (cmd.replyMessageId() != null && !cmd.replyMessageId().isBlank()) {
+            Optional<LiveTrackerTask> byMsg = tasks.findFirstByBotMessageIdOrderByIdDesc(cmd.replyMessageId());
+            if (byMsg.isPresent() && allowedSessionIds.contains(byMsg.get().getSessionId())) {
+                targetTask = byMsg.get();
+                targetSession = getSession(targetTask.getSessionId());
+            }
+        }
+
+        // 2. 否则按群号匹配最活跃的会话 + seq_no 查找
+        if (targetTask == null && cmd.seqNo() != null) {
+            for (LiveTrackerSession s : authorizedSessions) {
+                if (matchesSessionGroup(s, cmd.groupId()) || simulated) {
+                    Optional<LiveTrackerTask> bySeq = tasks.findBySessionIdAndSeqNo(s.getId(), cmd.seqNo());
+                    if (bySeq.isPresent()) {
+                        targetTask = bySeq.get();
+                        targetSession = s;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (targetTask == null || targetSession == null) {
+            return Map.of("ok", true, "handled", false, "reason", "task_not_found");
+        }
+
+        final Long sid = targetSession.getId();
+        final Long tid = targetTask.getId();
+        synchronized (lockFor(sid)) {
+            LiveTrackerTask fresh = tasks.findById(tid).orElseThrow();
+            TransitionResult res = transitionTask(fresh, cmd.action(), cmd.senderName(), cmd.senderQq(), false);
+            LiveTrackerSession freshSession = getSession(sid);
+            freshSession.setDataRevision(freshSession.getDataRevision() + 1);
+            sessions.save(freshSession);
+
+            boolean replyAck = freshSession.getBotConfig() == null
+                    || boolVal(freshSession.getBotConfig().get("reply_ack_enabled"), true);
+            if (replyAck && res.ackMessage() != null) {
+                if (simulated) {
+                    botService.pushTaskNotification(freshSession, res.task(), "reply_ack", res.ackMessage(), true, true);
+                } else if (cmd.groupId() != null && !cmd.groupId().isBlank()) {
+                    botService.sendOneBotGroupMessage(sid, freshSession.getBotConfig(), res.task(),
+                            "reply_ack", cmd.groupId(), res.ackMessage());
+                }
+            }
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("handled", true);
+            out.put("changed", res.changed());
+            out.put("action", cmd.action());
+            out.put("ack_message", res.ackMessage());
+            out.put("task", res.task());
+            return out;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean matchesSessionGroup(LiveTrackerSession s, String groupId) {
+        if (groupId == null || groupId.isBlank()) return false;
+        Map<String, Object> cfg = s.getBotConfig();
+        if (cfg == null) return false;
+        if (groupId.equals(strOr(cfg.get("default_group_id"), "").trim())) return true;
+        if (groupId.equals(strOr(cfg.get("test_group_id"), "").trim())) return true;
+        if (cfg.get("room_group_routes") instanceof List<?> routes) {
+            for (Object item : routes) {
+                if (item instanceof Map<?, ?> m && groupId.equals(strOr(m.get("group_id"), "").trim())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // ==================== 试发 / 回放推送 / 测试消息 ====================
+
+    public Map<String, Object> sendTestNotification(Long sessionId, Map<String, Object> body) {
+        LiveTrackerSession s = getSession(sessionId);
+        boolean useTestGroup = boolVal(body.get("use_test_group"), true);
+        String customMsg = strOr(body.get("message"), "").trim();
+        if (customMsg.isEmpty()) {
+            customMsg = "🧪【ContestHelper 实时追踪测试】\n会话：" + s.getTitle()
+                    + "\n连通性正常！比赛开始后将自动播报首 A 气球与棒棒糖派发任务。";
+        }
+        LiveTrackerBotService.PushOutcome outcome =
+                botService.pushTaskNotification(s, null, "test", customMsg, useTestGroup, false);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", outcome.ok());
+        out.put("channel", outcome.channel());
+        out.put("target", outcome.target());
+        out.put("remote_message_id", outcome.remoteMessageId());
+        out.put("error", outcome.errorMessage());
+        return out;
+    }
+
+    /** 历史时间轴回放时单条试发或演练日志写入（强制仅发测试群或静音记录，绝不炸正式群）。 */
+    public Map<String, Object> pushReplaySample(Long sessionId, Map<String, Object> body) {
+        LiveTrackerSession s = getSession(sessionId);
+        boolean realSend = boolVal(body.get("real_send"), false);
+        int seqNo = toInt(body.get("seq_no"), 1);
+        LiveTrackerTask virtualTask = LiveTrackerTask.builder()
+                .sessionId(sessionId)
+                .seqNo(seqNo)
+                .ruleType(strOr(body.get("rule_type"), "first_blood"))
+                .title(strOr(body.get("title"), "首 A 气球"))
+                .itemLabel(strOr(body.get("item_label"), "16寸金色字母气球"))
+                .teamName(strOr(body.get("team_name"), "测试队伍"))
+                .teamOrg(strOr(body.get("team_org"), ""))
+                .teamGroup(strOr(body.get("team_group"), ""))
+                .teamStarred(boolVal(body.get("team_starred"), false))
+                .roomName(strOr(body.get("room_name"), ""))
+                .locationText(strOr(body.get("location_text"), "未分配座位"))
+                .triggerTimeSec(toInt(body.get("trigger_time_sec"), 0))
+                .build();
+        String msg = "【历史演练】" + botService.formatNewTaskMessage(virtualTask);
+        LiveTrackerBotService.PushOutcome outcome =
+                botService.pushTaskNotification(s, virtualTask, "new_task", msg, true, !realSend);
+        return Map.of(
+                "ok", outcome.ok(),
+                "channel", outcome.channel(),
+                "target", strOr(outcome.target(), ""),
+                "error", strOr(outcome.errorMessage(), "")
+        );
+    }
+
+    public Map<String, Object> retryTaskPush(Long sessionId, Long taskId, boolean useTestGroup) {
+        LiveTrackerSession s = getSession(sessionId);
+        LiveTrackerTask task = tasks.findById(taskId)
+                .filter(t -> t.getSessionId().equals(sessionId))
+                .orElseThrow(() -> ApiException.notFound("任务不存在"));
+        String msg = botService.formatNewTaskMessage(task);
+        LiveTrackerBotService.PushOutcome outcome =
+                botService.pushTaskNotification(s, task, "new_task", msg, useTestGroup, false);
+        if (outcome.ok() && !"simulated".equals(outcome.channel())) {
+            task.setNotified(true);
+            task.setNotifiedAt(LocalDateTime.now(ZoneOffset.UTC));
+            if (outcome.remoteMessageId() != null) task.setBotMessageId(outcome.remoteMessageId());
+            if ("onebot".equals(outcome.channel()) && outcome.target() != null) task.setBotGroupId(outcome.target());
+            tasks.save(task);
+        }
+        return Map.of(
+                "ok", outcome.ok(),
+                "channel", outcome.channel(),
+                "target", strOr(outcome.target(), ""),
+                "remote_message_id", strOr(outcome.remoteMessageId(), ""),
+                "error", strOr(outcome.errorMessage(), "")
+        );
+    }
+
+    // ==================== 导出 CSV / Excel ====================
+
+    public byte[] exportTasksCsv(Long sessionId) {
+        List<LiveTrackerTask> list = tasks.findBySessionIdOrderBySeqNoAsc(sessionId);
+        StringBuilder sb = new StringBuilder();
+        sb.append('\uFEFF'); // UTF-8 BOM for Excel
+        sb.append("任务编号,规则类型,任务名称,物资,题号,选手/队名,学校,组别,打星,位置,触发时间,状态,认领人,送达核销人,重判异常,备注\n");
+        for (LiveTrackerTask t : list) {
+            sb.append(csvCell("#" + t.getSeqNo())).append(',')
+              .append(csvCell(ruleTypeLabel(t.getRuleType()))).append(',')
+              .append(csvCell(t.getTitle())).append(',')
+              .append(csvCell(t.getItemLabel())).append(',')
+              .append(csvCell(strOr(t.getProblemLabel(), ""))).append(',')
+              .append(csvCell(t.getTeamName())).append(',')
+              .append(csvCell(strOr(t.getTeamOrg(), ""))).append(',')
+              .append(csvCell(strOr(t.getTeamGroup(), ""))).append(',')
+              .append(csvCell(Boolean.TRUE.equals(t.getTeamStarred()) ? "是" : "否")).append(',')
+              .append(csvCell(LiveTrackerBotService.buildLocationDisplay(t))).append(',')
+              .append(csvCell(LiveTrackerBotService.formatRelTime(t.getTriggerTimeSec()))).append(',')
+              .append(csvCell(statusLabel(t.getStatus()))).append(',')
+              .append(csvCell(strOr(t.getClaimedBy(), ""))).append(',')
+              .append(csvCell(strOr(t.getDeliveredBy(), ""))).append(',')
+              .append(csvCell(Boolean.TRUE.equals(t.getRejudgeAnomaly()) ? "是" : "否")).append(',')
+              .append(csvCell(strOr(t.getAnomalyReason(), strOr(t.getCancelReason(), ""))))
+              .append('\n');
+        }
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    public byte[] exportTasksExcel(Long sessionId) {
+        List<LiveTrackerTask> list = tasks.findBySessionIdOrderBySeqNoAsc(sessionId);
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.createSheet("现场派发记录");
+            String[] headers = {"任务编号", "规则类型", "任务名称", "物资", "题号", "选手/队名", "学校",
+                    "组别", "打星", "位置", "触发时间", "状态", "认领人", "送达核销人", "重判异常", "备注"};
+            Row headerRow = sheet.createRow(0);
+            CellStyle headerStyle = wb.createCellStyle();
+            Font f = wb.createFont();
+            f.setBold(true);
+            headerStyle.setFont(f);
+            for (int i = 0; i < headers.length; i++) {
+                Cell c = headerRow.createCell(i);
+                c.setCellValue(headers[i]);
+                c.setCellStyle(headerStyle);
+            }
+            int rowIdx = 1;
+            for (LiveTrackerTask t : list) {
+                Row r = sheet.createRow(rowIdx++);
+                r.createCell(0).setCellValue("#" + t.getSeqNo());
+                r.createCell(1).setCellValue(ruleTypeLabel(t.getRuleType()));
+                r.createCell(2).setCellValue(strOr(t.getTitle(), ""));
+                r.createCell(3).setCellValue(strOr(t.getItemLabel(), ""));
+                r.createCell(4).setCellValue(strOr(t.getProblemLabel(), ""));
+                r.createCell(5).setCellValue(strOr(t.getTeamName(), ""));
+                r.createCell(6).setCellValue(strOr(t.getTeamOrg(), ""));
+                r.createCell(7).setCellValue(strOr(t.getTeamGroup(), ""));
+                r.createCell(8).setCellValue(Boolean.TRUE.equals(t.getTeamStarred()) ? "是" : "否");
+                r.createCell(9).setCellValue(LiveTrackerBotService.buildLocationDisplay(t));
+                r.createCell(10).setCellValue(LiveTrackerBotService.formatRelTime(t.getTriggerTimeSec()));
+                r.createCell(11).setCellValue(statusLabel(t.getStatus()));
+                r.createCell(12).setCellValue(strOr(t.getClaimedBy(), ""));
+                r.createCell(13).setCellValue(strOr(t.getDeliveredBy(), ""));
+                r.createCell(14).setCellValue(Boolean.TRUE.equals(t.getRejudgeAnomaly()) ? "是" : "否");
+                r.createCell(15).setCellValue(strOr(t.getAnomalyReason(), strOr(t.getCancelReason(), "")));
+            }
+            for (int i = 0; i < headers.length; i++) {
+                sheet.autoSizeColumn(i);
+            }
+            wb.write(bos);
+            return bos.toByteArray();
+        } catch (IOException e) {
+            throw ApiException.badRequest("导出 Excel 失败: " + e.getMessage());
+        }
+    }
+
+    // ==================== 数据集拉取（本地比赛 / OJ 直连 / 滚榜槽位） ====================
+
+    private LiveTrackerDataset fetchDatasetForSession(LiveTrackerSession session) throws IOException, InterruptedException {
+        return switch (session.getSourceType()) {
+            case "rollcall_slot" -> buildFromRollcallSlot(session);
+            case "contest" -> buildFromLocalContest(session);
+            case "oj_direct" -> buildFromOjDirect(session);
+            default -> throw ApiException.badRequest("不支持的数据源: " + session.getSourceType());
+        };
+    }
+
+    @SuppressWarnings("unchecked")
+    private LiveTrackerDataset buildFromRollcallSlot(LiveTrackerSession session) {
+        if (session.getRollcallSlot() == null) {
+            throw ApiException.badRequest("未指定滚榜槽位");
+        }
+        RollcallSlotService.SlotContent content = rollcallSlotService.readSlot(session.getRollcallSlot());
+        Map<String, Object> data = content.data() == null ? Map.of() : content.data();
+        Map<String, Object> meta = asMap(data.get("meta"));
+
+        // 尝试从 raw-feed.ndjson 补充 DOMjudge 原生 location / display_name，并提取全场完整提交（含封榜前+封榜后）
+        Map<String, String> rawLocationByTeamId = new HashMap<>();
+        Map<String, String> rawDisplayNameByTeamId = new HashMap<>();
+        Map<String, String> rawProbIdToLabel = new HashMap<>();
+        Map<String, Boolean> jtSolved = new HashMap<>();
+        Map<String, Boolean> jtPenalty = new HashMap<>();
+        List<Map<String, Object>> rawFeedSubs = new ArrayList<>();
+        List<Map<String, Object>> rawFeedJudgements = new ArrayList<>();
+
+        Path rawFeedPath = Paths.get(props.getDataDir(), "rollcall-slots",
+                "slot-" + session.getRollcallSlot(), "raw-feed.ndjson");
+        if (Files.isRegularFile(rawFeedPath)) {
+            try {
+                for (String line : Files.readAllLines(rawFeedPath, StandardCharsets.UTF_8)) {
+                    if (line.isBlank()) continue;
+                    Map<String, Object> ev = mapper.readValue(line, Map.class);
+                    String evType = strOr(ev.get("type"), "");
+                    if (!(ev.get("data") instanceof Map<?, ?> rawData)) continue;
+                    Map<String, Object> dm = (Map<String, Object>) rawData;
+                    switch (evType) {
+                        case "teams" -> {
+                            String tid = strOr(dm.get("id"), "");
+                            String loc = strOr(dm.get("location"), "").trim();
+                            String disp = strOr(dm.get("display_name"), "").trim();
+                            if (!tid.isEmpty()) {
+                                if (!loc.isEmpty()) rawLocationByTeamId.put(tid, loc);
+                                if (!disp.isEmpty()) rawDisplayNameByTeamId.put(tid, disp);
+                            }
+                        }
+                        case "problems" -> {
+                            String pid = strOr(dm.get("id"), "");
+                            String lbl = strOr(dm.get("label"), pid);
+                            if (!pid.isEmpty()) rawProbIdToLabel.put(pid, lbl);
+                        }
+                        case "judgement-types" -> {
+                            String jtid = strOr(dm.get("id"), "").toUpperCase(Locale.ROOT);
+                            if (!jtid.isEmpty()) {
+                                jtSolved.put(jtid, boolVal(dm.get("solved"), "AC".equals(jtid)));
+                                jtPenalty.put(jtid, boolVal(dm.get("penalty"), !"AC".equals(jtid) && !"CE".equals(jtid)));
+                            }
+                        }
+                        case "submissions" -> rawFeedSubs.add(dm);
+                        case "judgements" -> rawFeedJudgements.add(dm);
+                        default -> {
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("读取槽位 raw-feed.ndjson 失败（将回退 snapshot.json）: {}", e.getMessage());
+            }
+        }
+
+        String locationRegex = session.getBotConfig() == null ? "" : strOr(session.getBotConfig().get("location_regex"), "");
+
+        List<LiveTrackerDataset.ProblemItem> problems = new ArrayList<>();
+        Set<String> validProblemIds = new HashSet<>();
+        for (Object item : asList(data.get("problems"))) {
+            Map<String, Object> pm = asMap(item);
+            String pid = strOr(pm.get("id"), "");
+            validProblemIds.add(pid);
+            problems.add(new LiveTrackerDataset.ProblemItem(
+                    pid,
+                    strOr(pm.get("label"), pid),
+                    strOr(pm.get("name"), ""),
+                    strOr(pm.get("color"), "#64748b")
+            ));
+        }
+
+        List<LiveTrackerDataset.TeamItem> teams = new ArrayList<>();
+        for (Object item : asList(data.get("teams"))) {
+            Map<String, Object> tm = asMap(item);
+            String tid = strOr(tm.get("id"), "");
+            String name = strOr(tm.get("name"), "Team " + tid);
+            String displayName = rawDisplayNameByTeamId.getOrDefault(tid, name);
+            String rawLoc = rawLocationByTeamId.getOrDefault(tid, strOr(tm.get("location"), ""));
+            ExtractedLocation extracted = extractFallbackLocation(rawLoc, displayName, name, locationRegex);
+            teams.add(new LiveTrackerDataset.TeamItem(
+                    tid,
+                    name,
+                    displayName,
+                    strOr(tm.get("org"), ""),
+                    strOr(tm.get("group"), ""),
+                    boolVal(tm.get("starred"), false),
+                    boolVal(tm.get("hidden"), false),
+                    null,
+                    extracted.roomName(),
+                    null,
+                    extracted.seatNo(),
+                    null,
+                    null,
+                    extracted.locationText()
+            ));
+        }
+
+        List<LiveTrackerDataset.SubmissionItem> subs = new ArrayList<>();
+        if (!rawFeedSubs.isEmpty()) {
+            // 优先使用 raw-feed.ndjson 全量提交（覆盖封榜前 + 封榜后完整时间轴）
+            Map<String, Map<String, Object>> validJudgements = new HashMap<>();
+            for (Map<String, Object> j : rawFeedJudgements) {
+                if (Boolean.FALSE.equals(j.get("valid")) || "false".equalsIgnoreCase(strOr(j.get("valid"), ""))) {
+                    continue;
+                }
+                String sid = strOr(j.get("submission_id"), "");
+                if (sid.isEmpty()) continue;
+                Map<String, Object> prev = validJudgements.get(sid);
+                if (prev == null || isNewerJudgement(j, prev)) {
+                    validJudgements.put(sid, j);
+                }
+            }
+            for (Map<String, Object> rs : rawFeedSubs) {
+                String sid = strOr(rs.get("id"), "");
+                String tid = strOr(rs.get("team_id"), "");
+                String rawPid = strOr(rs.get("problem_id"), "");
+                String mappedPid = validProblemIds.contains(rawPid)
+                        ? rawPid
+                        : rawProbIdToLabel.getOrDefault(rawPid, rawPid);
+                int timeSec = parseReltimeToSec(strOr(rs.get("contest_time"), "0:00:00"));
+                Map<String, Object> j = validJudgements.get(sid);
+                String verdict = j == null ? "" : strOr(j.get("judgement_type_id"), "").toUpperCase(Locale.ROOT);
+                boolean solved = jtSolved.getOrDefault(verdict, "AC".equals(verdict));
+                boolean penalty = jtPenalty.getOrDefault(verdict, !verdict.isEmpty() && !solved && !"CE".equals(verdict));
+                subs.add(new LiveTrackerDataset.SubmissionItem(sid, tid, mappedPid, timeSec, verdict, solved, penalty));
+            }
+        } else {
+            // 无 raw-feed.ndjson（如纯 .rboard.json 导入）时：合并 frozen（封榜前汇总）与 submissions（封榜后明细）
+            if (data.get("frozen") instanceof Map<?, ?> frozenMap) {
+                int synId = 1;
+                for (Map.Entry<?, ?> teamEntry : frozenMap.entrySet()) {
+                    String tid = strOr(teamEntry.getKey(), "");
+                    if (!(teamEntry.getValue() instanceof Map<?, ?> probMap)) continue;
+                    for (Map.Entry<?, ?> probEntry : probMap.entrySet()) {
+                        String pid = strOr(probEntry.getKey(), "");
+                        Map<String, Object> cell = asMap(probEntry.getValue());
+                        int attempts = toInt(cell.get("attempts"), 0);
+                        boolean solved = boolVal(cell.get("solved"), false);
+                        Integer solveSec = toInt(cell.get("solveSec"), toInt(cell.get("solve_sec"), null));
+                        int baseWrongSec = solveSec != null ? Math.max(0, solveSec - attempts) : 60;
+                        for (int k = 0; k < attempts; k++) {
+                            subs.add(new LiveTrackerDataset.SubmissionItem(
+                                    "frozen-wa-" + (synId++), tid, pid, Math.max(0, baseWrongSec + k), "WA", false, true));
+                        }
+                        if (solved) {
+                            subs.add(new LiveTrackerDataset.SubmissionItem(
+                                    "frozen-ac-" + (synId++), tid, pid, solveSec == null ? 60 : solveSec, "AC", true, false));
+                        }
+                    }
+                }
+            }
+            for (Object item : asList(data.get("submissions"))) {
+                Map<String, Object> sm = asMap(item);
+                String verdict = strOr(sm.get("verdict"), "").toUpperCase(Locale.ROOT);
+                boolean solved = "AC".equals(verdict);
+                boolean penalty = boolVal(sm.get("penalty"), !solved && !"CE".equals(verdict) && !verdict.isEmpty());
+                subs.add(new LiveTrackerDataset.SubmissionItem(
+                        strOr(sm.get("id"), ""),
+                        strOr(sm.get("teamId"), strOr(sm.get("team_id"), "")),
+                        strOr(sm.get("problemId"), strOr(sm.get("problem_id"), "")),
+                        toInt(sm.get("timeSec"), toInt(sm.get("time_sec"), 0)),
+                        verdict,
+                        solved,
+                        penalty
+                ));
+            }
+        }
+        subs.sort(LiveTrackerRuleEngine::compareSub);
+
+        int durationSec = toInt(meta.get("durationSec"), toInt(meta.get("duration_sec"), 14400));
+        int penaltyTime = toInt(meta.get("penaltyTime"), toInt(meta.get("penalty_time"), 20));
+        String contestName = strOr(meta.get("title"), strOr(content.meta().contestName(), session.getTitle()));
+
+        return new LiveTrackerDataset(
+                contestName,
+                "rollcall_slot",
+                durationSec,
+                penaltyTime,
+                strOr(meta.get("startedAt"), null),
+                false,
+                durationSec,
+                OffsetDateTime.now(ZoneOffset.UTC).format(TS),
+                problems,
+                teams,
+                subs,
+                List.of()
+        );
+    }
+
+    private LiveTrackerDataset buildFromLocalContest(LiveTrackerSession session) throws IOException, InterruptedException {
+        Contest contest = contests.findById(session.getContestId())
+                .orElseThrow(() -> ApiException.badRequest("关联的本地比赛不存在"));
+        if (contest.getOjConfigId() == null || contest.getOjContestId() == null || contest.getOjContestId().isBlank()) {
+            throw ApiException.badRequest("该本地比赛尚未绑定 DOMjudge 比赛 ID");
+        }
+        OjConfig oj = ojConfigs.findById(contest.getOjConfigId())
+                .orElseThrow(() -> ApiException.badRequest("OJ 配置不存在"));
+
+        LiveTrackerDataset base = fetchFromDomjudge(oj, contest.getOjContestId(), "contest", session.getBotConfig());
+
+        // 构建本地账号 + 排座 + 报名数据 + 2D 机房布局映射
+        List<ContestAccount> accList = contestAccounts.findByContestIdAndAccountType(contest.getId(), "contest");
+        if (accList.isEmpty()) {
+            accList = contestAccounts.findByContestId(contest.getId());
+        }
+        Map<Long, Registration> regById = new HashMap<>();
+        if (contest.getFormId() != null) {
+            for (Registration r : registrations.findByFormIdOrderByIdAsc(contest.getFormId())) {
+                regById.put(r.getId(), r);
+            }
+        }
+        Set<String> starredGroups = new HashSet<>();
+        if (contest.getFormId() != null) {
+            RegistrationForm form = registrationForms.findById(contest.getFormId()).orElse(null);
+            if (form != null && form.getStarredGroups() != null) {
+                for (Object g : form.getStarredGroups()) {
+                    if (g != null && !String.valueOf(g).isBlank()) starredGroups.add(String.valueOf(g).trim());
+                }
+            }
+        }
+
+        Map<Long, SeatAssignment> assignById = new HashMap<>();
+        Map<Long, SeatAssignment> assignByRegId = new HashMap<>();
+        Map<Long, SeatAssignment> assignBySeatId = new HashMap<>();
+        for (SeatAssignment sa : seatAssignments.findByContestId(contest.getId())) {
+            assignById.put(sa.getId(), sa);
+            if (sa.getRegistrationId() != null) assignByRegId.put(sa.getRegistrationId(), sa);
+            if (sa.getSeatId() != null) assignBySeatId.put(sa.getSeatId(), sa);
+        }
+
+        List<ContestRoom> cRooms = contestRooms.findByContestId(contest.getId());
+        Map<Long, Room> roomById = new HashMap<>();
+        Map<Long, Seat> seatById = new HashMap<>();
+        Map<Long, List<Seat>> seatsByRoomId = new LinkedHashMap<>();
+        for (ContestRoom cr : cRooms) {
+            Room room = rooms.findById(cr.getRoomId()).orElse(null);
+            if (room == null) continue;
+            roomById.put(room.getId(), room);
+            List<Seat> rSeats = seats.findByRoomIdOrderByYAscXAsc(room.getId());
+            seatsByRoomId.put(room.getId(), rSeats);
+            for (Seat st : rSeats) seatById.put(st.getId(), st);
+        }
+        // 兜底补充可能未在 contestRooms 里但已分配的座位
+        for (SeatAssignment sa : assignById.values()) {
+            if (sa.getSeatId() != null && !seatById.containsKey(sa.getSeatId())) {
+                seats.findById(sa.getSeatId()).ifPresent(st -> {
+                    seatById.put(st.getId(), st);
+                    rooms.findById(st.getRoomId()).ifPresent(r -> {
+                        roomById.put(r.getId(), r);
+                        seatsByRoomId.computeIfAbsent(r.getId(), k -> seats.findByRoomIdOrderByYAscXAsc(k));
+                    });
+                });
+            }
+        }
+
+        Map<String, ContestAccount> accByKey = new HashMap<>();
+        for (ContestAccount acc : accList) {
+            if (acc.getUsername() != null && !acc.getUsername().isBlank()) {
+                accByKey.put(acc.getUsername().trim(), acc);
+            }
+            if (acc.getDisplayName() != null && !acc.getDisplayName().isBlank()) {
+                accByKey.putIfAbsent(acc.getDisplayName().trim(), acc);
+            }
+        }
+
+        List<LiveTrackerDataset.TeamItem> enrichedTeams = new ArrayList<>();
+        Map<Long, LiveTrackerDataset.TeamItem> teamBySeatId = new HashMap<>();
+        for (LiveTrackerDataset.TeamItem t : base.teams()) {
+            ContestAccount acc = accByKey.get(t.id());
+            if (acc == null && t.displayName() != null) acc = accByKey.get(t.displayName().trim());
+            if (acc == null && t.name() != null) acc = accByKey.get(t.name().trim());
+
+            Long roomId = t.roomId();
+            String roomName = t.roomName();
+            Long seatId = t.seatId();
+            Integer seatNo = t.seatNo();
+            Integer seatX = t.seatX();
+            Integer seatY = t.seatY();
+            String locText = t.locationText();
+            String group = t.group();
+            boolean starred = t.starred();
+
+            if (acc != null) {
+                SeatAssignment sa = acc.getSeatAssignmentId() != null
+                        ? assignById.get(acc.getSeatAssignmentId())
+                        : (acc.getRegistrationId() != null ? assignByRegId.get(acc.getRegistrationId()) : null);
+                if (sa != null && sa.getSeatId() != null) {
+                    Seat st = seatById.get(sa.getSeatId());
+                    if (st != null) {
+                        Room r = roomById.get(st.getRoomId());
+                        roomId = st.getRoomId();
+                        roomName = r != null ? r.getName() : ("机房#" + st.getRoomId());
+                        seatId = st.getId();
+                        seatNo = st.getSeatNo();
+                        seatX = st.getX();
+                        seatY = st.getY();
+                        locText = seatNo != null
+                                ? (roomName + " #" + String.format("%03d", seatNo))
+                                : (roomName + " (" + st.getX() + "," + st.getY() + ")");
+                    }
+                }
+                if (acc.getRegistrationId() != null) {
+                    Registration reg = regById.get(acc.getRegistrationId());
+                    if (reg != null && reg.getSource() != null && (group == null || group.isBlank())) {
+                        group = reg.getSource();
+                    }
+                }
+            }
+            if (group != null && starredGroups.contains(group.trim())) {
+                starred = true;
+            }
+
+            LiveTrackerDataset.TeamItem enriched = new LiveTrackerDataset.TeamItem(
+                    t.id(), t.name(), t.displayName(), t.org(), group, starred, t.hidden(),
+                    roomId, roomName, seatId, seatNo, seatX, seatY, locText
+            );
+            enrichedTeams.add(enriched);
+            if (seatId != null) {
+                teamBySeatId.put(seatId, enriched);
+            }
+        }
+
+        // 组装 2D 机房布局数据供前端高亮待配送座位
+        List<LiveTrackerDataset.RoomLayoutItem> roomLayouts = new ArrayList<>();
+        for (Map.Entry<Long, List<Seat>> e : seatsByRoomId.entrySet()) {
+            Room room = roomById.get(e.getKey());
+            if (room == null) continue;
+            List<LiveTrackerDataset.RoomSeatItem> seatItems = new ArrayList<>();
+            List<LiveTrackerDataset.RoomSeatAssignItem> assignItems = new ArrayList<>();
+            for (Seat st : e.getValue()) {
+                seatItems.add(new LiveTrackerDataset.RoomSeatItem(st.getId(), st.getX(), st.getY(), st.getSeatNo()));
+                LiveTrackerDataset.TeamItem occupying = teamBySeatId.get(st.getId());
+                if (occupying != null) {
+                    assignItems.add(new LiveTrackerDataset.RoomSeatAssignItem(
+                            st.getId(), occupying.id(), occupying.name(), occupying.locationText()));
+                }
+            }
+            roomLayouts.add(new LiveTrackerDataset.RoomLayoutItem(room.getId(), room.getName(), seatItems, assignItems));
+        }
+
+        return new LiveTrackerDataset(
+                contest.getName(),
+                "contest",
+                base.durationSec(),
+                base.penaltyTime(),
+                base.startedAt(),
+                base.frozen(),
+                base.contestTimeSec(),
+                base.syncedAt(),
+                base.problems(),
+                enrichedTeams,
+                base.submissions(),
+                roomLayouts
+        );
+    }
+
+    private LiveTrackerDataset buildFromOjDirect(LiveTrackerSession session) throws IOException, InterruptedException {
+        OjConfig oj = ojConfigs.findById(session.getOjConfigId())
+                .orElseThrow(() -> ApiException.badRequest("OJ 配置不存在"));
+        return fetchFromDomjudge(oj, session.getOjContestId(), "oj_direct", session.getBotConfig());
+    }
+
+    /**
+     * 通过 DOMjudge CCS v4 管理员接口拉取全量比赛数据（不受封榜限制）。
+     */
+    private LiveTrackerDataset fetchFromDomjudge(OjConfig oj,
+                                                 String ojContestId,
+                                                 String sourceType,
+                                                 Map<String, Object> botConfig) throws IOException, InterruptedException {
+        String baseUrl = OjScoreboardDomjudge.normalizeBaseUrl(oj.getBaseUrl());
+        String user = oj.getUsername();
+        String pass = oj.getPassword();
+        String cid = URLEncoder.encode(ojContestId, StandardCharsets.UTF_8);
+
+        Map<String, Object> contestMeta = asMap(domjudgeClient.getJson(baseUrl, user, pass,
+                baseUrl + "/api/v4/contests/" + cid, TIMEOUT_SECONDS));
+        List<Map<String, Object>> rawProblems = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
+                baseUrl + "/api/v4/contests/" + cid + "/problems", TIMEOUT_SECONDS));
+        List<Map<String, Object>> rawTeams = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
+                baseUrl + "/api/v4/contests/" + cid + "/teams", TIMEOUT_SECONDS));
+        List<Map<String, Object>> rawGroups = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
+                baseUrl + "/api/v4/contests/" + cid + "/groups", TIMEOUT_SECONDS));
+        List<Map<String, Object>> rawOrgs = List.of();
+        try {
+            rawOrgs = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
+                    baseUrl + "/api/v4/organizations", TIMEOUT_SECONDS));
+        } catch (Exception ignored) {
+        }
+        Map<String, Object> rawState = Map.of();
+        try {
+            rawState = asMap(domjudgeClient.getJson(baseUrl, user, pass,
+                    baseUrl + "/api/v4/contests/" + cid + "/state", TIMEOUT_SECONDS));
+        } catch (Exception ignored) {
+        }
+        // 先拉 submissions 再拉 judgements，避免边界瞬间漏判
+        List<Map<String, Object>> rawSubs = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
+                baseUrl + "/api/v4/contests/" + cid + "/submissions", HEAVY_TIMEOUT_SECONDS));
+        List<Map<String, Object>> rawJudgements = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
+                baseUrl + "/api/v4/contests/" + cid + "/judgements", HEAVY_TIMEOUT_SECONDS));
+
+        Map<String, String> orgNameById = new HashMap<>();
+        for (Map<String, Object> o : rawOrgs) {
+            orgNameById.put(strOr(o.get("id"), ""), strOr(o.get("name"), ""));
+        }
+
+        Map<String, Map<String, Object>> groupById = new HashMap<>();
+        for (Map<String, Object> g : rawGroups) {
+            groupById.put(strOr(g.get("id"), ""), g);
+        }
+
+        rawProblems.sort(Comparator.comparingInt(p -> toInt(p.get("ordinal"), 0)));
+        List<LiveTrackerDataset.ProblemItem> problems = new ArrayList<>();
+        for (Map<String, Object> p : rawProblems) {
+            String pid = strOr(p.get("id"), "");
+            String color = strOr(p.get("rgb"), strOr(p.get("color"), "#64748b"));
+            problems.add(new LiveTrackerDataset.ProblemItem(
+                    pid, strOr(p.get("label"), pid), strOr(p.get("name"), ""), color));
+        }
+
+        String locationRegex = botConfig == null ? "" : strOr(botConfig.get("location_regex"), "");
+        List<LiveTrackerDataset.TeamItem> teams = new ArrayList<>();
+        for (Map<String, Object> t : rawTeams) {
+            String tid = strOr(t.get("id"), "");
+            String name = strOr(t.get("name"), "Team " + tid);
+            String displayName = strOr(t.get("display_name"), name);
+            String orgId = strOr(t.get("organization_id"), "");
+            String orgName = orgNameById.getOrDefault(orgId, strOr(t.get("affiliation"), ""));
+            boolean hidden = boolVal(t.get("hidden"), false);
+
+            String groupName = "";
+            boolean starred = false;
+            for (Object gidObj : asList(t.get("group_ids"))) {
+                Map<String, Object> g = groupById.get(strOr(gidObj, ""));
+                if (g == null) continue;
+                if (boolVal(g.get("hidden"), false)) {
+                    hidden = true;
+                }
+                if (groupName.isEmpty()) {
+                    groupName = strOr(g.get("name"), "");
+                }
+                int sortorder = toInt(g.get("sortorder"), 0);
+                if (sortorder > 0 || groupName.contains("打星") || groupName.toLowerCase(Locale.ROOT).contains("unofficial")) {
+                    starred = true;
+                }
+            }
+
+            String rawLoc = strOr(t.get("location"), "").trim();
+            ExtractedLocation extracted = extractFallbackLocation(rawLoc, displayName, name, locationRegex);
+            teams.add(new LiveTrackerDataset.TeamItem(
+                    tid, name, displayName, orgName, groupName, starred, hidden,
+                    null, extracted.roomName(), null, extracted.seatNo(), null, null, extracted.locationText()
+            ));
+        }
+
+        // 过滤 valid=false 重判失效记录，每条 submission 取最新有效 judgement
+        Map<String, Map<String, Object>> validJudgements = new HashMap<>();
+        for (Map<String, Object> j : rawJudgements) {
+            if (Boolean.FALSE.equals(j.get("valid")) || "false".equalsIgnoreCase(strOr(j.get("valid"), ""))) {
+                continue;
+            }
+            String sid = strOr(j.get("submission_id"), "");
+            if (sid.isEmpty()) continue;
+            Map<String, Object> prev = validJudgements.get(sid);
+            if (prev == null || isNewerJudgement(j, prev)) {
+                validJudgements.put(sid, j);
+            }
+        }
+
+        List<LiveTrackerDataset.SubmissionItem> subs = new ArrayList<>();
+        for (Map<String, Object> s : rawSubs) {
+            String sid = strOr(s.get("id"), "");
+            int timeSec = parseReltimeToSec(strOr(s.get("contest_time"), "0:00:00"));
+            Map<String, Object> j = validJudgements.get(sid);
+            String verdict = j == null ? "" : strOr(j.get("judgement_type_id"), "").toUpperCase(Locale.ROOT);
+            boolean solved = "AC".equals(verdict);
+            boolean penalty = !verdict.isEmpty() && !solved && !"CE".equals(verdict);
+            subs.add(new LiveTrackerDataset.SubmissionItem(
+                    sid,
+                    strOr(s.get("team_id"), ""),
+                    strOr(s.get("problem_id"), ""),
+                    timeSec,
+                    verdict,
+                    solved,
+                    penalty
+            ));
+        }
+        subs.sort(LiveTrackerRuleEngine::compareSub);
+
+        int durationSec = Math.max(60, parseReltimeToSec(strOr(contestMeta.get("duration"), "4:00:00")));
+        int penaltyTime = toInt(contestMeta.get("penalty_time"), 20);
+        String startedAt = strOr(contestMeta.get("start_time"), strOr(rawState.get("started"), null));
+        boolean frozen = rawState.get("frozen") != null && rawState.get("thawed") == null;
+
+        Integer contestTimeSec = null;
+        if (startedAt != null && !startedAt.isBlank()) {
+            try {
+                long elapsed = java.time.Duration.between(OffsetDateTime.parse(startedAt), OffsetDateTime.now()).getSeconds();
+                contestTimeSec = (int) Math.max(0, Math.min(durationSec, elapsed));
+            } catch (Exception ignored) {
+            }
+        }
+
+        return new LiveTrackerDataset(
+                strOr(contestMeta.get("formal_name"), strOr(contestMeta.get("name"), ojContestId)),
+                sourceType,
+                durationSec,
+                penaltyTime,
+                startedAt,
+                frozen,
+                contestTimeSec,
+                OffsetDateTime.now(ZoneOffset.UTC).format(TS),
+                problems,
+                teams,
+                subs,
+                List.of()
+        );
+    }
+
+    private LiveTrackerDataset reapplyLocationRegex(LiveTrackerDataset ds, Map<String, Object> botConfig) {
+        if ("contest".equals(ds.sourceType())) return ds;
+        String regex = botConfig == null ? "" : strOr(botConfig.get("location_regex"), "");
+        List<LiveTrackerDataset.TeamItem> updated = new ArrayList<>();
+        for (LiveTrackerDataset.TeamItem t : ds.teams()) {
+            ExtractedLocation ex = extractFallbackLocation(t.locationText(), t.displayName(), t.name(), regex);
+            updated.add(new LiveTrackerDataset.TeamItem(
+                    t.id(), t.name(), t.displayName(), t.org(), t.group(), t.starred(), t.hidden(),
+                    t.roomId(), ex.roomName(), t.seatId(), ex.seatNo(), t.seatX(), t.seatY(), ex.locationText()
+            ));
+        }
+        return new LiveTrackerDataset(
+                ds.contestName(), ds.sourceType(), ds.durationSec(), ds.penaltyTime(),
+                ds.startedAt(), ds.frozen(), ds.contestTimeSec(), ds.syncedAt(),
+                ds.problems(), updated, ds.submissions(), ds.rooms()
+        );
+    }
+
+    public record ExtractedLocation(String roomName, Integer seatNo, String locationText) {
+    }
+
+    /** 位置兜底解析：DOMjudge location → 可选正则从账号/队名提取（如 141-001）→ 空 */
+    public static ExtractedLocation extractFallbackLocation(String rawLoc, String displayName, String name, String regex) {
+        String loc = rawLoc == null ? "" : rawLoc.trim();
+        if (!loc.isEmpty() && !"未分配座位".equals(loc)) {
+            if (regex != null && !regex.isBlank()) {
+                ExtractedLocation fromLoc = tryMatchRegex(loc, regex);
+                if (fromLoc != null) {
+                    return new ExtractedLocation(fromLoc.roomName(), fromLoc.seatNo(), loc);
+                }
+            }
+            return new ExtractedLocation(null, null, loc);
+        }
+        if (regex != null && !regex.isBlank()) {
+            for (String candidate : List.of(displayName == null ? "" : displayName, name == null ? "" : name)) {
+                if (candidate.isBlank()) continue;
+                ExtractedLocation matched = tryMatchRegex(candidate, regex);
+                if (matched != null) return matched;
+            }
+        }
+        return new ExtractedLocation(null, null, "");
+    }
+
+    private static ExtractedLocation tryMatchRegex(String input, String regex) {
+        try {
+            Matcher m = Pattern.compile(regex).matcher(input);
+            if (!m.find()) return null;
+            if (m.groupCount() >= 2) {
+                String room = m.group(1).trim();
+                Integer seatNo = toInt(m.group(2), null);
+                String text = seatNo != null ? (room + " #" + String.format("%03d", seatNo)) : (room + " " + m.group(2));
+                return new ExtractedLocation(room, seatNo, text);
+            }
+            if (m.groupCount() == 1) {
+                return new ExtractedLocation(m.group(1).trim(), null, m.group(1).trim());
+            }
+            return new ExtractedLocation(null, null, m.group(0).trim());
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    // ==================== 磁盘缓存 ====================
+
+    private Path datasetPath(Long sessionId) {
+        return Paths.get(props.getDataDir(), "live-tracker", "session-" + sessionId, "dataset.json");
+    }
+
+    public LiveTrackerDataset readDataset(Long sessionId) {
+        Path path = datasetPath(sessionId);
+        if (!Files.isRegularFile(path)) return null;
+        try {
+            return mapper.readValue(Files.readString(path, StandardCharsets.UTF_8), LiveTrackerDataset.class);
+        } catch (Exception e) {
+            log.warn("读取追踪数据集缓存失败 (session={}): {}", sessionId, e.getMessage());
+            return null;
+        }
+    }
+
+    private void writeDataset(Long sessionId, LiveTrackerDataset ds) {
+        Path path = datasetPath(sessionId);
+        try {
+            Files.createDirectories(path.getParent());
+            Path tmp = path.resolveSibling("dataset.json.tmp");
+            Files.writeString(tmp, mapper.writeValueAsString(ds), StandardCharsets.UTF_8);
+            try {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ex) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            log.warn("写入追踪数据集缓存失败 (session={}): {}", sessionId, e.getMessage());
+        }
+    }
+
+    private void deleteSessionDir(Long sessionId) {
+        Path dir = datasetPath(sessionId).getParent();
+        if (!Files.exists(dir)) return;
+        try (var stream = Files.walk(dir)) {
+            stream.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                }
+            });
+        } catch (IOException ignored) {
+        }
+    }
+
+    // ==================== 工具方法 ====================
+
+    private Object lockFor(Long sessionId) {
+        return sessionLocks.computeIfAbsent(sessionId, k -> new Object());
+    }
+
+    private static int clampInterval(int v) {
+        return Math.max(5, Math.min(60, v));
+    }
+
+    static int parseReltimeToSec(String raw) {
+        if (raw == null || raw.isBlank()) return 0;
+        Matcher m = RELTIME_PATTERN.matcher(raw.trim());
+        if (!m.matches()) return 0;
+        boolean neg = m.group(1) != null;
+        int h = Integer.parseInt(m.group(2));
+        int min = Integer.parseInt(m.group(3));
+        int sec = Integer.parseInt(m.group(4));
+        int total = h * 3600 + min * 60 + sec;
+        return neg ? -total : total;
+    }
+
+    private static boolean isNewerJudgement(Map<String, Object> cand, Map<String, Object> existing) {
+        String ce = strOr(cand.get("end_time"), "");
+        String pe = strOr(existing.get("end_time"), "");
+        if (!ce.isEmpty() && !pe.isEmpty()) {
+            int cmp = ce.compareTo(pe);
+            if (cmp != 0) return cmp > 0;
+        } else if (!ce.isEmpty()) {
+            return true;
+        } else if (!pe.isEmpty()) {
+            return false;
+        }
+        return toInt(cand.get("id"), 0) >= toInt(existing.get("id"), 0);
+    }
+
+    private static String ruleTypeLabel(String type) {
+        return switch (strOr(type, "")) {
+            case "first_blood" -> "首 A 气球";
+            case "milestone" -> "过题里程碑";
+            case "problem_balloon" -> "普通气球";
+            default -> strOr(type, "");
+        };
+    }
+
+    private static String statusLabel(String status) {
+        return switch (strOr(status, "")) {
+            case "pending" -> "待认领";
+            case "claimed" -> "配送中";
+            case "delivered" -> "已送达";
+            case "cancelled" -> "已撤销";
+            default -> strOr(status, "");
+        };
+    }
+
+    private static String csvCell(String v) {
+        String s = v == null ? "" : v;
+        if (s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")) {
+            return "\"" + s.replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> asMap(Object o) {
+        return o instanceof Map<?, ?> m ? (Map<String, Object>) m : new LinkedHashMap<>();
+    }
+
+    private static List<?> asList(Object o) {
+        return o instanceof List<?> l ? l : List.of();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> asMapList(Object o) {
+        if (!(o instanceof List<?> list)) return List.of();
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> m) out.add((Map<String, Object>) m);
+        }
+        return out;
+    }
+
+    private static String strOr(Object o, String def) {
+        if (o == null) return def;
+        String s = String.valueOf(o);
+        return s.isBlank() ? def : s;
+    }
+
+    private static boolean boolVal(Object o, boolean def) {
+        if (o == null) return def;
+        if (o instanceof Boolean b) return b;
+        return "true".equalsIgnoreCase(String.valueOf(o).trim());
+    }
+
+    private static Long toLong(Object o) {
+        if (o == null) return null;
+        if (o instanceof Number n) return n.longValue();
+        try {
+            return Long.parseLong(String.valueOf(o).trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static Integer toInt(Object o, Integer def) {
+        if (o == null) return def;
+        if (o instanceof Number n) return n.intValue();
+        try {
+            return Integer.parseInt(String.valueOf(o).trim());
+        } catch (NumberFormatException e) {
+            return def;
+        }
+    }
+
+    private static String truncate(String s, int max) {
+        if (s == null) return null;
+        return s.length() <= max ? s : s.substring(0, max);
+    }
+}

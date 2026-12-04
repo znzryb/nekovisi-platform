@@ -98,6 +98,12 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/RollcallSetupView.vue'),
         meta: { title: '滚榜', group: '功能' },
       },
+      {
+        path: 'live-tracker',
+        name: 'live-tracker',
+        component: () => import('@/views/LiveTrackerView.vue'),
+        meta: { title: '实时追踪', group: '功能' },
+      },
     ],
   },
   // 滚榜播放台：设置页「开始滚榜」新标签页打开，独立全屏、无导航。

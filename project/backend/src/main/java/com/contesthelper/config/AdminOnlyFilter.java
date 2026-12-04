@@ -76,6 +76,11 @@ public class AdminOnlyFilter extends OncePerRequestFilter {
                 return true;
             }
         }
+        // OneBot v11 入站回调由 Controller 内部校验 X-Signature / Secret
+        if ("/api/live-tracker/onebot/webhook".equals(path)
+                || path.startsWith("/api/live-tracker/onebot/webhook/")) {
+            return true;
+        }
         return false; // 其余路径继续走 doFilterInternal 做角色检查
     }
 

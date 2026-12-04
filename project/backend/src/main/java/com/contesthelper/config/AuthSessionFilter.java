@@ -43,7 +43,9 @@ public class AuthSessionFilter extends OncePerRequestFilter {
         if (!path.startsWith("/api/")) {
             return true;
         }
-        if ("/api/health".equals(path) || "/api/auth/login".equals(path)) {
+        if ("/api/health".equals(path) || "/api/auth/login".equals(path)
+                || "/api/live-tracker/onebot/webhook".equals(path)
+                || path.startsWith("/api/live-tracker/onebot/webhook/")) {
             return true;
         }
         return "OPTIONS".equalsIgnoreCase(request.getMethod());
