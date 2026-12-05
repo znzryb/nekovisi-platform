@@ -115,7 +115,7 @@ let lastReplayPushAt = 0
 // 模拟群回复测试框
 const simSenderName = ref('志愿者小王')
 const simSenderQq = ref('10086')
-const simMessage = ref('接 1')
+const simMessage = ref('领')
 const simRunning = ref(false)
 
 const isReplayMode = computed(() => activeSession.value?.mode === 'replay')
@@ -1388,7 +1388,7 @@ function onSessionCreated(s: LiveTrackerSession) {
               <span class="text-sm font-semibold">模拟 QQ 群志愿者回复指令</span>
             </div>
             <p class="text-xs text-muted-foreground">
-              无需先开 QQ，可直接在此模拟志愿者在群里发送「接 1」「已送 1」「退 1」，测试后端状态流转、防撞单拦截与机器人回执文案（仅实时模式下存在持久化任务编号）。
+              无需先开 QQ，可直接模拟志愿者在群里发送「领」「领 242」「完」「待发」「接 1」「完 1」「退 1」，测试同机房批量领单、全量核销清单与防撞单回执（仅实时模式下存在持久化任务）。
             </p>
             <div class="space-y-2">
               <div class="grid grid-cols-2 gap-2">
@@ -1403,11 +1403,11 @@ function onSessionCreated(s: LiveTrackerSession) {
               </div>
               <div class="space-y-1">
                 <label class="text-[11px] text-muted-foreground">群消息内容</label>
-                <Input v-model="simMessage" placeholder="例如：接 1 / 已送 1 / 退 1" class="h-8 text-xs" @keyup.enter="handleSimulateReply" />
+                <Input v-model="simMessage" placeholder="例如：领 / 领 242 / 完 / 待发 / 接 1 / 退 1" class="h-8 text-xs" @keyup.enter="handleSimulateReply" />
               </div>
               <div class="flex flex-wrap gap-1.5">
                 <button
-                  v-for="preset in ['接 1', '已送 1', '退 1']"
+                  v-for="preset in ['领', '领 242', '完', '待发', '接 1', '退 1']"
                   :key="preset"
                   type="button"
                   class="rounded border px-2 py-0.5 text-[11px] hover:bg-accent"

@@ -59,6 +59,10 @@ public class LiveTrackerService {
     private final ConcurrentHashMap<Long, Object> sessionLocks = new ConcurrentHashMap<>();
     /** 急停熔断标记：按下急停后立即打断正在进行的推送循环 */
     private final ConcurrentHashMap<Long, java.util.concurrent.atomic.AtomicBoolean> emergencyStopFlags = new ConcurrentHashMap<>();
+    /** 积压提醒冷却时间戳（sessionId -> 上次发送积压提醒的 UTC 时间） */
+    private final ConcurrentHashMap<Long, LocalDateTime> lastBacklogRemindAt = new ConcurrentHashMap<>();
+    /** 已发送过超时在途提醒的任务 ID 集合（sessionId -> Set<taskId>） */
+    private final ConcurrentHashMap<Long, Set<Long>> remindedOverdueTaskIds = new ConcurrentHashMap<>();
 
     public LiveTrackerService(AppProperties props,
                               ObjectMapper mapper,
@@ -286,6 +290,8 @@ public class LiveTrackerService {
             pushLogs.deleteBySessionId(id);
             tasks.deleteBySessionId(id);
             sessions.deleteById(id);
+            lastBacklogRemindAt.remove(id);
+            remindedOverdueTaskIds.remove(id);
             deleteSessionDir(id);
         }
     }
@@ -297,6 +303,8 @@ public class LiveTrackerService {
             LiveTrackerSession s = getSession(id);
             pushLogs.deleteBySessionId(id);
             tasks.deleteBySessionId(id);
+            lastBacklogRemindAt.remove(id);
+            remindedOverdueTaskIds.remove(id);
             s.setBaselineTimeSec(null);
             s.setDataRevision(s.getDataRevision() + 1);
             s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
@@ -466,6 +474,8 @@ public class LiveTrackerService {
                     existing.setUpdatedAt(now);
                     tasks.save(existing);
                     cancelledCount++;
+                    clearOverdueRemind(session.getId(), existing.getId());
+                    syncMessageEmojiStatus(session, existing.getBotMessageId());
                     if (Boolean.TRUE.equals(existing.getNotified()) && !isEmergencyStopped(session)) {
                         String msg = botService.formatCancelMessage(existing, reason);
                         botService.pushTaskNotification(session, existing, "rejudge_cancel", msg, false, false);
@@ -615,6 +625,15 @@ public class LiveTrackerService {
             TransitionResult res = transitionTask(task, action, actor, actorQq, true);
             if (!res.changed() && res.error() != null) {
                 throw ApiException.badRequest(res.error());
+            }
+            if (res.changed()) {
+                if (!"claimed".equals(res.task().getStatus())) {
+                    clearOverdueRemind(sessionId, res.task().getId());
+                }
+                LiveTrackerSession freshSession = getSession(sessionId);
+                freshSession.setDataRevision(freshSession.getDataRevision() + 1);
+                sessions.save(freshSession);
+                syncMessageEmojiStatus(freshSession, res.task().getBotMessageId());
             }
             return res.task();
         }
@@ -778,7 +797,7 @@ public class LiveTrackerService {
         }
         LiveTrackerBotService.ParsedCommand cmd = botService.parseOneBotEvent(fakeEvent);
         if (cmd == null) {
-            throw ApiException.badRequest("未识别到有效群指令（示例：「接 1」「已送 1」「退 1」或带引用回复「已送」）");
+            throw ApiException.badRequest("未识别到有效群指令（示例：「领」「领 242」「完」「待发」「接 1」「完 1」「退 1」）");
         }
         return executeInboundCommand(List.of(s), cmd, true);
     }
@@ -786,17 +805,37 @@ public class LiveTrackerService {
     private Map<String, Object> executeInboundCommand(List<LiveTrackerSession> authorizedSessions,
                                                       LiveTrackerBotService.ParsedCommand cmd,
                                                       boolean simulated) {
-        // 1. 若带引用 reply_message_id，优先按 bot_message_id 精准定位任务
+        // 0. 批量领单 / 名下全核销 / 名下全退回 / 队列进度查询
+        if (Set.of("pull", "deliver_all", "unclaim_all", "status").contains(cmd.action())) {
+            LiveTrackerSession targetSession = resolveSessionForGroup(authorizedSessions, cmd.groupId(), simulated);
+            if (targetSession == null) {
+                return Map.of("ok", true, "handled", false, "reason", "session_not_matched");
+            }
+            return switch (cmd.action()) {
+                case "pull" -> executePullCommand(targetSession.getId(), cmd, simulated);
+                case "deliver_all" -> executeDeliverAllCommand(targetSession.getId(), cmd, simulated);
+                case "unclaim_all" -> executeUnclaimAllCommand(targetSession.getId(), cmd, simulated);
+                case "status" -> executeStatusCommand(targetSession.getId(), cmd, simulated);
+                default -> Map.of("ok", true, "handled", false);
+            };
+        }
+
+        // 1. 若带引用 reply_message_id，优先按 bot_message_id 精准定位任务（兼容单条首 A 与批次领单消息）
         LiveTrackerTask targetTask = null;
         LiveTrackerSession targetSession = null;
         Set<Long> allowedSessionIds = new HashSet<>();
         for (LiveTrackerSession s : authorizedSessions) allowedSessionIds.add(s.getId());
 
-        if (cmd.replyMessageId() != null && !cmd.replyMessageId().isBlank()) {
+        if (cmd.seqNo() == null && cmd.replyMessageId() != null && !cmd.replyMessageId().isBlank()) {
             Optional<LiveTrackerTask> byMsg = tasks.findFirstByBotMessageIdOrderByIdDesc(cmd.replyMessageId());
             if (byMsg.isPresent() && allowedSessionIds.contains(byMsg.get().getSessionId())) {
+                Long sid = byMsg.get().getSessionId();
+                List<LiveTrackerTask> batch = tasks.findBySessionIdAndBotMessageId(sid, cmd.replyMessageId());
+                if (batch.size() > 1 && ("deliver".equals(cmd.action()) || "unclaim".equals(cmd.action()))) {
+                    return executeBatchReplyAction(sid, cmd.replyMessageId(), cmd, simulated);
+                }
                 targetTask = byMsg.get();
-                targetSession = getSession(targetTask.getSessionId());
+                targetSession = getSession(sid);
             }
         }
 
@@ -827,16 +866,20 @@ public class LiveTrackerService {
             freshSession.setDataRevision(freshSession.getDataRevision() + 1);
             sessions.save(freshSession);
 
+            if (res.changed()) {
+                if (!"claimed".equals(res.task().getStatus())) {
+                    clearOverdueRemind(sid, res.task().getId());
+                }
+                if (!simulated) {
+                    syncMessageEmojiStatus(freshSession, res.task().getBotMessageId());
+                }
+            }
+
             boolean replyAck = !isEmergencyStopped(freshSession)
                     && (freshSession.getBotConfig() == null
                         || boolVal(freshSession.getBotConfig().get("reply_ack_enabled"), true));
             if (replyAck && res.ackMessage() != null) {
-                if (simulated) {
-                    botService.pushTaskNotification(freshSession, res.task(), "reply_ack", res.ackMessage(), true, true);
-                } else if (cmd.groupId() != null && !cmd.groupId().isBlank()) {
-                    botService.sendOneBotGroupMessage(sid, freshSession.getBotConfig(), res.task(),
-                            "reply_ack", cmd.groupId(), res.ackMessage());
-                }
+                sendGroupReply(freshSession, res.task(), "reply_ack", cmd.groupId(), res.ackMessage(), simulated);
             }
 
             Map<String, Object> out = new LinkedHashMap<>();
@@ -848,6 +891,596 @@ public class LiveTrackerService {
             out.put("task", res.task());
             return out;
         }
+    }
+
+    private LiveTrackerSession resolveSessionForGroup(List<LiveTrackerSession> authorizedSessions,
+                                                      String groupId,
+                                                      boolean simulated) {
+        if (authorizedSessions == null || authorizedSessions.isEmpty()) return null;
+        if (simulated) return authorizedSessions.get(0);
+        // 优先命中处于 live 模式的群匹配会话
+        for (LiveTrackerSession s : authorizedSessions) {
+            if ("live".equals(s.getMode()) && matchesSessionGroup(s, groupId)) {
+                return s;
+            }
+        }
+        for (LiveTrackerSession s : authorizedSessions) {
+            if (matchesSessionGroup(s, groupId)) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 按需拉取领单（Pull）：同机房打包、按座位顺路排序、原子防撞单，并给派发消息贴 👌 表态图标。
+     */
+    private Map<String, Object> executePullCommand(Long sid,
+                                                   LiveTrackerBotService.ParsedCommand cmd,
+                                                   boolean simulated) {
+        synchronized (lockFor(sid)) {
+            LiveTrackerSession session = getSession(sid);
+            Map<String, Object> cfg = session.getBotConfig() == null ? Map.of() : session.getBotConfig();
+            int defaultBatchSize = clampInt(toInt(cfg.get("pull_batch_size"), 4), 1, 6);
+            int maxPerVolunteer = clampInt(toInt(cfg.get("pull_max_per_volunteer"), 8), 1, 20);
+            int requestedCount = cmd.pullCount() != null ? clampInt(cmd.pullCount(), 1, 6) : defaultBatchSize;
+
+            List<LiveTrackerTask> allClaimed = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "claimed");
+            List<LiveTrackerTask> myClaimed = allClaimed.stream()
+                    .filter(t -> isClaimedByVolunteer(t, cmd.senderQq(), cmd.senderName()))
+                    .toList();
+
+            if (myClaimed.size() >= maxPerVolunteer) {
+                StringBuilder warn = new StringBuilder();
+                warn.append("⚠️ ").append(cmd.senderName()).append(" 你手头已有 ").append(myClaimed.size())
+                        .append(" 单正在配送中（已达单人上限 ").append(maxPerVolunteer)
+                        .append(" 单），请先送完发「完」核销后再继续「领」～\n当前在途：\n");
+                for (LiveTrackerTask t : myClaimed) {
+                    warn.append("• #").append(t.getSeqNo()).append("  ")
+                            .append(LiveTrackerBotService.buildLocationDisplay(t))
+                            .append("  ").append(t.getTeamName()).append('\n');
+                }
+                String ack = warn.toString().trim();
+                sendGroupReply(session, null, "pull_batch", cmd.groupId(), ack, simulated);
+                return Map.of("ok", true, "handled", true, "changed", false, "action", "pull", "ack_message", ack);
+            }
+
+            List<LiveTrackerTask> pendingAll = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "pending");
+            List<LiveTrackerTask> pendingPullable = pendingAll.stream()
+                    .filter(t -> !"first_blood".equals(t.getRuleType()))
+                    .toList();
+            List<LiveTrackerTask> pendingFb = pendingAll.stream()
+                    .filter(t -> "first_blood".equals(t.getRuleType()))
+                    .toList();
+
+            if (pendingPullable.isEmpty()) {
+                String ack = pendingFb.isEmpty()
+                        ? "ℹ️ 目前暂无待领棒棒糖，大家可以稍作休息～（发「待发」可随时查看队列）"
+                        : "ℹ️ 目前暂无待领棒棒糖；另有 " + pendingFb.size()
+                        + " 条首 A 气球待认领（请发「接 编号」或引用首 A 消息回复「接」）";
+                sendGroupReply(session, null, "pull_batch", cmd.groupId(), ack, simulated);
+                return Map.of("ok", true, "handled", true, "changed", false, "action", "pull", "ack_message", ack);
+            }
+
+            Map<String, List<LiveTrackerTask>> byRoom = groupTasksByRoom(pendingPullable);
+            String chosenRoom = chooseRoomForPull(byRoom, cmd.roomFilter(), resolveGroupRoomPattern(cfg, cmd.groupId()));
+
+            if (chosenRoom == null) {
+                String otherSummary = byRoom.entrySet().stream()
+                        .map(e -> e.getKey() + "(" + e.getValue().size() + ")")
+                        .collect(java.util.stream.Collectors.joining(" · "));
+                String ack = "ℹ️ 【" + cmd.roomFilter() + "】机房目前暂无待领棒棒糖。\n"
+                        + "当前其他机房待领：" + otherSummary + "\n"
+                        + "👉 发「领」可自动领最急机房，或发「领 " + byRoom.keySet().iterator().next() + "」指定领取";
+                sendGroupReply(session, null, "pull_batch", cmd.groupId(), ack, simulated);
+                return Map.of("ok", true, "handled", true, "changed", false, "action", "pull", "ack_message", ack);
+            }
+
+            int allowed = Math.min(requestedCount, maxPerVolunteer - myClaimed.size());
+            List<LiveTrackerTask> roomQueue = new ArrayList<>(byRoom.get(chosenRoom));
+            // 先按等待最久挑出前 allowed 单，再按座位号升序排好顺路路线
+            roomQueue.sort(Comparator
+                    .comparing(LiveTrackerTask::getCreatedAt, Comparator.nullsLast(Comparator.naturalOrder()))
+                    .thenComparing(LiveTrackerTask::getSeqNo));
+            List<LiveTrackerTask> picked = new ArrayList<>(roomQueue.subList(0, Math.min(allowed, roomQueue.size())));
+            picked.sort(Comparator
+                    .comparing(LiveTrackerTask::getSeatNo, Comparator.nullsLast(Comparator.naturalOrder()))
+                    .thenComparing(t -> strOr(t.getLocationText(), ""))
+                    .thenComparing(LiveTrackerTask::getSeqNo));
+
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+            for (LiveTrackerTask t : picked) {
+                t.setStatus("claimed");
+                t.setClaimedBy(cmd.senderName());
+                t.setClaimedByQq(cmd.senderQq());
+                t.setClaimedAt(now);
+                t.setUpdatedAt(now);
+            }
+            picked = tasks.saveAll(picked);
+
+            session.setDataRevision(session.getDataRevision() + 1);
+            sessions.save(session);
+
+            String ack = botService.formatPullBatchMessage(cmd.senderName(), chosenRoom, picked, myClaimed.size());
+            LiveTrackerBotService.PushOutcome outcome =
+                    sendGroupReply(session, picked.get(0), "pull_batch", cmd.groupId(), ack, simulated);
+
+            if (!simulated && outcome != null && outcome.ok()
+                    && outcome.remoteMessageId() != null && !outcome.remoteMessageId().isBlank()) {
+                for (LiveTrackerTask t : picked) {
+                    t.setNotified(true);
+                    t.setNotifiedAt(now);
+                    t.setBotMessageId(outcome.remoteMessageId());
+                    t.setBotGroupId(cmd.groupId());
+                    t.setUpdatedAt(now);
+                }
+                picked = tasks.saveAll(picked);
+                syncMessageEmojiStatus(session, outcome.remoteMessageId());
+            }
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("handled", true);
+            out.put("changed", true);
+            out.put("action", "pull");
+            out.put("room", chosenRoom);
+            out.put("count", picked.size());
+            out.put("ack_message", ack);
+            out.put("tasks", picked);
+            return out;
+        }
+    }
+
+    /** 发「完」一键核销该志愿者名下全部在途任务，明确逐条列出，并同步把原消息表态从 👌 换成 ✅。 */
+    private Map<String, Object> executeDeliverAllCommand(Long sid,
+                                                         LiveTrackerBotService.ParsedCommand cmd,
+                                                         boolean simulated) {
+        synchronized (lockFor(sid)) {
+            LiveTrackerSession session = getSession(sid);
+            List<LiveTrackerTask> myClaimed = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "claimed").stream()
+                    .filter(t -> isClaimedByVolunteer(t, cmd.senderQq(), cmd.senderName()))
+                    .toList();
+            if (myClaimed.isEmpty()) {
+                String ack = "ℹ️ " + cmd.senderName() + " 你当前没有正在配送中的任务（发「领」或「领 房号」可领取棒棒糖）";
+                sendGroupReply(session, null, "reply_ack", cmd.groupId(), ack, simulated);
+                return Map.of("ok", true, "handled", true, "changed", false, "action", "deliver_all", "ack_message", ack);
+            }
+
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+            Set<String> touchedMsgIds = new LinkedHashSet<>();
+            for (LiveTrackerTask t : myClaimed) {
+                t.setStatus("delivered");
+                t.setDeliveredBy(cmd.senderName());
+                t.setDeliveredAt(now);
+                t.setUpdatedAt(now);
+                clearOverdueRemind(sid, t.getId());
+                if (t.getBotMessageId() != null && !t.getBotMessageId().isBlank()) {
+                    touchedMsgIds.add(t.getBotMessageId());
+                }
+            }
+            List<LiveTrackerTask> saved = tasks.saveAll(myClaimed);
+            session.setDataRevision(session.getDataRevision() + 1);
+            sessions.save(session);
+
+            if (!simulated) {
+                for (String msgId : touchedMsgIds) {
+                    syncMessageEmojiStatus(session, msgId);
+                }
+            }
+
+            String ack = botService.formatDeliverAllMessage(cmd.senderName(), saved);
+            sendGroupReply(session, saved.get(0), "reply_ack", cmd.groupId(), ack, simulated);
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("handled", true);
+            out.put("changed", true);
+            out.put("action", "deliver_all");
+            out.put("count", saved.size());
+            out.put("ack_message", ack);
+            out.put("tasks", saved);
+            return out;
+        }
+    }
+
+    /** 发「退」一键退回该志愿者名下全部在途任务，并撤除原消息 👌 表态。 */
+    private Map<String, Object> executeUnclaimAllCommand(Long sid,
+                                                         LiveTrackerBotService.ParsedCommand cmd,
+                                                         boolean simulated) {
+        synchronized (lockFor(sid)) {
+            LiveTrackerSession session = getSession(sid);
+            List<LiveTrackerTask> myClaimed = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "claimed").stream()
+                    .filter(t -> isClaimedByVolunteer(t, cmd.senderQq(), cmd.senderName()))
+                    .toList();
+            if (myClaimed.isEmpty()) {
+                String ack = "ℹ️ " + cmd.senderName() + " 你当前没有正在配送中的任务可退回";
+                sendGroupReply(session, null, "reply_ack", cmd.groupId(), ack, simulated);
+                return Map.of("ok", true, "handled", true, "changed", false, "action", "unclaim_all", "ack_message", ack);
+            }
+
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+            Set<String> touchedMsgIds = new LinkedHashSet<>();
+            for (LiveTrackerTask t : myClaimed) {
+                t.setStatus("pending");
+                t.setClaimedBy(null);
+                t.setClaimedByQq(null);
+                t.setClaimedAt(null);
+                t.setDeliveredBy(null);
+                t.setDeliveredAt(null);
+                t.setUpdatedAt(now);
+                clearOverdueRemind(sid, t.getId());
+                if (t.getBotMessageId() != null && !t.getBotMessageId().isBlank()) {
+                    touchedMsgIds.add(t.getBotMessageId());
+                }
+            }
+            List<LiveTrackerTask> saved = tasks.saveAll(myClaimed);
+            session.setDataRevision(session.getDataRevision() + 1);
+            sessions.save(session);
+
+            if (!simulated) {
+                for (String msgId : touchedMsgIds) {
+                    syncMessageEmojiStatus(session, msgId);
+                }
+            }
+
+            String ack = botService.formatUnclaimAllMessage(cmd.senderName(), saved);
+            sendGroupReply(session, saved.get(0), "reply_ack", cmd.groupId(), ack, simulated);
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("handled", true);
+            out.put("changed", true);
+            out.put("action", "unclaim_all");
+            out.put("count", saved.size());
+            out.put("ack_message", ack);
+            out.put("tasks", saved);
+            return out;
+        }
+    }
+
+    /** 引用回复某条「批次派单消息」并输入「完」或「退」，对该批次内未完成任务批量处理。 */
+    private Map<String, Object> executeBatchReplyAction(Long sid,
+                                                        String replyMsgId,
+                                                        LiveTrackerBotService.ParsedCommand cmd,
+                                                        boolean simulated) {
+        synchronized (lockFor(sid)) {
+            LiveTrackerSession session = getSession(sid);
+            List<LiveTrackerTask> batch = tasks.findBySessionIdAndBotMessageId(sid, replyMsgId).stream()
+                    .filter(t -> !"cancelled".equals(t.getStatus()))
+                    .sorted(Comparator.comparing(LiveTrackerTask::getSeqNo))
+                    .toList();
+            List<LiveTrackerTask> targets = "deliver".equals(cmd.action())
+                    ? batch.stream().filter(t -> !"delivered".equals(t.getStatus())).toList()
+                    : batch.stream().filter(t -> "claimed".equals(t.getStatus())).toList();
+
+            if (targets.isEmpty()) {
+                String ack = "ℹ️ 该批次任务此前已全部处理完毕";
+                sendGroupReply(session, null, "reply_ack", cmd.groupId(), ack, simulated);
+                return Map.of("ok", true, "handled", true, "changed", false, "action", cmd.action(), "ack_message", ack);
+            }
+
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+            for (LiveTrackerTask t : targets) {
+                if ("deliver".equals(cmd.action())) {
+                    t.setStatus("delivered");
+                    if (t.getClaimedBy() == null || t.getClaimedBy().isBlank()) {
+                        t.setClaimedBy(cmd.senderName());
+                        t.setClaimedByQq(cmd.senderQq());
+                        t.setClaimedAt(now);
+                    }
+                    t.setDeliveredBy(cmd.senderName());
+                    t.setDeliveredAt(now);
+                } else {
+                    t.setStatus("pending");
+                    t.setClaimedBy(null);
+                    t.setClaimedByQq(null);
+                    t.setClaimedAt(null);
+                }
+                t.setUpdatedAt(now);
+                clearOverdueRemind(sid, t.getId());
+            }
+            List<LiveTrackerTask> saved = tasks.saveAll(targets);
+            session.setDataRevision(session.getDataRevision() + 1);
+            sessions.save(session);
+
+            if (!simulated) {
+                syncMessageEmojiStatus(session, replyMsgId);
+            }
+
+            String ack = "deliver".equals(cmd.action())
+                    ? botService.formatDeliverAllMessage(cmd.senderName(), saved)
+                    : botService.formatUnclaimAllMessage(cmd.senderName(), saved);
+            sendGroupReply(session, saved.get(0), "reply_ack", cmd.groupId(), ack, simulated);
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("handled", true);
+            out.put("changed", true);
+            out.put("action", cmd.action());
+            out.put("count", saved.size());
+            out.put("ack_message", ack);
+            out.put("tasks", saved);
+            return out;
+        }
+    }
+
+    /** 发「待发」查询各机房当前待领棒棒糖、待认领首 A 与配送中总数。 */
+    private Map<String, Object> executeStatusCommand(Long sid,
+                                                     LiveTrackerBotService.ParsedCommand cmd,
+                                                     boolean simulated) {
+        synchronized (lockFor(sid)) {
+            LiveTrackerSession session = getSession(sid);
+            List<LiveTrackerTask> pendingAll = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "pending");
+            List<LiveTrackerTask> pendingPullable = pendingAll.stream()
+                    .filter(t -> !"first_blood".equals(t.getRuleType()))
+                    .toList();
+            List<LiveTrackerTask> pendingFb = pendingAll.stream()
+                    .filter(t -> "first_blood".equals(t.getRuleType()))
+                    .toList();
+            int claimedCount = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "claimed").size();
+
+            Map<String, List<LiveTrackerTask>> byRoom = groupTasksByRoom(pendingPullable);
+            String ack = botService.formatQueueStatusMessage(byRoom, pendingFb, claimedCount);
+            sendGroupReply(session, null, "status_query", cmd.groupId(), ack, simulated);
+            return Map.of("ok", true, "handled", true, "changed", false, "action", "status", "ack_message", ack);
+        }
+    }
+
+    /**
+     * 后台定时检查并发送「积压轻提醒」与「在途超时提醒」（由 LiveTrackerScheduler 调用）。
+     */
+    public void checkReminders(Long sid) {
+        synchronized (lockFor(sid)) {
+            LiveTrackerSession session = sessions.findById(sid).orElse(null);
+            if (session == null || !"live".equals(session.getMode()) || isEmergencyStopped(session)) {
+                return;
+            }
+            Map<String, Object> cfg = session.getBotConfig();
+            if (cfg == null || !boolVal(cfg.get("onebot_enabled"), false)) {
+                return;
+            }
+            String defaultGroup = strOr(cfg.get("default_group_id"), "").trim();
+            if (defaultGroup.isEmpty()) {
+                return;
+            }
+
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+
+            // 1. 棒棒糖/非首 A 待领积压轻提醒
+            if (boolVal(cfg.get("backlog_remind_enabled"), true)) {
+                int minWaitMinutes = clampInt(toInt(cfg.get("backlog_remind_minutes"), 3), 1, 60);
+                int minCount = clampInt(toInt(cfg.get("backlog_remind_count"), 5), 1, 50);
+                int cooldownSec = clampInt(toInt(cfg.get("backlog_remind_cooldown_sec"), 120), 30, 1800);
+                LocalDateTime lastSent = lastBacklogRemindAt.get(sid);
+                boolean cooldownOk = lastSent == null
+                        || java.time.Duration.between(lastSent, now).getSeconds() >= cooldownSec;
+
+                if (cooldownOk) {
+                    List<LiveTrackerTask> pendingPullable = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "pending")
+                            .stream()
+                            .filter(t -> !"first_blood".equals(t.getRuleType()))
+                            .toList();
+                    if (!pendingPullable.isEmpty()) {
+                        Map<String, List<LiveTrackerTask>> byRoom = groupTasksByRoom(pendingPullable);
+                        Map<String, Long> oldestMinutesByRoom = new LinkedHashMap<>();
+                        boolean shouldRemind = false;
+                        for (Map.Entry<String, List<LiveTrackerTask>> e : byRoom.entrySet()) {
+                            long oldestMin = e.getValue().stream()
+                                    .map(LiveTrackerTask::getCreatedAt)
+                                    .filter(Objects::nonNull)
+                                    .mapToLong(ct -> Math.max(0L, java.time.Duration.between(ct, now).toMinutes()))
+                                    .max()
+                                    .orElse(0L);
+                            oldestMinutesByRoom.put(e.getKey(), oldestMin);
+                            if (oldestMin >= minWaitMinutes || e.getValue().size() >= minCount) {
+                                shouldRemind = true;
+                            }
+                        }
+                        if (shouldRemind) {
+                            String msg = botService.formatBacklogRemindMessage(byRoom, oldestMinutesByRoom);
+                            LiveTrackerBotService.PushOutcome out = botService.sendOneBotGroupMessage(
+                                    sid, cfg, null, "backlog_remind", defaultGroup, msg);
+                            if (out.ok()) {
+                                lastBacklogRemindAt.put(sid, now);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. 在途超时未核销提醒（按志愿者聚合，每人仅提醒一次直到退回/核销）
+            if (boolVal(cfg.get("overdue_remind_enabled"), true)) {
+                int overdueMin = clampInt(toInt(cfg.get("overdue_remind_minutes"), 10), 2, 120);
+                Set<Long> alreadyReminded = remindedOverdueTaskIds.computeIfAbsent(
+                        sid, k -> ConcurrentHashMap.newKeySet());
+                List<LiveTrackerTask> claimedAll = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "claimed");
+                Map<String, List<LiveTrackerTask>> overdueByVolunteer = new LinkedHashMap<>();
+                for (LiveTrackerTask t : claimedAll) {
+                    if (t.getClaimedAt() == null || alreadyReminded.contains(t.getId())) continue;
+                    long heldMin = java.time.Duration.between(t.getClaimedAt(), now).toMinutes();
+                    if (heldMin >= overdueMin) {
+                        String key = strOr(t.getClaimedBy(), "志愿者");
+                        overdueByVolunteer.computeIfAbsent(key, k -> new ArrayList<>()).add(t);
+                    }
+                }
+                for (Map.Entry<String, List<LiveTrackerTask>> e : overdueByVolunteer.entrySet()) {
+                    String msg = botService.formatOverdueRemindMessage(e.getKey(), e.getValue(), overdueMin);
+                    LiveTrackerBotService.PushOutcome out = botService.sendOneBotGroupMessage(
+                            sid, cfg, e.getValue().get(0), "overdue_remind", defaultGroup, msg);
+                    if (out.ok()) {
+                        for (LiveTrackerTask t : e.getValue()) {
+                            alreadyReminded.add(t.getId());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 同步某条机器人群消息下方的表情表态小图标（👌=配送中 / ✅=已送达 / 无标=待认领或已撤回）。
+     * 兼容单条首 A 消息与多任务批次「领」单消息。
+     */
+    private void syncMessageEmojiStatus(LiveTrackerSession session, String botMessageId) {
+        if (session == null || botMessageId == null || botMessageId.isBlank() || isEmergencyStopped(session)) {
+            return;
+        }
+        Map<String, Object> cfg = session.getBotConfig();
+        if (cfg == null || !boolVal(cfg.get("onebot_enabled"), false) || !boolVal(cfg.get("emoji_react_enabled"), true)) {
+            return;
+        }
+        String claimedEmoji = strOr(cfg.get("emoji_claimed_id"), "124").trim();
+        String deliveredEmoji = strOr(cfg.get("emoji_delivered_id"), "9989").trim();
+
+        List<LiveTrackerTask> related = tasks.findBySessionIdAndBotMessageId(session.getId(), botMessageId).stream()
+                .filter(t -> !"cancelled".equals(t.getStatus()))
+                .toList();
+
+        if (related.isEmpty()) {
+            botService.setMessageEmojiLike(cfg, botMessageId, claimedEmoji, false);
+            botService.setMessageEmojiLike(cfg, botMessageId, deliveredEmoji, false);
+            return;
+        }
+
+        boolean allDelivered = related.stream().allMatch(t -> "delivered".equals(t.getStatus()));
+        boolean anyClaimed = related.stream().anyMatch(t -> "claimed".equals(t.getStatus()));
+
+        if (allDelivered) {
+            botService.setMessageEmojiLike(cfg, botMessageId, claimedEmoji, false);
+            botService.setMessageEmojiLike(cfg, botMessageId, deliveredEmoji, true);
+        } else if (anyClaimed) {
+            botService.setMessageEmojiLike(cfg, botMessageId, deliveredEmoji, false);
+            botService.setMessageEmojiLike(cfg, botMessageId, claimedEmoji, true);
+        } else {
+            botService.setMessageEmojiLike(cfg, botMessageId, claimedEmoji, false);
+            botService.setMessageEmojiLike(cfg, botMessageId, deliveredEmoji, false);
+        }
+    }
+
+    private LiveTrackerBotService.PushOutcome sendGroupReply(LiveTrackerSession session,
+                                                             LiveTrackerTask task,
+                                                             String eventType,
+                                                             String groupId,
+                                                             String message,
+                                                             boolean simulated) {
+        if (isEmergencyStopped(session)) {
+            return null;
+        }
+        if (simulated) {
+            return botService.pushTaskNotification(session, task, eventType, message, true, true);
+        }
+        if (groupId != null && !groupId.isBlank()) {
+            return botService.sendOneBotGroupMessage(session.getId(), session.getBotConfig(), task, eventType, groupId, message);
+        }
+        return null;
+    }
+
+    private void clearOverdueRemind(Long sid, Long taskId) {
+        Set<Long> set = remindedOverdueTaskIds.get(sid);
+        if (set != null && taskId != null) {
+            set.remove(taskId);
+        }
+    }
+
+    private static boolean isClaimedByVolunteer(LiveTrackerTask t, String senderQq, String senderName) {
+        if (senderQq != null && !senderQq.isBlank() && t.getClaimedByQq() != null && !t.getClaimedByQq().isBlank()) {
+            return senderQq.trim().equals(t.getClaimedByQq().trim());
+        }
+        return senderName != null && !senderName.isBlank()
+                && senderName.trim().equals(strOr(t.getClaimedBy(), "").trim());
+    }
+
+    private static Map<String, List<LiveTrackerTask>> groupTasksByRoom(List<LiveTrackerTask> list) {
+        Map<String, List<LiveTrackerTask>> map = new LinkedHashMap<>();
+        for (LiveTrackerTask t : list) {
+            String roomKey = resolveRoomKey(t);
+            map.computeIfAbsent(roomKey, k -> new ArrayList<>()).add(t);
+        }
+        return map;
+    }
+
+    static String resolveRoomKey(LiveTrackerTask t) {
+        if (t.getRoomName() != null && !t.getRoomName().isBlank()) {
+            return t.getRoomName().trim();
+        }
+        String loc = strOr(t.getLocationText(), "").trim();
+        if (!loc.isEmpty() && !"未分配座位".equals(loc)) {
+            int hashIdx = loc.indexOf('#');
+            String prefix = hashIdx > 0 ? loc.substring(0, hashIdx).trim() : loc;
+            if (!prefix.isEmpty()) return prefix;
+        }
+        return "未分配机房";
+    }
+
+    private static String chooseRoomForPull(Map<String, List<LiveTrackerTask>> byRoom,
+                                            String explicitFilter,
+                                            String groupRoutePattern) {
+        if (byRoom.isEmpty()) return null;
+        if (explicitFilter != null && !explicitFilter.isBlank()) {
+            String q = explicitFilter.trim().toLowerCase(Locale.ROOT);
+            // 优先精确匹配，其次包含匹配（如 "242" 命中 "1号学院楼 242"）
+            for (String room : byRoom.keySet()) {
+                if (room.toLowerCase(Locale.ROOT).equals(q)) return room;
+            }
+            List<String> matched = byRoom.keySet().stream()
+                    .filter(r -> r.toLowerCase(Locale.ROOT).contains(q))
+                    .toList();
+            if (matched.isEmpty()) return null;
+            return pickMostUrgentRoom(byRoom, matched);
+        }
+        if (groupRoutePattern != null && !groupRoutePattern.isBlank()) {
+            String gp = groupRoutePattern.trim().toLowerCase(Locale.ROOT);
+            List<String> matched = byRoom.keySet().stream()
+                    .filter(r -> r.toLowerCase(Locale.ROOT).contains(gp))
+                    .toList();
+            if (!matched.isEmpty()) {
+                return pickMostUrgentRoom(byRoom, matched);
+            }
+        }
+        return pickMostUrgentRoom(byRoom, new ArrayList<>(byRoom.keySet()));
+    }
+
+    private static String pickMostUrgentRoom(Map<String, List<LiveTrackerTask>> byRoom, Collection<String> candidates) {
+        String best = null;
+        LocalDateTime bestOldest = null;
+        int bestCount = -1;
+        for (String room : candidates) {
+            List<LiveTrackerTask> list = byRoom.get(room);
+            if (list == null || list.isEmpty()) continue;
+            LocalDateTime oldest = list.stream()
+                    .map(LiveTrackerTask::getCreatedAt)
+                    .filter(Objects::nonNull)
+                    .min(Comparator.naturalOrder())
+                    .orElse(LocalDateTime.MAX);
+            int cnt = list.size();
+            boolean better = best == null
+                    || oldest.isBefore(bestOldest)
+                    || (oldest.equals(bestOldest) && cnt > bestCount);
+            if (better) {
+                best = room;
+                bestOldest = oldest;
+                bestCount = cnt;
+            }
+        }
+        return best;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String resolveGroupRoomPattern(Map<String, Object> cfg, String groupId) {
+        if (cfg == null || groupId == null || groupId.isBlank()) return null;
+        if (cfg.get("room_group_routes") instanceof List<?> routes) {
+            for (Object item : routes) {
+                if (item instanceof Map<?, ?> m && groupId.equals(strOr(m.get("group_id"), "").trim())) {
+                    String pat = strOr(m.get("room_pattern"), "").trim();
+                    if (!pat.isEmpty()) return pat;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int clampInt(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
     }
 
     @SuppressWarnings("unchecked")
@@ -874,8 +1507,12 @@ public class LiveTrackerService {
         boolean useTestGroup = boolVal(body.get("use_test_group"), true);
         String customMsg = strOr(body.get("message"), "").trim();
         if (customMsg.isEmpty()) {
-            customMsg = "🧪【ContestHelper 实时追踪测试】\n会话：" + s.getTitle()
-                    + "\n连通性正常！比赛开始后将自动播报首 A 气球与棒棒糖派发任务。";
+            customMsg = "🧪【ContestHelper 志愿派发机器人就绪】\n"
+                    + "会话：" + s.getTitle() + "\n"
+                    + "🎈 首 A 气球：实时秒推到群，回复「接 编号」或引用回复「接」认领\n"
+                    + "🍭 过题棒棒糖：不刷屏，按需发「领」（自动领最急机房）或「领 242」领同机房一批\n"
+                    + "✅ 核销/查询：送完发「完」核销名下全部在途单（也可「完 编号」「退 编号」「待发」）\n"
+                    + "🏷️ 消息下方小图标：空白=待认领 · 👌=配送中 · ✅=已送达";
         }
         LiveTrackerBotService.PushOutcome outcome =
                 botService.pushTaskNotification(s, null, "test", customMsg, useTestGroup, false);

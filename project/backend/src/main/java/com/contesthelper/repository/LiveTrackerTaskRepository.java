@@ -14,6 +14,8 @@ public interface LiveTrackerTaskRepository extends JpaRepository<LiveTrackerTask
     Optional<LiveTrackerTask> findBySessionIdAndSeqNo(Long sessionId, Integer seqNo);
     Optional<LiveTrackerTask> findBySessionIdAndDedupeKey(Long sessionId, String dedupeKey);
     Optional<LiveTrackerTask> findFirstByBotMessageIdOrderByIdDesc(String botMessageId);
+    List<LiveTrackerTask> findBySessionIdAndBotMessageId(Long sessionId, String botMessageId);
+    List<LiveTrackerTask> findBySessionIdAndStatusOrderBySeqNoAsc(Long sessionId, String status);
     void deleteBySessionId(Long sessionId);
 
     @Query("SELECT COALESCE(MAX(t.seqNo), 0) FROM LiveTrackerTask t WHERE t.sessionId = :sessionId")

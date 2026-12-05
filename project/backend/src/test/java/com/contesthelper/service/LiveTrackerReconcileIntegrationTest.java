@@ -176,4 +176,103 @@ class LiveTrackerReconcileIntegrationTest {
         assertEquals(1, tasksAfter.size());
         assertEquals("pB", tasksAfter.get(0).getProblemId());
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pullBatchStaysInSingleRoomSortedBySeatAndDeliverAllListsEveryTask() {
+        LiveTrackerSession s = createDirectSession("all");
+        List<LiveTrackerDataset.ProblemItem> probs = List.of(
+                new LiveTrackerDataset.ProblemItem("pA", "A", "题A", "#f59e0b"),
+                new LiveTrackerDataset.ProblemItem("pB", "B", "题B", "#3b82f6"),
+                new LiveTrackerDataset.ProblemItem("pC", "C", "题C", "#10b981")
+        );
+        List<LiveTrackerDataset.TeamItem> teams = List.of(
+                new LiveTrackerDataset.TeamItem("t1", "甲一", "u1", "东华", "本校", false, false,
+                        1L, "242", 1L, 35, null, null, "242 #035"),
+                new LiveTrackerDataset.TeamItem("t2", "甲二", "u2", "东华", "本校", false, false,
+                        1L, "242", 2L, 8, null, null, "242 #008"),
+                new LiveTrackerDataset.TeamItem("t3", "甲三", "u3", "东华", "本校", false, false,
+                        1L, "242", 3L, 21, null, null, "242 #021"),
+                new LiveTrackerDataset.TeamItem("t4", "乙一", "u4", "东华", "本校", false, false,
+                        2L, "141", 4L, 5, null, null, "141 #005"),
+                new LiveTrackerDataset.TeamItem("t5", "乙二", "u5", "东华", "本校", false, false,
+                        2L, "141", 5L, 12, null, null, "141 #012")
+        );
+        List<LiveTrackerDataset.SubmissionItem> subs = new ArrayList<>();
+        int subId = 1;
+        // 5 位选手全部过 A/B/C（各触发 1 个棒棒糖，加上 A/B/C 3 个首 A）
+        int baseTime = 100;
+        for (LiveTrackerDataset.TeamItem tm : teams) {
+            for (LiveTrackerDataset.ProblemItem p : probs) {
+                subs.add(new LiveTrackerDataset.SubmissionItem(
+                        String.valueOf(subId++), tm.id(), p.id(), baseTime, "AC", true, false));
+                baseTime += 10;
+            }
+        }
+        LiveTrackerDataset ds = new LiveTrackerDataset("领单测试赛", "oj_direct", 14400, 20, null, false, 600, null,
+                probs, teams, subs, List.of());
+
+        LiveTrackerService.ReconcileSummary summary = trackerService.reconcileTasks(s, ds);
+        // 3 个首 A + 5 个棒棒糖 = 8 任务
+        assertEquals(8, summary.created());
+
+        // 1. 志愿者小张发「领 242 2」-> 应只给 242 机房 2 单，且按座位号升序排序，绝不混入 141
+        Map<String, Object> pull1 = trackerService.simulateInboundCommand(s.getId(), Map.of(
+                "message", "领 242 2", "sender_name", "小张", "sender_qq", "2001"
+        ));
+        assertEquals(true, pull1.get("changed"));
+        assertEquals("242", pull1.get("room"));
+        assertEquals(2, pull1.get("count"));
+        List<LiveTrackerTask> batch1 = (List<LiveTrackerTask>) pull1.get("tasks");
+        assertTrue(batch1.stream().allMatch(t -> "242".equals(t.getRoomName())));
+        assertTrue(batch1.get(0).getSeatNo() <= batch1.get(1).getSeatNo());
+
+        // 2. 小张手里还有 2 单未核销，再发「领 242」-> 领走 242 剩余 1 单，并且提示共有 3 单、发「完」全部核销
+        Map<String, Object> pull2 = trackerService.simulateInboundCommand(s.getId(), Map.of(
+                "message", "领 242", "sender_name", "小张", "sender_qq", "2001"
+        ));
+        assertEquals(true, pull2.get("changed"));
+        assertEquals(1, pull2.get("count"));
+        String pull2Msg = String.valueOf(pull2.get("ack_message"));
+        assertTrue(pull2Msg.contains("共有 3 单"));
+        assertTrue(pull2Msg.contains("全部核销"));
+
+        // 3. 另一位志愿者小李直接发「领」（不带房号）-> 242 已空，应自动领走 141 的 2 单，绝不撞单
+        Map<String, Object> pull3 = trackerService.simulateInboundCommand(s.getId(), Map.of(
+                "message", "领", "sender_name", "小李", "sender_qq", "2002"
+        ));
+        assertEquals(true, pull3.get("changed"));
+        assertEquals("141", pull3.get("room"));
+        assertEquals(2, pull3.get("count"));
+
+        // 4. 小张发「完」-> 一次性核销其名下全部 3 单，且回执中逐条列出 3 个任务编号；小李的 2 单不受影响
+        Map<String, Object> doneZhang = trackerService.simulateInboundCommand(s.getId(), Map.of(
+                "message", "完", "sender_name", "小张", "sender_qq", "2001"
+        ));
+        assertEquals(true, doneZhang.get("changed"));
+        assertEquals(3, doneZhang.get("count"));
+        String doneMsg = String.valueOf(doneZhang.get("ack_message"));
+        assertTrue(doneMsg.contains("甲一"));
+        assertTrue(doneMsg.contains("甲二"));
+        assertTrue(doneMsg.contains("甲三"));
+
+        long stillClaimed = taskRepo.findBySessionIdAndStatusOrderBySeqNoAsc(s.getId(), "claimed").size();
+        assertEquals(2, stillClaimed);
+
+        // 5. 发「待发」查看剩余进度（棒棒糖 0 单，首 A 仍有 3 单，配送中 2 单）
+        Map<String, Object> statusRes = trackerService.simulateInboundCommand(s.getId(), Map.of(
+                "message", "待发", "sender_name", "小李", "sender_qq", "2002"
+        ));
+        String statusMsg = String.valueOf(statusRes.get("ack_message"));
+        assertTrue(statusMsg.contains("待领棒棒糖/常规物资：0 单"));
+        assertTrue(statusMsg.contains("待认领首 A 气球（3）"));
+        assertTrue(statusMsg.contains("当前配送中：2 单"));
+
+        // 6. 小李发「退」-> 退回名下 2 单到待领队列
+        Map<String, Object> unclaimLi = trackerService.simulateInboundCommand(s.getId(), Map.of(
+                "message", "退", "sender_name", "小李", "sender_qq", "2002"
+        ));
+        assertEquals(true, unclaimLi.get("changed"));
+        assertEquals(2, unclaimLi.get("count"));
+    }
 }

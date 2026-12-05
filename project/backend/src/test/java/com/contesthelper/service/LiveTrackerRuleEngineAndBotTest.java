@@ -176,5 +176,123 @@ class LiveTrackerRuleEngineAndBotTest {
         assertEquals("141", loc.roomName());
         assertEquals(9, loc.seatNo());
         assertEquals("141 #009", loc.locationText());
+
+        // 6. 按需领单（领 / 领242 / 领 242 5 / 领5）、全核销（完）、全退回（退）、待发（待发），且不误触普通聊天
+        LiveTrackerBotService.ParsedCommand pullBare = bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "领"));
+        assertNotNull(pullBare);
+        assertEquals("pull", pullBare.action());
+        assertNull(pullBare.roomFilter());
+        assertNull(pullBare.pullCount());
+
+        LiveTrackerBotService.ParsedCommand pullRoom = bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "领242"));
+        assertNotNull(pullRoom);
+        assertEquals("pull", pullRoom.action());
+        assertEquals("242", pullRoom.roomFilter());
+        assertNull(pullRoom.pullCount());
+
+        LiveTrackerBotService.ParsedCommand pullRoomCount = bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "领 242机房 5"));
+        assertNotNull(pullRoomCount);
+        assertEquals("pull", pullRoomCount.action());
+        assertEquals("242", pullRoomCount.roomFilter());
+        assertEquals(5, pullRoomCount.pullCount());
+
+        LiveTrackerBotService.ParsedCommand pullCountOnly = bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "领 3"));
+        assertNotNull(pullCountOnly);
+        assertEquals("pull", pullCountOnly.action());
+        assertNull(pullCountOnly.roomFilter());
+        assertEquals(3, pullCountOnly.pullCount());
+
+        LiveTrackerBotService.ParsedCommand deliverAll = bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "完"));
+        assertNotNull(deliverAll);
+        assertEquals("deliver_all", deliverAll.action());
+
+        LiveTrackerBotService.ParsedCommand deliverOne = bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "完 18"));
+        assertNotNull(deliverOne);
+        assertEquals("deliver", deliverOne.action());
+        assertEquals(18, deliverOne.seqNo());
+
+        LiveTrackerBotService.ParsedCommand unclaimAll = bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "退"));
+        assertNotNull(unclaimAll);
+        assertEquals("unclaim_all", unclaimAll.action());
+
+        LiveTrackerBotService.ParsedCommand statusCmd = bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "待发"));
+        assertNotNull(statusCmd);
+        assertEquals("status", statusCmd.action());
+
+        // 普通闲聊不应误触发指令
+        assertNull(bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "领导好")));
+        assertNull(bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "ok")));
+    }
+
+    @Test
+    void defaultFreshmenPresetUsesTieredPushFirstBloodOnLollipopPull() {
+        List<Map<String, Object>> rules = LiveTrackerRuleEngine.defaultFreshmen2026Rules();
+        Map<String, Object> fb = rules.stream().filter(r -> "first_blood".equals(r.get("type"))).findFirst().orElseThrow();
+        Map<String, Object> ms = rules.stream().filter(r -> "milestone".equals(r.get("type"))).findFirst().orElseThrow();
+        assertEquals(Boolean.TRUE, fb.get("notify_enabled"));
+        assertEquals(Boolean.FALSE, ms.get("notify_enabled"));
+    }
+
+    @Test
+    void setMessageEmojiLikeSendsExactNapCatPayloadAndHandlesNegativeMessageId() throws Exception {
+        List<String> capturedBodies = Collections.synchronizedList(new ArrayList<>());
+        List<String> capturedAuth = Collections.synchronizedList(new ArrayList<>());
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/set_msg_emoji_like", exchange -> {
+            capturedAuth.add(exchange.getRequestHeaders().getFirst("Authorization"));
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            capturedBodies.add(body);
+            byte[] resp = "{\"status\":\"ok\",\"retcode\":0,\"data\":{}}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, resp.length);
+            try (var os = exchange.getResponseBody()) {
+                os.write(resp);
+            }
+        });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            LiveTrackerBotService bot = new LiveTrackerBotService(null, new com.fasterxml.jackson.databind.ObjectMapper());
+            Map<String, Object> cfg = new LinkedHashMap<>();
+            cfg.put("onebot_enabled", true);
+            cfg.put("emoji_react_enabled", true);
+            cfg.put("onebot_http_url", "http://127.0.0.1:" + port);
+            cfg.put("onebot_access_token", "tok123");
+
+            assertTrue(bot.setMessageEmojiLike(cfg, "-1430394283", "124", true));
+            assertTrue(bot.setMessageEmojiLike(cfg, "-1430394283", "124", false));
+            assertTrue(bot.setMessageEmojiLike(cfg, "-1430394283", "9989", true));
+
+            assertEquals(3, capturedBodies.size());
+            assertEquals("Bearer tok123", capturedAuth.get(0));
+            assertTrue(capturedBodies.get(0).contains("\"message_id\":-1430394283"));
+            assertTrue(capturedBodies.get(0).contains("\"emoji_id\":\"124\""));
+            assertTrue(capturedBodies.get(0).contains("\"set\":true"));
+            assertTrue(capturedBodies.get(1).contains("\"set\":false"));
+            assertTrue(capturedBodies.get(2).contains("\"emoji_id\":\"9989\""));
+        } finally {
+            server.stop(0);
+        }
     }
 }

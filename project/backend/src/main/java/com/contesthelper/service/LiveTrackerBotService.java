@@ -42,19 +42,30 @@ public class LiveTrackerBotService {
     private static final Pattern CQ_REPLY_PATTERN = Pattern.compile("\\[CQ:reply,[^\\]]*id=(-?\\d+)[^\\]]*]");
     private static final Pattern CQ_TAG_STRIP = Pattern.compile("\\[CQ:[^\\]]+]");
 
-    // 短指令：接 12 / 接单 #12 / 认领 12 / 送 12 / 已送 12 / 完成 12 / 退 12 / 退回 12
-    private static final Pattern CMD_CLAIM_PREFIX = Pattern.compile("^(?:接单|接|认领|领|我去|我送|claim)\\s*#?(\\d+)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern CMD_DELIVER_PREFIX = Pattern.compile("^(?:已送达|已送|送达|送|完成|核销|搞定|done|ok)\\s*#?(\\d+)$", Pattern.CASE_INSENSITIVE);
+    // 短指令（带明确编号）：接 12 / 接单 #12 / 认领 12 / 完 12 / 已送 12 / 退 12 / 退回 12
+    // 注意：保留「领 / 领单」专用于按需批量拉取（如 领 / 领 242 / 领 5），避免与单号认领冲突
+    private static final Pattern CMD_CLAIM_PREFIX = Pattern.compile("^(?:接单|接|认领|我去|我送|claim)\\s*#?(\\d+)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CMD_DELIVER_PREFIX = Pattern.compile("^(?:已送达|已送|送达|送|完成|完|核销|搞定|done|ok)\\s*#?(\\d+)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern CMD_UNCLAIM_PREFIX = Pattern.compile("^(?:退回|退单|退|取消认领|释放|unclaim)\\s*#?(\\d+)$", Pattern.CASE_INSENSITIVE);
 
-    // 倒装指令：#12 接 / 12 已送 / 12 退回
-    private static final Pattern CMD_CLAIM_SUFFIX = Pattern.compile("^#?(\\d+)\\s*(?:接单|接|认领|领|我去|我送|claim)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern CMD_DELIVER_SUFFIX = Pattern.compile("^#?(\\d+)\\s*(?:已送达|已送|送达|送|完成|核销|搞定|done|ok)$", Pattern.CASE_INSENSITIVE);
+    // 倒装指令：#12 接 / 12 完 / 12 已送 / 12 退回
+    private static final Pattern CMD_CLAIM_SUFFIX = Pattern.compile("^#?(\\d+)\\s*(?:接单|接|认领|我去|我送|claim)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CMD_DELIVER_SUFFIX = Pattern.compile("^#?(\\d+)\\s*(?:已送达|已送|送达|送|完成|完|核销|搞定|done|ok)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern CMD_UNCLAIM_SUFFIX = Pattern.compile("^#?(\\d+)\\s*(?:退回|退单|退|取消认领|释放|unclaim)$", Pattern.CASE_INSENSITIVE);
+
+    // 按需拉取领单指令：领 / 领单 / 领242 / 领 242 / 领5 / 领 5 / 领 242 5
+    private static final Pattern CMD_PULL_BARE = Pattern.compile("^(?:领单|领|来单|拿单|pull)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CMD_PULL_COMPACT = Pattern.compile("^(?:领单|领|来单|拿单|pull)(\\d{1,4})(?:机房|房间|房|根|个|单)?(?:\\s+(\\d{1,2})(?:根|个|单)?)?$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CMD_PULL_SPACED = Pattern.compile("^(?:领单|领|来单|拿单|pull)\\s+([A-Za-z0-9\\u4e00-\\u9fa5_-]{1,12})(?:\\s+(\\d{1,2})(?:根|个|单)?)?$", Pattern.CASE_INSENSITIVE);
+
+    // 无编号快捷指令（非引用回复）：完（全核销）、退（全退回）、待发（查各机房积压）
+    private static final Pattern CMD_DELIVER_ALL = Pattern.compile("^(?:完|完成|已送|已送达|送达|送到|全部送达|全部完成|核销|搞定|done)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CMD_UNCLAIM_ALL = Pattern.compile("^(?:退|退回|退单|全部退回|取消认领|释放)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CMD_STATUS = Pattern.compile("^(?:待发|待领|队列|看|余量|积压|进度|status|queue)$", Pattern.CASE_INSENSITIVE);
 
     // 引用回复时的无编号短语
     private static final Pattern REPLY_CLAIM = Pattern.compile("^(?:接单|接|认领|领|我去|我送|我来|claim|1)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern REPLY_DELIVER = Pattern.compile("^(?:已送达|已送|送达|送|送到|完成|核销|搞定|已发|done|ok|2)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern REPLY_DELIVER = Pattern.compile("^(?:已送达|已送|送达|送|送到|完成|完|核销|搞定|已发|done|ok|2)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern REPLY_UNCLAIM = Pattern.compile("^(?:退回|退单|退|取消认领|释放|不去了|unclaim)$", Pattern.CASE_INSENSITIVE);
 
     private final LiveTrackerPushLogRepository pushLogs;
@@ -70,9 +81,11 @@ public class LiveTrackerBotService {
     }
 
     public record ParsedCommand(
-            String action,          // claim | deliver | unclaim
-            Integer seqNo,          // 非引用指令的短序号
+            String action,          // claim | deliver | unclaim | pull | deliver_all | unclaim_all | status
+            Integer seqNo,          // 非引用单条指令的短序号
             String replyMessageId,  // 引用回复对应的机器人 message_id
+            String roomFilter,      // 领单指定机房关键词（如 242）
+            Integer pullCount,      // 领单指定数量（1..6）
             String groupId,
             String senderName,
             String senderQq,
@@ -188,9 +201,119 @@ public class LiveTrackerBotService {
         sb.append("位置：").append(loc).append('\n');
         sb.append("选手：").append(teamLine).append('\n');
         sb.append("时间：").append(formatRelTime(task.getTriggerTimeSec())).append('\n');
-        sb.append("👉 群内回复「接 ").append(task.getSeqNo()).append("」认领，「已送 ").append(task.getSeqNo())
-                .append("」核销（或直接引用本条回复「接」「已送」）");
+        sb.append("👉 回复「接 ").append(task.getSeqNo()).append("」认领，「完 ").append(task.getSeqNo())
+                .append("」核销（或直接引用本条回复「接」「完」）\n");
+        sb.append("🏷️ 下方小图标：空白=待认领 · 👌=配送中 · ✅=已送达");
         return sb.toString();
+    }
+
+    public String formatPullBatchMessage(String volunteerName,
+                                         String roomDisplay,
+                                         List<LiveTrackerTask> batch,
+                                         int previousClaimedCount) {
+        int totalNow = previousClaimedCount + batch.size();
+        StringBuilder sb = new StringBuilder();
+        sb.append("🍭【领单成功 · ").append(roomDisplay).append("】共 ").append(batch.size())
+                .append(" 单（按座位顺路）· 配送人：").append(volunteerName).append('\n');
+        for (LiveTrackerTask t : batch) {
+            sb.append("• #").append(t.getSeqNo())
+                    .append("  ").append(buildLocationDisplay(t))
+                    .append("  ").append(t.getTeamName())
+                    .append("（").append(t.getItemLabel());
+            if (t.getMilestoneCount() != null) {
+                sb.append(" · 第").append(t.getMilestoneCount()).append("题");
+            } else if (t.getProblemLabel() != null && !t.getProblemLabel().isBlank()) {
+                sb.append(" · ").append(t.getProblemLabel()).append("题");
+            }
+            sb.append("）\n");
+        }
+        if (previousClaimedCount > 0) {
+            sb.append("⚠️ 提示：加上之前未核销的 ").append(previousClaimedCount)
+                    .append(" 单，你手头当前共有 ").append(totalNow)
+                    .append(" 单在途；发送「完」将一次性全部核销！\n");
+        }
+        sb.append("👉 全部送完回复「完」一键核销（也可「完 编号」单核销、「退 编号」单退回）\n");
+        sb.append("🏷️ 下方小图标：👌=配送中 · ✅=已送达");
+        return sb.toString();
+    }
+
+    public String formatDeliverAllMessage(String volunteerName, List<LiveTrackerTask> deliveredTasks) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("🎉 ").append(volunteerName).append(" 已核销全部 ").append(deliveredTasks.size()).append(" 单：\n");
+        for (LiveTrackerTask t : deliveredTasks) {
+            sb.append("• #").append(t.getSeqNo())
+                    .append("  ").append(buildLocationDisplay(t))
+                    .append("  ").append(t.getTeamName())
+                    .append("（").append(t.getTitle()).append("）\n");
+        }
+        sb.append("👉 辛苦啦！空闲时可继续发「领」或「待发」查看剩余");
+        return sb.toString();
+    }
+
+    public String formatUnclaimAllMessage(String volunteerName, List<LiveTrackerTask> unclaimedTasks) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("↩️ ").append(volunteerName).append(" 已退回名下全部 ").append(unclaimedTasks.size()).append(" 单至待领队列：\n");
+        for (LiveTrackerTask t : unclaimedTasks) {
+            sb.append("• #").append(t.getSeqNo())
+                    .append("  ").append(buildLocationDisplay(t))
+                    .append("  ").append(t.getTeamName()).append('\n');
+        }
+        sb.append("👉 其他同学可发「领」接手配送");
+        return sb.toString();
+    }
+
+    public String formatQueueStatusMessage(Map<String, List<LiveTrackerTask>> pendingByRoom,
+                                           List<LiveTrackerTask> pendingFirstBlood,
+                                           int claimedCount) {
+        int totalPendingPull = pendingByRoom.values().stream().mapToInt(List::size).sum();
+        StringBuilder sb = new StringBuilder();
+        sb.append("📊【当前物资派发进度】\n");
+        if (totalPendingPull == 0) {
+            sb.append("🍭 待领棒棒糖/常规物资：0 单（全清！）\n");
+        } else {
+            sb.append("🍭 待领棒棒糖/常规物资：共 ").append(totalPendingPull).append(" 单\n");
+            for (Map.Entry<String, List<LiveTrackerTask>> e : pendingByRoom.entrySet()) {
+                sb.append("  • ").append(e.getKey()).append("：").append(e.getValue().size()).append(" 单\n");
+            }
+        }
+        if (!pendingFirstBlood.isEmpty()) {
+            List<String> fbTags = pendingFirstBlood.stream()
+                    .map(t -> "#" + t.getSeqNo() + "(" + strOrEmpty(t.getProblemLabel()) + "题·" + buildLocationDisplay(t) + ")")
+                    .toList();
+            sb.append("🎈 待认领首 A 气球（").append(pendingFirstBlood.size()).append("）：")
+                    .append(String.join("、", fbTags)).append('\n');
+        }
+        sb.append("🏃 当前配送中：").append(claimedCount).append(" 单\n");
+        sb.append("👉 领糖发「领」或「领 房号」，送完发「完」全核销；首 A 发「接 编号」");
+        return sb.toString();
+    }
+
+    public String formatBacklogRemindMessage(Map<String, List<LiveTrackerTask>> pendingByRoom,
+                                             Map<String, Long> oldestMinutesByRoom) {
+        int total = pendingByRoom.values().stream().mapToInt(List::size).sum();
+        String sampleRoom = pendingByRoom.keySet().stream().findFirst().orElse("242");
+        StringBuilder sb = new StringBuilder();
+        sb.append("🔔【棒棒糖待发提醒】当前共有 ").append(total).append(" 单待领：\n");
+        for (Map.Entry<String, List<LiveTrackerTask>> e : pendingByRoom.entrySet()) {
+            long waitMin = oldestMinutesByRoom.getOrDefault(e.getKey(), 0L);
+            sb.append("• ").append(e.getKey()).append("：").append(e.getValue().size()).append(" 单");
+            if (waitMin > 0) {
+                sb.append("（最早已等 ").append(waitMin).append(" 分钟）");
+            }
+            sb.append('\n');
+        }
+        sb.append("👉 有空请发「领」（自动派最急机房）或「领 ").append(sampleRoom).append("」领取一批\n");
+        sb.append("🏷️ 状态小图标：👌=配送中 · ✅=已送达");
+        return sb.toString();
+    }
+
+    public String formatOverdueRemindMessage(String volunteerName, List<LiveTrackerTask> overdueTasks, int minutesThreshold) {
+        List<String> tags = overdueTasks.stream()
+                .map(t -> "#" + t.getSeqNo() + "(" + buildLocationDisplay(t) + ")")
+                .toList();
+        return "⏰【配送进度确认】" + volunteerName + " 手头有 " + overdueTasks.size()
+                + " 单已认领超过 " + minutesThreshold + " 分钟：" + String.join("、", tags) + "\n"
+                + "👉 如已送达请发「完」核销；如暂无法配送请发「退」释放给其他同学";
     }
 
     public String formatCancelMessage(LiveTrackerTask task, String reason) {
@@ -367,6 +490,43 @@ public class LiveTrackerBotService {
         }
     }
 
+    /**
+     * 调用 NapCat / OneBot v11 扩展接口 {@code /set_msg_emoji_like} 给指定群消息贴上或撤除表情表态小图标。
+     * 优雅降级：任何异常或非 0 retcode 均仅记 debug/warn 日志，不阻塞业务状态流转。
+     */
+    public boolean setMessageEmojiLike(Map<String, Object> cfg, String messageId, String emojiId, boolean set) {
+        if (cfg == null || !boolVal(cfg.get("onebot_enabled"), false)) return false;
+        if (!boolVal(cfg.get("emoji_react_enabled"), true)) return false;
+        if (messageId == null || messageId.isBlank() || emojiId == null || emojiId.isBlank()) return false;
+
+        String baseUrl = strOrEmpty(cfg.get("onebot_http_url")).trim().replaceAll("/+$", "");
+        String token = strOrEmpty(cfg.get("onebot_access_token")).trim();
+        if (baseUrl.isEmpty()) return false;
+
+        try {
+            long msgId = Long.parseLong(messageId.trim());
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("message_id", msgId);
+            payload.put("emoji_id", emojiId.trim());
+            payload.put("set", set);
+            Map<String, Object> resp = callOneBotApi(baseUrl, token, "/set_msg_emoji_like", payload);
+            Object retcode = resp.get("retcode");
+            if (retcode instanceof Number n && n.intValue() != 0) {
+                log.debug("set_msg_emoji_like 非零返回 (msg={}, emoji={}, set={}): retcode={}, msg={}",
+                        msgId, emojiId, set, n.intValue(), resp.get("message"));
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            log.debug("set_msg_emoji_like 调用忽略 (msg={}, emoji={}, set={}): {}",
+                    messageId, emojiId, set, e.getMessage());
+            return false;
+        }
+    }
+
     public PushOutcome sendWebhookMessage(Long sessionId,
                                           Map<String, Object> cfg,
                                           LiveTrackerTask task,
@@ -506,36 +666,108 @@ public class LiveTrackerBotService {
         String cleanText = textBuf.toString().trim().replaceAll("\\s+", " ");
         if (cleanText.isEmpty()) return null;
 
-        // 1. 优先匹配显式带任务编号的指令（无论是否带引用）
+        // 1. 优先匹配显式带任务编号的单条指令（无论是否带引用）
         Integer seq = matchNumber(CMD_CLAIM_PREFIX, cleanText);
         if (seq == null) seq = matchNumber(CMD_CLAIM_SUFFIX, cleanText);
         if (seq != null) {
-            return new ParsedCommand("claim", seq, replyMsgId, groupId, senderName, senderQq, cleanText);
+            return new ParsedCommand("claim", seq, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
         }
         seq = matchNumber(CMD_DELIVER_PREFIX, cleanText);
         if (seq == null) seq = matchNumber(CMD_DELIVER_SUFFIX, cleanText);
         if (seq != null) {
-            return new ParsedCommand("deliver", seq, replyMsgId, groupId, senderName, senderQq, cleanText);
+            return new ParsedCommand("deliver", seq, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
         }
         seq = matchNumber(CMD_UNCLAIM_PREFIX, cleanText);
         if (seq == null) seq = matchNumber(CMD_UNCLAIM_SUFFIX, cleanText);
         if (seq != null) {
-            return new ParsedCommand("unclaim", seq, replyMsgId, groupId, senderName, senderQq, cleanText);
+            return new ParsedCommand("unclaim", seq, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
         }
 
-        // 2. 若为引用回复机器人消息，支持无编号短语「接」「已送」「退回」
+        // 2. 若为引用回复机器人消息，支持无编号短语「接」「完/已送」「退回」
         if (replyMsgId != null && !replyMsgId.isBlank()) {
             if (REPLY_CLAIM.matcher(cleanText).matches()) {
-                return new ParsedCommand("claim", null, replyMsgId, groupId, senderName, senderQq, cleanText);
+                return new ParsedCommand("claim", null, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
             }
             if (REPLY_DELIVER.matcher(cleanText).matches()) {
-                return new ParsedCommand("deliver", null, replyMsgId, groupId, senderName, senderQq, cleanText);
+                return new ParsedCommand("deliver", null, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
             }
             if (REPLY_UNCLAIM.matcher(cleanText).matches()) {
-                return new ParsedCommand("unclaim", null, replyMsgId, groupId, senderName, senderQq, cleanText);
+                return new ParsedCommand("unclaim", null, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
             }
         }
+
+        // 3. 按需批量拉取领单指令：领 / 领242 / 领 242 / 领5 / 领 242 5
+        ParsedCommand pullCmd = tryParsePullCommand(cleanText, replyMsgId, groupId, senderName, senderQq);
+        if (pullCmd != null) {
+            return pullCmd;
+        }
+
+        // 4. 无引用无编号的全局快捷指令：完（名下全核销）、退（名下全退回）、待发（查队列）
+        if (CMD_DELIVER_ALL.matcher(cleanText).matches()) {
+            return new ParsedCommand("deliver_all", null, null, null, null, groupId, senderName, senderQq, cleanText);
+        }
+        if (CMD_UNCLAIM_ALL.matcher(cleanText).matches()) {
+            return new ParsedCommand("unclaim_all", null, null, null, null, groupId, senderName, senderQq, cleanText);
+        }
+        if (CMD_STATUS.matcher(cleanText).matches()) {
+            return new ParsedCommand("status", null, null, null, null, groupId, senderName, senderQq, cleanText);
+        }
         return null;
+    }
+
+    private ParsedCommand tryParsePullCommand(String cleanText,
+                                              String replyMsgId,
+                                              String groupId,
+                                              String senderName,
+                                              String senderQq) {
+        if (CMD_PULL_BARE.matcher(cleanText).matches()) {
+            return new ParsedCommand("pull", null, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
+        }
+        Matcher m = CMD_PULL_COMPACT.matcher(cleanText);
+        boolean matched = m.matches();
+        if (!matched) {
+            m = CMD_PULL_SPACED.matcher(cleanText);
+            matched = m.matches();
+        }
+        if (!matched) {
+            return null;
+        }
+        String arg1 = m.group(1) == null ? "" : m.group(1).trim();
+        String arg2 = m.group(2) == null ? "" : m.group(2).trim();
+        String roomFilter = null;
+        Integer count = null;
+
+        if (!arg2.isEmpty()) {
+            roomFilter = normalizeRoomArg(arg1);
+            count = parsePositiveInt(arg2);
+        } else if (!arg1.isEmpty()) {
+            Integer num = parsePositiveInt(arg1);
+            if (num != null && num >= 1 && num <= 10) {
+                count = num;
+            } else {
+                roomFilter = normalizeRoomArg(arg1);
+            }
+        }
+        if (count != null) {
+            count = Math.max(1, Math.min(6, count));
+        }
+        return new ParsedCommand("pull", null, replyMsgId, roomFilter, count, groupId, senderName, senderQq, cleanText);
+    }
+
+    private static String normalizeRoomArg(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim().replaceAll("^(?:机房|房间|房)", "").replaceAll("(?:机房|房间|房)$", "").trim();
+        return s.isEmpty() ? raw.trim() : s;
+    }
+
+    private static Integer parsePositiveInt(String s) {
+        if (s == null || !s.matches("^\\d+$")) return null;
+        try {
+            int n = Integer.parseInt(s);
+            return n > 0 ? n : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private static Integer matchNumber(Pattern p, String text) {

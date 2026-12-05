@@ -61,6 +61,7 @@ public class LiveTrackerScheduler {
             }
             try {
                 trackerService.syncSession(s.getId(), true);
+                trackerService.checkReminders(s.getId());
             } catch (Throwable t) {
                 log.debug("实时追踪会话 {} 自动轮询异常（已静默忽略）: {}", s.getId(), t.getMessage());
             } finally {

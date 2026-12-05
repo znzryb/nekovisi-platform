@@ -43,6 +43,17 @@ const draftBot = ref<LiveTrackerBotConfig>({
   replay_send_mode: 'silent',
   replay_throttle_ms: 1500,
   reply_ack_enabled: true,
+  pull_batch_size: 4,
+  pull_max_per_volunteer: 8,
+  emoji_react_enabled: true,
+  emoji_claimed_id: '124',
+  emoji_delivered_id: '9989',
+  backlog_remind_enabled: true,
+  backlog_remind_minutes: 3,
+  backlog_remind_count: 5,
+  backlog_remind_cooldown_sec: 120,
+  overdue_remind_enabled: true,
+  overdue_remind_minutes: 10,
   webhook_enabled: false,
   webhook_type: 'wecom',
   webhook_url: '',
@@ -75,6 +86,17 @@ function initDraft() {
     replay_send_mode: 'silent',
     replay_throttle_ms: 1500,
     reply_ack_enabled: true,
+    pull_batch_size: 4,
+    pull_max_per_volunteer: 8,
+    emoji_react_enabled: true,
+    emoji_claimed_id: '124',
+    emoji_delivered_id: '9989',
+    backlog_remind_enabled: true,
+    backlog_remind_minutes: 3,
+    backlog_remind_count: 5,
+    backlog_remind_cooldown_sec: 120,
+    overdue_remind_enabled: true,
+    overdue_remind_minutes: 10,
     webhook_enabled: false,
     webhook_type: 'wecom',
     webhook_url: '',
@@ -281,7 +303,7 @@ async function handleTestSend() {
                     </label>
                     <label class="flex cursor-pointer items-center gap-1.5">
                       <input v-model="rule.notify_enabled" type="checkbox" class="size-3.5 accent-primary" />
-                      <span>触发机器人推送</span>
+                      <span>自动秒推到群（关则走「领」排队）</span>
                     </label>
                   </div>
                 </div>
@@ -452,6 +474,90 @@ async function handleTestSend() {
                       <Input v-model="draftBot.onebot_webhook_secret" placeholder="点击右侧随机生成" class="h-8 font-mono text-xs" />
                       <Button variant="outline" size="sm" class="h-8 shrink-0 text-xs" @click="generateSecret">生成</Button>
                     </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 按需领单（Pull）、表态状态图标与防积压提醒 -->
+              <div class="space-y-3 rounded-md border bg-muted/20 p-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-xs font-semibold">防刷屏按需领单（「领」/「完」/「待发」）与状态表态</span>
+                  <label class="flex cursor-pointer items-center gap-1.5 text-xs">
+                    <input v-model="draftBot.emoji_react_enabled" type="checkbox" class="size-3.5 accent-primary" />
+                    <span>自动给原消息贴 👌(配送中) / ✅(已送达) 表态图标</span>
+                  </label>
+                </div>
+                <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-muted-foreground">单次「领」默认单数</label>
+                    <Input
+                      :model-value="String(draftBot.pull_batch_size ?? 4)"
+                      type="number"
+                      min="1"
+                      max="6"
+                      class="h-8 text-xs"
+                      @update:model-value="(v) => (draftBot.pull_batch_size = Math.max(1, Math.min(6, parseInt(String(v), 10) || 4)))"
+                    />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-muted-foreground">单人同时在途上限</label>
+                    <Input
+                      :model-value="String(draftBot.pull_max_per_volunteer ?? 8)"
+                      type="number"
+                      min="1"
+                      max="20"
+                      class="h-8 text-xs"
+                      @update:model-value="(v) => (draftBot.pull_max_per_volunteer = Math.max(1, Math.min(20, parseInt(String(v), 10) || 8)))"
+                    />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-muted-foreground">配送中表态 ID</label>
+                    <Input v-model="draftBot.emoji_claimed_id" placeholder="124" class="h-8 font-mono text-xs" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-muted-foreground">已送达表态 ID</label>
+                    <Input v-model="draftBot.emoji_delivered_id" placeholder="9989" class="h-8 font-mono text-xs" />
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div class="flex flex-wrap items-center gap-2 text-xs">
+                    <label class="flex cursor-pointer items-center gap-1.5">
+                      <input v-model="draftBot.backlog_remind_enabled" type="checkbox" class="size-3.5 accent-primary" />
+                      <span>积压轻提醒：等待 ≥</span>
+                    </label>
+                    <Input
+                      :model-value="String(draftBot.backlog_remind_minutes ?? 3)"
+                      type="number"
+                      min="1"
+                      max="60"
+                      class="h-7 w-14 text-xs"
+                      @update:model-value="(v) => (draftBot.backlog_remind_minutes = Math.max(1, parseInt(String(v), 10) || 3))"
+                    />
+                    <span class="text-muted-foreground">分钟或 ≥</span>
+                    <Input
+                      :model-value="String(draftBot.backlog_remind_count ?? 5)"
+                      type="number"
+                      min="1"
+                      max="50"
+                      class="h-7 w-14 text-xs"
+                      @update:model-value="(v) => (draftBot.backlog_remind_count = Math.max(1, parseInt(String(v), 10) || 5))"
+                    />
+                    <span class="text-muted-foreground">单</span>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2 text-xs">
+                    <label class="flex cursor-pointer items-center gap-1.5">
+                      <input v-model="draftBot.overdue_remind_enabled" type="checkbox" class="size-3.5 accent-primary" />
+                      <span>在途超时提醒：认领 ≥</span>
+                    </label>
+                    <Input
+                      :model-value="String(draftBot.overdue_remind_minutes ?? 10)"
+                      type="number"
+                      min="2"
+                      max="120"
+                      class="h-7 w-14 text-xs"
+                      @update:model-value="(v) => (draftBot.overdue_remind_minutes = Math.max(2, parseInt(String(v), 10) || 10))"
+                    />
+                    <span class="text-muted-foreground">分钟未核销</span>
                   </div>
                 </div>
               </div>

@@ -36,6 +36,17 @@ export interface LiveTrackerBotConfig {
   replay_send_mode: 'silent' | 'test_group_throttled'
   replay_throttle_ms: number
   reply_ack_enabled: boolean
+  pull_batch_size?: number
+  pull_max_per_volunteer?: number
+  emoji_react_enabled?: boolean
+  emoji_claimed_id?: string
+  emoji_delivered_id?: string
+  backlog_remind_enabled?: boolean
+  backlog_remind_minutes?: number
+  backlog_remind_count?: number
+  backlog_remind_cooldown_sec?: number
+  overdue_remind_enabled?: boolean
+  overdue_remind_minutes?: number
   webhook_enabled: boolean
   webhook_type: 'wecom' | 'dingtalk' | 'feishu' | 'generic'
   webhook_url: string
@@ -191,7 +202,15 @@ export interface LiveTrackerPushLog {
   task_id: number | null
   task_seq_no: number | null
   channel: 'onebot' | 'webhook' | 'simulated'
-  event_type: 'new_task' | 'rejudge_cancel' | 'reply_ack' | 'test'
+  event_type:
+    | 'new_task'
+    | 'rejudge_cancel'
+    | 'reply_ack'
+    | 'test'
+    | 'pull_batch'
+    | 'backlog_remind'
+    | 'overdue_remind'
+    | 'status_query'
   target: string | null
   message: string
   status: 'sent' | 'simulated' | 'failed'
