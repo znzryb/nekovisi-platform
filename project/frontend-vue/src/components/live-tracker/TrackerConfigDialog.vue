@@ -301,10 +301,17 @@ async function handleTestSend() {
                       <input v-model="rule.include_starred" type="checkbox" class="size-3.5 accent-primary" />
                       <span>包含打星队</span>
                     </label>
-                    <label class="flex cursor-pointer items-center gap-1.5">
+                    <label v-if="rule.type === 'first_blood'" class="flex cursor-pointer items-center gap-1.5">
                       <input v-model="rule.notify_enabled" type="checkbox" class="size-3.5 accent-primary" />
-                      <span>自动秒推到群（关则走「领」排队）</span>
+                      <span>自动秒推到群</span>
                     </label>
+                    <span
+                      v-else
+                      class="rounded bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+                      title="棒棒糖等常规物资永不逐条推群，统一走群内「领」单排队与积压轻提醒"
+                    >
+                      静默排队 · 走「领」单（不刷群）
+                    </span>
                   </div>
                 </div>
 
@@ -481,7 +488,7 @@ async function handleTestSend() {
               <!-- 按需领单（Pull）、表态状态图标与防积压提醒 -->
               <div class="space-y-3 rounded-md border bg-muted/20 p-3">
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                  <span class="text-xs font-semibold">防刷屏按需领单（「领」/「完」/「待发」）与状态表态</span>
+                  <span class="text-xs font-semibold">防刷屏按需领单（「领」/「已送」/「待发」）与状态表态</span>
                   <label class="flex cursor-pointer items-center gap-1.5 text-xs">
                     <input v-model="draftBot.emoji_react_enabled" type="checkbox" class="size-3.5 accent-primary" />
                     <span>自动给原消息贴 👌(配送中) / ✅(已送达) 表态图标</span>

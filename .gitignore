@@ -67,6 +67,8 @@ project/data/[0-9]*/
 project/data/rollcall-slots/
 # 实时追踪与历史回放数据集缓存（运行时产物）
 project/data/live-tracker/
+# 从 project/backend 运行 mvn test 时产生的本地测试数据目录
+project/backend/data/
 # ICPC Resolver 安装包（53MB，从 icpctools 官方 release 下载）
 project/data/tools/
 

@@ -187,6 +187,16 @@ export function pushReplaySample(
   )
 }
 
+export function advanceReplayTimeline(sessionId: number, cursorSec: number) {
+  return request<{ ok: boolean; skipped?: boolean; created?: number; cancelled?: number; data_revision?: number }>(
+    `/api/live-tracker/sessions/${sessionId}/replay-advance`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ cursor_sec: Math.max(0, Math.floor(cursorSec)) }),
+    },
+  )
+}
+
 export interface SeatMapImportResult {
   ok: boolean
   imported_rows: number

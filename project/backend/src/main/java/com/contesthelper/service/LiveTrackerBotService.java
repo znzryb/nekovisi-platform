@@ -201,8 +201,8 @@ public class LiveTrackerBotService {
         sb.append("位置：").append(loc).append('\n');
         sb.append("选手：").append(teamLine).append('\n');
         sb.append("时间：").append(formatRelTime(task.getTriggerTimeSec())).append('\n');
-        sb.append("👉 回复「接 ").append(task.getSeqNo()).append("」认领，「完 ").append(task.getSeqNo())
-                .append("」核销（或直接引用本条回复「接」「完」）\n");
+        sb.append("👉 群内回复「接 ").append(task.getSeqNo()).append("」认领，「已送 ").append(task.getSeqNo())
+                .append("」核销（或直接引用本条回复「接」「已送」）\n");
         sb.append("🏷️ 下方小图标：空白=待认领 · 👌=配送中 · ✅=已送达");
         return sb.toString();
     }
@@ -230,9 +230,9 @@ public class LiveTrackerBotService {
         if (previousClaimedCount > 0) {
             sb.append("⚠️ 提示：加上之前未核销的 ").append(previousClaimedCount)
                     .append(" 单，你手头当前共有 ").append(totalNow)
-                    .append(" 单在途；发送「完」将一次性全部核销！\n");
+                    .append(" 单在途；回复「已送」将一次性全部核销！\n");
         }
-        sb.append("👉 全部送完回复「完」一键核销（也可「完 编号」单核销、「退 编号」单退回）\n");
+        sb.append("👉 全部送完回复「已送」一键核销（也可「已送 编号」单核销、「退 编号」单退回）\n");
         sb.append("🏷️ 下方小图标：👌=配送中 · ✅=已送达");
         return sb.toString();
     }
@@ -284,7 +284,7 @@ public class LiveTrackerBotService {
                     .append(String.join("、", fbTags)).append('\n');
         }
         sb.append("🏃 当前配送中：").append(claimedCount).append(" 单\n");
-        sb.append("👉 领糖发「领」或「领 房号」，送完发「完」全核销；首 A 发「接 编号」");
+        sb.append("👉 领糖发「领」或「领 房号」，送完发「已送」全核销；首 A 发「接 编号」");
         return sb.toString();
     }
 
@@ -313,7 +313,7 @@ public class LiveTrackerBotService {
                 .toList();
         return "⏰【配送进度确认】" + volunteerName + " 手头有 " + overdueTasks.size()
                 + " 单已认领超过 " + minutesThreshold + " 分钟：" + String.join("、", tags) + "\n"
-                + "👉 如已送达请发「完」核销；如暂无法配送请发「退」释放给其他同学";
+                + "👉 如已送达请发「已送」核销；如暂无法配送请发「退」释放给其他同学";
     }
 
     public String formatCancelMessage(LiveTrackerTask task, String reason) {
@@ -346,14 +346,12 @@ public class LiveTrackerBotService {
 
     // ==================== 路由与发送 ====================
 
-    /** 根据任务机房/位置解析目标 QQ 群号（优先匹配分群路由，否则回退默认群或测试群）。 */
+    /** 根据任务机房/位置解析目标 QQ 群号（测试/回放模式严格只走 test_group_id，严禁回退正式群）。 */
     @SuppressWarnings("unchecked")
     public String resolveTargetGroupId(Map<String, Object> botConfig, String roomName, String locationText, boolean useTestGroup) {
         if (botConfig == null) return "";
         if (useTestGroup) {
-            String testGroup = strOrEmpty(botConfig.get("test_group_id")).trim();
-            if (!testGroup.isEmpty()) return testGroup;
-            return strOrEmpty(botConfig.get("default_group_id")).trim();
+            return strOrEmpty(botConfig.get("test_group_id")).trim();
         }
         String candidate = ((roomName == null ? "" : roomName) + " " + (locationText == null ? "" : locationText)).trim();
         if (!candidate.isEmpty() && botConfig.get("room_group_routes") instanceof List<?> routes) {
@@ -405,9 +403,12 @@ public class LiveTrackerBotService {
             if (!groupId.isEmpty()) {
                 primary = sendOneBotGroupMessage(session.getId(), cfg, task, eventType, groupId, message);
             } else {
+                String errMsg = useTestGroup
+                        ? "未配置测试发送群，为防止误发正式志愿者群已拦截"
+                        : "未配置默认群号或分群路由";
                 saveLog(session.getId(), task, "onebot", eventType, "未配置群号", message,
-                        "failed", "未配置默认群号或测试群号", null);
-                primary = new PushOutcome(false, "onebot", "", null, "未配置默认群号或测试群号");
+                        "failed", errMsg, null);
+                primary = new PushOutcome(false, "onebot", "", null, errMsg);
             }
         }
 
@@ -512,7 +513,7 @@ public class LiveTrackerBotService {
             Map<String, Object> resp = callOneBotApi(baseUrl, token, "/set_msg_emoji_like", payload);
             Object retcode = resp.get("retcode");
             if (retcode instanceof Number n && n.intValue() != 0) {
-                log.debug("set_msg_emoji_like 非零返回 (msg={}, emoji={}, set={}): retcode={}, msg={}",
+                log.warn("set_msg_emoji_like 非零返回 (msg={}, emoji={}, set={}): retcode={}, msg={}",
                         msgId, emojiId, set, n.intValue(), resp.get("message"));
                 return false;
             }
@@ -521,7 +522,7 @@ public class LiveTrackerBotService {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            log.debug("set_msg_emoji_like 调用忽略 (msg={}, emoji={}, set={}): {}",
+            log.warn("set_msg_emoji_like 调用失败 (msg={}, emoji={}, set={}): {}",
                     messageId, emojiId, set, e.getMessage());
             return false;
         }

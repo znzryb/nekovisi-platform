@@ -32,6 +32,7 @@ import {
 import { toast } from 'vue-sonner'
 
 import {
+  advanceReplayTimeline,
   applyTrackerTaskAction,
   deleteTrackerSession,
   emergencyStopTracker,
@@ -297,10 +298,20 @@ async function loadSessions(selectId?: number) {
   }
 }
 
+let loadStateToken = 0
+let replayAdvanceInFlight = false
+let pendingReplayAdvance: { sessionId: number; cursorSec: number } | null = null
+
+function clearPendingReplayAdvance() {
+  pendingReplayAdvance = null
+}
+
 async function loadState(id: number, silent = false) {
+  const token = ++loadStateToken
   if (!silent) loadingState.value = true
   try {
     const res = await getTrackerSessionState(id)
+    if (token !== loadStateToken || activeSessionId.value !== id) return
     const isInitialForSession = activeSession.value?.id !== res.session.id
     activeSession.value = res.session
     dataset.value = res.dataset
@@ -361,6 +372,8 @@ async function loadBotStatus(id: number) {
 }
 
 watch(activeSessionId, (id) => {
+  loadStateToken++
+  clearPendingReplayAdvance()
   if (id != null) {
     void loadState(id)
     void loadBotStatus(id)
@@ -384,6 +397,7 @@ async function handleQuickSelectGroup(groupId: string) {
         [field]: groupId,
       },
     })
+    loadStateToken++
     activeSession.value = updated
     const grpName = botStatus.value?.groups.find((g) => g.group_id === groupId)?.group_name || groupId
     toast.success(`已将${isReplayMode.value ? '测试演练群' : '正式通知群'}切换为「${grpName}」`)
@@ -473,8 +487,10 @@ async function toggleAutoRefresh() {
 async function handleEmergencyStop() {
   if (!activeSession.value) return
   emergencyBusy.value = true
+  clearPendingReplayAdvance()
   try {
     const updated = await emergencyStopTracker(activeSession.value.id)
+    loadStateToken++
     activeSession.value = updated
     stopPlayback()
     toast.error('🛑 已触发紧急急停：自动拉取与 QQ 群自动推送已立即熔断！')
@@ -490,6 +506,7 @@ async function handleResumeFromEmergencyStop() {
   emergencyBusy.value = true
   try {
     const updated = await resumeTracker(activeSession.value.id, !isReplayMode.value)
+    loadStateToken++
     activeSession.value = updated
     toast.success('✅ 已解除急停并恢复正常运行')
   } catch (err) {
@@ -508,11 +525,13 @@ async function switchMode(nextMode: 'live' | 'replay') {
     if (!ok) return
   }
   stopPlayback()
+  clearPendingReplayAdvance()
   try {
     const updated = await updateTrackerSession(activeSession.value.id, {
       mode: nextMode,
       ...(nextMode === 'live' ? { auto_refresh_enabled: !isEmergencyStopped.value } : {}),
     })
+    loadStateToken++
     activeSession.value = updated
     if (nextMode === 'replay') {
       cursorSec.value = 0
@@ -567,15 +586,24 @@ function jumpToNextEvent() {
 
 function resetTimeline() {
   stopPlayback()
+  clearPendingReplayAdvance()
   cursorSec.value = 0
   seenReplayKeys.clear()
 }
 
 async function toggleReplaySendMode() {
   if (!activeSession.value) return
+  const nextEnabled = !isReplaySendEnabled.value
+  if (nextEnabled) {
+    const testGroup = (activeSession.value.bot_config?.test_group_id ?? '').trim()
+    if (activeSession.value.bot_config?.onebot_enabled && !testGroup) {
+      toast.error('请先在上方选择「测试发送群」，防止演练消息误发到正式志愿者群')
+      return
+    }
+  }
   replayToggleBusy.value = true
+  if (!nextEnabled) clearPendingReplayAdvance()
   try {
-    const nextEnabled = !isReplaySendEnabled.value
     const nextMode = nextEnabled ? 'test_group_throttled' : 'silent'
     const updated = await updateTrackerSession(activeSession.value.id, {
       bot_config: {
@@ -583,9 +611,14 @@ async function toggleReplaySendMode() {
         replay_send_mode: nextMode,
       },
     })
+    loadStateToken++
     activeSession.value = updated
     if (nextEnabled) {
-      toast.success('已开启回放消息发送：首 A 自动推测试群，棒棒糖自动入库供测试群发「领」演练')
+      toast.success('已开启回放消息发送：复用实时引擎（首 A 推测试群，棒棒糖入库供发「领」演练）')
+      // 若当前时间轴已经往前走过，开启开关后立即同步一次当前游标
+      if (cursorSec.value > 0 && !isEmergencyStopped.value) {
+        enqueueReplayAdvance(activeSession.value.id, cursorSec.value)
+      }
     } else {
       toast.info('已关闭回放消息发送（静音演练，绝不向 QQ 群发消息）')
     }
@@ -596,68 +629,52 @@ async function toggleReplaySendMode() {
   }
 }
 
-function shouldRulePushToGroup(task: LiveTrackerTask): boolean {
-  const rules = activeSession.value?.rules_config ?? []
-  const matched = rules.find((r) => r.id === task.rule_id || r.type === task.rule_type)
-  if (matched) return Boolean(matched.notify_enabled)
-  return task.rule_type === 'first_blood'
+function enqueueReplayAdvance(sessionId: number, targetCursorSec: number) {
+  pendingReplayAdvance = { sessionId, cursorSec: targetCursorSec }
+  if (replayAdvanceInFlight) return
+  void drainReplayAdvanceQueue()
 }
 
-let replayFlushPromise: Promise<void> = Promise.resolve()
-
-function enqueueReplayDispatch(sessionId: number, newlyTriggered: LiveTrackerTask[]) {
-  replayFlushPromise = replayFlushPromise
-    .then(async () => {
-      let touched = false
-      for (const item of newlyTriggered) {
-        if (!activeSession.value || activeSession.value.id !== sessionId) break
-        if (!isReplaySendEnabled.value || isEmergencyStopped.value) break
-        if (persistedByDedupeKey.value.has(item.dedupe_key)) continue
-        const pushToGroup = shouldRulePushToGroup(item)
-        const res = await pushReplaySample(sessionId, {
-          real_send: true,
-          push_to_group: pushToGroup,
-          seq_no: item.seq_no,
-          dedupe_key: item.dedupe_key,
-          rule_id: item.rule_id,
-          rule_type: item.rule_type,
-          title: item.title,
-          item_label: item.item_label,
-          problem_id: item.problem_id,
-          problem_label: item.problem_label,
-          problem_color: item.problem_color,
-          milestone_count: item.milestone_count,
-          team_id: item.team_id,
-          team_name: item.team_name,
-          team_org: item.team_org,
-          team_group: item.team_group,
-          team_starred: item.team_starred,
-          room_id: item.room_id,
-          room_name: item.room_name,
-          seat_id: item.seat_id,
-          seat_no: item.seat_no,
-          seat_x: item.seat_x,
-          seat_y: item.seat_y,
-          location_text: item.location_text,
-          trigger_time_sec: item.trigger_time_sec,
-        })
-        if (res.ok) touched = true
+async function drainReplayAdvanceQueue() {
+  if (replayAdvanceInFlight) return
+  replayAdvanceInFlight = true
+  try {
+    while (pendingReplayAdvance) {
+      const next = pendingReplayAdvance
+      pendingReplayAdvance = null
+      if (!activeSession.value || activeSession.value.id !== next.sessionId) continue
+      if (!isReplayMode.value || !isReplaySendEnabled.value || isEmergencyStopped.value) continue
+      // 使用当前最新游标，防止倒拖时间轴后仍发送过期未来游标
+      const effectiveCursor = Math.min(next.cursorSec, cursorSec.value)
+      if (effectiveCursor <= 0 && cursorSec.value <= 0) continue
+      try {
+        const res = await advanceReplayTimeline(next.sessionId, effectiveCursor)
+        if (!res.ok && res.skipped) {
+          toast.error('回放推送已拦截：请先选择「测试发送群」或检查急停状态')
+          clearPendingReplayAdvance()
+          break
+        }
+        if (res.ok && !res.skipped && activeSession.value?.id === next.sessionId) {
+          await loadState(next.sessionId, true)
+        }
+      } catch (err) {
+        toast.error(`回放推进同步失败：${(err as Error).message}`)
       }
-      if (touched && activeSession.value?.id === sessionId) {
-        await loadState(sessionId, true)
-      }
-    })
-    .catch(() => {})
+    }
+  } finally {
+    replayAdvanceInFlight = false
+  }
 }
 
-// 监听回放模式的新增触发事件：播放区分音效 + 若开启了回放发送则按规则分级落库/推测试群
+// 监听回放模式的新增触发事件：播放区分音效 + 若开启了回放发送则直接调用后端统一对账/提醒引擎
 watch(
   () => timelineSnapshot.value?.tasks.length ?? 0,
   () => {
     if (!isReplayMode.value || !activeSession.value || !timelineSnapshot.value) return
     const currentTasks = timelineSnapshot.value.tasks
     if (currentTasks.length < seenReplayKeys.size) {
-      // 用户往回拖了时间轴，重建已见集合
+      // 用户往回拖了时间轴，丢弃待发旧游标并重建已见集合
+      clearPendingReplayAdvance()
       seenReplayKeys.clear()
       for (const t of currentTasks) seenReplayKeys.add(t.dedupe_key)
       return
@@ -676,9 +693,9 @@ watch(
       else playMilestoneSound()
     }
 
-    // 回放模式下开启消息发送时：首 A 自动推测试群，棒棒糖静默入库排队供测试群「领」演练
+    // 回放模式开启消息发送时：与实时模式 100% 走同一套后端 reconcileTasks + checkReminders（仅目标发测试群）
     if (isReplaySendEnabled.value && !isEmergencyStopped.value) {
-      enqueueReplayDispatch(activeSession.value.id, newlyTriggered)
+      enqueueReplayAdvance(activeSession.value.id, cursorSec.value)
     }
   },
 )
@@ -1509,7 +1526,7 @@ function onSessionCreated(s: LiveTrackerSession) {
               <span class="text-sm font-semibold">模拟 QQ 群志愿者回复指令</span>
             </div>
             <p class="text-xs text-muted-foreground">
-              无需先开 QQ，可直接模拟志愿者在群里发送「领」「领 242」「完」「待发」「接 1」「完 1」「退 1」，测试同机房批量领单、全量核销清单与防撞单回执（仅实时模式下存在持久化任务）。
+              无需先开 QQ，可直接模拟志愿者在群里发送「领」「领 242」「已送」「待发」「接 1」「已送 1」「退 1」，测试同机房批量领单、全量核销清单与防撞单回执（实时模式或开启回放发送后存在持久化任务）。
             </p>
             <div class="space-y-2">
               <div class="grid grid-cols-2 gap-2">
@@ -1524,11 +1541,11 @@ function onSessionCreated(s: LiveTrackerSession) {
               </div>
               <div class="space-y-1">
                 <label class="text-[11px] text-muted-foreground">群消息内容</label>
-                <Input v-model="simMessage" placeholder="例如：领 / 领 242 / 完 / 待发 / 接 1 / 退 1" class="h-8 text-xs" @keyup.enter="handleSimulateReply" />
+                <Input v-model="simMessage" placeholder="例如：领 / 领 242 / 已送 / 待发 / 接 1 / 退 1" class="h-8 text-xs" @keyup.enter="handleSimulateReply" />
               </div>
               <div class="flex flex-wrap gap-1.5">
                 <button
-                  v-for="preset in ['领', '领 242', '完', '待发', '接 1', '退 1']"
+                  v-for="preset in ['领', '领 242', '已送', '待发', '接 1', '退 1']"
                   :key="preset"
                   type="button"
                   class="rounded border px-2 py-0.5 text-[11px] hover:bg-accent"

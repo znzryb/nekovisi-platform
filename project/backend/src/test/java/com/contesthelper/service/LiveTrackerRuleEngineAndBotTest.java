@@ -1,11 +1,15 @@
 package com.contesthelper.service;
 
+import com.contesthelper.model.LiveTrackerSession;
+import com.contesthelper.model.LiveTrackerTask;
+import com.contesthelper.repository.LiveTrackerSessionRepository;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class LiveTrackerRuleEngineAndBotTest {
 
@@ -294,5 +298,175 @@ class LiveTrackerRuleEngineAndBotTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void shouldAutoPushTaskOnlyAllowsFirstBloodWhenNotifyEnabled() {
+        assertTrue(LiveTrackerService.shouldAutoPushTask("first_blood", true));
+        assertFalse(LiveTrackerService.shouldAutoPushTask("first_blood", false));
+        // 硬约束：即使历史遗留会话把 milestone / problem_balloon 的 notify_enabled 设为 true，也绝不自动推群
+        assertFalse(LiveTrackerService.shouldAutoPushTask("milestone", true));
+        assertFalse(LiveTrackerService.shouldAutoPushTask("milestone", false));
+        assertFalse(LiveTrackerService.shouldAutoPushTask("problem_balloon", true));
+        assertFalse(LiveTrackerService.shouldAutoPushTask("problem_balloon", false));
+        assertFalse(LiveTrackerService.shouldAutoPushTask(null, true));
+        assertFalse(LiveTrackerService.shouldAutoPushTask("", true));
+    }
+
+    @Test
+    void formattedMessagesUseYiSongConsistentlyWithoutLegacyWanPrompts() {
+        LiveTrackerBotService bot = new LiveTrackerBotService(null, new com.fasterxml.jackson.databind.ObjectMapper());
+
+        LiveTrackerTask fbTask = LiveTrackerTask.builder()
+                .seqNo(7)
+                .ruleType("first_blood")
+                .title("首 A 气球 · A 题")
+                .itemLabel("16寸金色字母气球 A")
+                .problemLabel("A")
+                .teamName("正式萌新")
+                .teamOrg("东华大学")
+                .teamGroup("东华本校")
+                .teamStarred(false)
+                .roomName("242")
+                .seatNo(12)
+                .locationText("242 #012")
+                .triggerTimeSec(325)
+                .build();
+
+        LiveTrackerTask msTask = LiveTrackerTask.builder()
+                .seqNo(8)
+                .ruleType("milestone")
+                .title("过题棒棒糖 · 第 3 题（C）")
+                .itemLabel("水果味棒棒糖 ×1")
+                .problemLabel("C")
+                .milestoneCount(3)
+                .teamName("外校选手")
+                .roomName("242")
+                .seatNo(18)
+                .locationText("242 #018")
+                .triggerTimeSec(600)
+                .build();
+
+        String newTaskMsg = bot.formatNewTaskMessage(fbTask);
+        assertTrue(newTaskMsg.contains("「接 7」"), newTaskMsg);
+        assertTrue(newTaskMsg.contains("「已送 7」"), newTaskMsg);
+        assertTrue(newTaskMsg.contains("「接」「已送」"), newTaskMsg);
+        assertFalse(newTaskMsg.contains("「完"), "formatNewTaskMessage 不应再提示「完」: " + newTaskMsg);
+
+        String pullFreshMsg = bot.formatPullBatchMessage("小张", "242", List.of(msTask), 0);
+        assertTrue(pullFreshMsg.contains("「已送」"), pullFreshMsg);
+        assertTrue(pullFreshMsg.contains("「已送 编号」"), pullFreshMsg);
+        assertFalse(pullFreshMsg.contains("「完"), "formatPullBatchMessage(prev=0) 不应再提示「完」: " + pullFreshMsg);
+
+        String pullWithPrevMsg = bot.formatPullBatchMessage("小张", "242", List.of(msTask), 2);
+        assertTrue(pullWithPrevMsg.contains("共有 3 单"), pullWithPrevMsg);
+        assertTrue(pullWithPrevMsg.contains("回复「已送」将一次性全部核销"), pullWithPrevMsg);
+        assertTrue(pullWithPrevMsg.contains("「已送 编号」"), pullWithPrevMsg);
+        assertFalse(pullWithPrevMsg.contains("「完"), "formatPullBatchMessage(prev>0) 不应再提示「完」: " + pullWithPrevMsg);
+
+        Map<String, List<LiveTrackerTask>> pendingByRoom = new LinkedHashMap<>();
+        pendingByRoom.put("242", List.of(msTask));
+        String statusMsg = bot.formatQueueStatusMessage(pendingByRoom, List.of(fbTask), 2);
+        assertTrue(statusMsg.contains("送完发「已送」全核销"), statusMsg);
+        assertFalse(statusMsg.contains("「完"), "formatQueueStatusMessage 不应再提示「完」: " + statusMsg);
+
+        String overdueMsg = bot.formatOverdueRemindMessage("小张", List.of(msTask), 10);
+        assertTrue(overdueMsg.contains("请发「已送」核销"), overdueMsg);
+        assertFalse(overdueMsg.contains("「完"), "formatOverdueRemindMessage 不应再提示「完」: " + overdueMsg);
+    }
+
+    @Test
+    void parseOneBotEventAcceptsBothYiSongAndWanAliases() {
+        LiveTrackerBotService bot = new LiveTrackerBotService(null, new com.fasterxml.jackson.databind.ObjectMapper());
+
+        // 全局全核销：已送 / 已送达 / 完 / 完成
+        for (String text : List.of("已送", "已送达", "完", "完成")) {
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(Map.of(
+                    "post_type", "message", "message_type", "group",
+                    "group_id", 123456L, "user_id", 1111L,
+                    "sender", Map.of("nickname", "甲"), "message", text));
+            assertNotNull(cmd, "应识别全核销指令: " + text);
+            assertEquals("deliver_all", cmd.action(), "指令动作应为 deliver_all: " + text);
+            assertNull(cmd.seqNo());
+        }
+
+        // 带编号单条核销（正装 + #号 + 倒装）：已送 / 完 均须兼容
+        for (String text : List.of("已送 12", "已送 #12", "12 已送", "完 12", "完 #12", "12 完")) {
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(Map.of(
+                    "post_type", "message", "message_type", "group",
+                    "group_id", 123456L, "user_id", 1111L,
+                    "sender", Map.of("nickname", "甲"), "message", text));
+            assertNotNull(cmd, "应识别单条核销指令: " + text);
+            assertEquals("deliver", cmd.action(), "指令动作应为 deliver: " + text);
+            assertEquals(12, cmd.seqNo(), "编号应为 12: " + text);
+        }
+
+        // 引用回复无编号短语：已送 / 完 均须兼容
+        for (String text : List.of("[CQ:reply,id=90001] 已送", "[CQ:reply,id=90001] 完")) {
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(Map.of(
+                    "post_type", "message", "message_type", "group",
+                    "group_id", 123456L, "user_id", 1111L,
+                    "sender", Map.of("nickname", "甲"), "message", text));
+            assertNotNull(cmd, "应识别引用核销指令: " + text);
+            assertEquals("deliver", cmd.action());
+            assertEquals("90001", cmd.replyMessageId());
+            assertNull(cmd.seqNo());
+        }
+    }
+
+    @Test
+    void schedulerTickRunsCheckRemindersOnlyForThrottledReplaySessions() {
+        LiveTrackerSessionRepository mockRepo = mock(LiveTrackerSessionRepository.class);
+        LiveTrackerService mockService = mock(LiveTrackerService.class);
+
+        LiveTrackerSession silentReplay = LiveTrackerSession.builder()
+                .id(101L)
+                .mode("replay")
+                .botConfig(Map.of("replay_send_mode", "silent"))
+                .build();
+        LiveTrackerSession throttledReplay = LiveTrackerSession.builder()
+                .id(102L)
+                .mode("replay")
+                .botConfig(Map.of("replay_send_mode", "test_group_throttled"))
+                .build();
+        LiveTrackerSession nullCfgReplay = LiveTrackerSession.builder()
+                .id(103L)
+                .mode("replay")
+                .botConfig(null)
+                .build();
+
+        when(mockRepo.findByModeAndAutoRefreshEnabledTrue("live")).thenReturn(List.of());
+        when(mockRepo.findByMode("replay")).thenReturn(List.of(silentReplay, throttledReplay, nullCfgReplay));
+
+        LiveTrackerScheduler scheduler = new LiveTrackerScheduler(mockRepo, mockService);
+        scheduler.tick();
+
+        verify(mockService, times(1)).checkReminders(102L);
+        verify(mockService, never()).checkReminders(101L);
+        verify(mockService, never()).checkReminders(103L);
+        verify(mockService, never()).syncSession(anyLong(), anyBoolean());
+    }
+
+    @Test
+    void resolveTargetGroupIdNeverFallsBackToDefaultGroupInTestModeAndSupportsNegativeReplyId() {
+        LiveTrackerBotService bot = new LiveTrackerBotService(null, new com.fasterxml.jackson.databind.ObjectMapper());
+
+        // 空 test_group_id + 非空 default_group_id：useTestGroup=true 严禁回退发往正式群
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        cfg.put("default_group_id", "888888");
+        cfg.put("test_group_id", "");
+        assertEquals("", bot.resolveTargetGroupId(cfg, "242", "242 #001", true));
+        assertEquals("888888", bot.resolveTargetGroupId(cfg, "242", "242 #001", false));
+
+        // 负数 message_id 引用回复（NTQQ/NapCat 有符号 32 位消息 ID）
+        LiveTrackerBotService.ParsedCommand negReply = bot.parseOneBotEvent(Map.of(
+                "post_type", "message", "message_type", "group",
+                "group_id", 123456L, "user_id", 1111L,
+                "sender", Map.of("nickname", "甲"),
+                "message", "[CQ:reply,id=-2147483001] 已送"
+        ));
+        assertNotNull(negReply);
+        assertEquals("deliver", negReply.action());
+        assertEquals("-2147483001", negReply.replyMessageId());
     }
 }

@@ -31,6 +31,7 @@ public class LiveTrackerScheduler {
     private final LiveTrackerSessionRepository sessions;
     private final LiveTrackerService trackerService;
     private final ConcurrentHashMap<Long, AtomicBoolean> inFlight = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, LocalDateTime> lastReplayReminderAt = new ConcurrentHashMap<>();
 
     public LiveTrackerScheduler(LiveTrackerSessionRepository sessions,
                                 LiveTrackerService trackerService) {
@@ -64,6 +65,40 @@ public class LiveTrackerScheduler {
                 trackerService.checkReminders(s.getId());
             } catch (Throwable t) {
                 log.debug("实时追踪会话 {} 自动轮询异常（已静默忽略）: {}", s.getId(), t.getMessage());
+            } finally {
+                guard.set(false);
+            }
+        }
+
+        // 回放模式开启「发往测试群」时，同样运行统一的积压/超时提醒引擎（单会话隔离 + 节流防重入）
+        List<LiveTrackerSession> replays;
+        try {
+            replays = sessions.findByMode("replay");
+        } catch (Exception e) {
+            log.debug("读取回放追踪会话失败，跳过本轮提醒调度: {}", e.getMessage());
+            return;
+        }
+        for (LiveTrackerSession s : replays) {
+            if (s.getBotConfig() == null) continue;
+            if (!"test_group_throttled".equals(String.valueOf(s.getBotConfig().getOrDefault("replay_send_mode", "silent")))) {
+                continue;
+            }
+            if ("true".equalsIgnoreCase(String.valueOf(s.getBotConfig().getOrDefault("emergency_stopped", "false")))) {
+                continue;
+            }
+            LocalDateTime prev = lastReplayReminderAt.get(s.getId());
+            if (prev != null && Duration.between(prev, now).getSeconds() < 10) {
+                continue;
+            }
+            AtomicBoolean guard = inFlight.computeIfAbsent(s.getId(), k -> new AtomicBoolean(false));
+            if (!guard.compareAndSet(false, true)) {
+                continue;
+            }
+            try {
+                lastReplayReminderAt.put(s.getId(), now);
+                trackerService.checkReminders(s.getId());
+            } catch (Throwable t) {
+                log.debug("回放会话 {} 提醒检查异常（已静默忽略）: {}", s.getId(), t.getMessage());
             } finally {
                 guard.set(false);
             }

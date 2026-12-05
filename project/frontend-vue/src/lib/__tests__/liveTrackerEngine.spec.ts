@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { advanceReplayTimeline } from '@/api/liveTracker'
 import { evaluateTimeline, formatRelTime } from '../liveTrackerEngine'
 import type { LiveTrackerDataset, LiveTrackerRule } from '@/types/liveTracker'
 
@@ -114,5 +115,36 @@ describe('liveTrackerEngine', () => {
     expect(t2Row?.num_solved).toBe(3)
     expect(t2Row?.total_time).toBe(39)
     expect(t2Row?.rank).toBe(1)
+  })
+})
+
+describe('liveTracker API contract', () => {
+  const originalFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+  })
+
+  it('advanceReplayTimeline posts clamped integer cursor_sec to /replay-advance', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify({ ok: true, created: 2, cancelled: 0, data_revision: 5 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    globalThis.fetch = fetchMock as typeof fetch
+
+    const res1 = await advanceReplayTimeline(42, 185.9)
+    expect(res1.ok).toBe(true)
+    expect(res1.created).toBe(2)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url1, init1] = fetchMock.mock.calls[0]
+    expect(url1).toBe('/api/live-tracker/sessions/42/replay-advance')
+    expect(init1?.method).toBe('POST')
+    expect(JSON.parse(String(init1?.body))).toEqual({ cursor_sec: 185 })
+
+    await advanceReplayTimeline(42, -30)
+    const [, init2] = fetchMock.mock.calls[1]
+    expect(JSON.parse(String(init2?.body))).toEqual({ cursor_sec: 0 })
   })
 })

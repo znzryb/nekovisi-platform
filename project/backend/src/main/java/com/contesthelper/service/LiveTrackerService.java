@@ -411,14 +411,35 @@ public class LiveTrackerService {
     }
 
     /**
-     * 核心对账逻辑：对比期望任务清单与数据库现有任务，完成幂等新增、重判撤销/异常标记与机器人推送。
+     * 核心对账逻辑：实时模式入口（全量提交、发往正式群）。
      */
     public ReconcileSummary reconcileTasks(LiveTrackerSession session, LiveTrackerDataset ds) {
-        List<LiveTrackerRuleEngine.DesiredTask> desiredList =
-                LiveTrackerRuleEngine.evaluate(ds, session.getRulesConfig(), null);
+        return reconcileTasks(session, ds, null, false);
+    }
 
-        // 若采用「仅追踪此后新增」模式，在首次同步时锁定基线时间
-        if ("new_only".equals(session.getCatchupMode()) && session.getBaselineTimeSec() == null) {
+    /**
+     * 只有首 A 气球（first_blood）允许主动逐条推送到群；
+     * 棒棒糖（milestone）等非首 A 任务永远静默入库排队，只通过「领」按需批量拉取与积压轻提醒触发。
+     */
+    static boolean shouldAutoPushTask(String ruleType, boolean ruleNotifyEnabled) {
+        return "first_blood".equals(ruleType) && ruleNotifyEnabled;
+    }
+
+    /**
+     * 统一核心派发引擎（实时模式与回放模式 100% 复用同一段逻辑）：
+     * - {@code maxTimeSec == null}：实时模式（全量对账 + 重判检测 + 发往正式群）
+     * - {@code maxTimeSec != null}：回放模式（按时间轴游标截断 + 仅发往测试群，跳过重判撤销）
+     */
+    public ReconcileSummary reconcileTasks(LiveTrackerSession session,
+                                           LiveTrackerDataset ds,
+                                           Integer maxTimeSec,
+                                           boolean useTestGroup) {
+        boolean isReplayCursor = maxTimeSec != null;
+        List<LiveTrackerRuleEngine.DesiredTask> desiredList =
+                LiveTrackerRuleEngine.evaluate(ds, session.getRulesConfig(), maxTimeSec);
+
+        // 若采用「仅追踪此后新增」模式，在实时首次同步时锁定基线时间
+        if (!isReplayCursor && "new_only".equals(session.getCatchupMode()) && session.getBaselineTimeSec() == null) {
             int maxSec = 0;
             if (ds.submissions() != null) {
                 for (LiveTrackerDataset.SubmissionItem sub : ds.submissions()) {
@@ -428,7 +449,8 @@ public class LiveTrackerService {
             session.setBaselineTimeSec(maxSec);
             sessions.save(session);
         }
-        Integer baselineSec = "new_only".equals(session.getCatchupMode()) ? session.getBaselineTimeSec() : null;
+        Integer baselineSec = (!isReplayCursor && "new_only".equals(session.getCatchupMode()))
+                ? session.getBaselineTimeSec() : null;
 
         Map<String, LiveTrackerRuleEngine.DesiredTask> desiredByKey = new LinkedHashMap<>();
         Map<String, LiveTrackerRuleEngine.DesiredTask> desiredFbBySlot = new HashMap<>();
@@ -453,44 +475,46 @@ public class LiveTrackerService {
         int anomalyCount = 0;
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
 
-        // 1. 检查已存在但不再成立的任务（DOMjudge 重判导致 AC 变 WA 或首 A 易主）
-        for (LiveTrackerTask existing : existingList) {
-            if ("cancelled".equals(existing.getStatus())) {
-                continue;
-            }
-            if (!desiredByKey.containsKey(existing.getDedupeKey())) {
-                String reason = buildRejudgeReason(existing, desiredFbBySlot);
-                if ("delivered".equals(existing.getStatus())) {
-                    if (!Boolean.TRUE.equals(existing.getRejudgeAnomaly())) {
-                        existing.setRejudgeAnomaly(true);
-                        existing.setAnomalyReason(reason);
+        // 1. 仅实时模式执行重判检测（避免回放往回拖时间轴时误判为 DOMjudge 重判）
+        if (!isReplayCursor) {
+            for (LiveTrackerTask existing : existingList) {
+                if ("cancelled".equals(existing.getStatus())) {
+                    continue;
+                }
+                if (!desiredByKey.containsKey(existing.getDedupeKey())) {
+                    String reason = buildRejudgeReason(existing, desiredFbBySlot);
+                    if ("delivered".equals(existing.getStatus())) {
+                        if (!Boolean.TRUE.equals(existing.getRejudgeAnomaly())) {
+                            existing.setRejudgeAnomaly(true);
+                            existing.setAnomalyReason(reason);
+                            existing.setUpdatedAt(now);
+                            tasks.save(existing);
+                            anomalyCount++;
+                        }
+                    } else {
+                        existing.setStatus("cancelled");
+                        existing.setCancelReason(reason);
                         existing.setUpdatedAt(now);
                         tasks.save(existing);
-                        anomalyCount++;
+                        cancelledCount++;
+                        clearOverdueRemind(session.getId(), existing.getId());
+                        syncMessageEmojiStatus(session, existing.getBotMessageId());
+                        if (Boolean.TRUE.equals(existing.getNotified()) && !isEmergencyStopped(session)) {
+                            String msg = botService.formatCancelMessage(existing, reason);
+                            botService.pushTaskNotification(session, existing, "rejudge_cancel", msg, useTestGroup, false);
+                        }
                     }
-                } else {
-                    existing.setStatus("cancelled");
-                    existing.setCancelReason(reason);
+                } else if (Boolean.TRUE.equals(existing.getRejudgeAnomaly())) {
+                    // 重判后又恢复成立，清除异常角标
+                    existing.setRejudgeAnomaly(false);
+                    existing.setAnomalyReason(null);
                     existing.setUpdatedAt(now);
                     tasks.save(existing);
-                    cancelledCount++;
-                    clearOverdueRemind(session.getId(), existing.getId());
-                    syncMessageEmojiStatus(session, existing.getBotMessageId());
-                    if (Boolean.TRUE.equals(existing.getNotified()) && !isEmergencyStopped(session)) {
-                        String msg = botService.formatCancelMessage(existing, reason);
-                        botService.pushTaskNotification(session, existing, "rejudge_cancel", msg, false, false);
-                    }
                 }
-            } else if (Boolean.TRUE.equals(existing.getRejudgeAnomaly())) {
-                // 重判后又恢复成立，清除异常角标
-                existing.setRejudgeAnomaly(false);
-                existing.setAnomalyReason(null);
-                existing.setUpdatedAt(now);
-                tasks.save(existing);
             }
         }
 
-        // 2. 新增（或恢复）期望任务并推送通知（带急停检测与单轮批量防炸群熔断）
+        // 2. 新增（或恢复）期望任务：仅首 A 气球加入自动推送队列；棒棒糖等非首 A 任务永远静默入库排队供「领」
         List<LiveTrackerTask> toNotify = new ArrayList<>();
         for (LiveTrackerRuleEngine.DesiredTask d : desiredList) {
             LiveTrackerTask existing = existingByKey.get(d.dedupeKey());
@@ -500,7 +524,7 @@ public class LiveTrackerService {
                     existing.setCancelReason(null);
                     existing.setUpdatedAt(now);
                     existing = tasks.save(existing);
-                    if (d.notifyEnabled()) {
+                    if (shouldAutoPushTask(d.ruleType(), d.notifyEnabled())) {
                         toNotify.add(existing);
                     }
                 }
@@ -545,7 +569,7 @@ public class LiveTrackerService {
             created = tasks.save(created);
             existingByKey.put(created.getDedupeKey(), created);
             createdCount++;
-            if (d.notifyEnabled()) {
+            if (shouldAutoPushTask(d.ruleType(), d.notifyEnabled())) {
                 toNotify.add(created);
             }
         }
@@ -559,7 +583,7 @@ public class LiveTrackerService {
                         log.info("会话 {} 推送中途收到急停信号，立即中止剩余 {} 条推送", session.getId(), toNotify.size() - i);
                         break;
                     }
-                    dispatchNewTaskNotification(session, toNotify.get(i));
+                    dispatchNewTaskNotification(session, toNotify.get(i), useTestGroup);
                 }
             }
         }
@@ -567,10 +591,58 @@ public class LiveTrackerService {
         return new ReconcileSummary(createdCount, cancelledCount, anomalyCount);
     }
 
-    private void dispatchNewTaskNotification(LiveTrackerSession session, LiveTrackerTask task) {
-        String msg = botService.formatNewTaskMessage(task);
+    /**
+     * 回放模式时间轴推进统一入口：当回放发送开关开启时，直接复用实时模式同一套 {@link #reconcileTasks} 与 {@link #checkReminders} 引擎，
+     * 唯一区别是按 {@code cursorSec} 截断且目标群发往测试群。
+     */
+    public Map<String, Object> advanceReplay(Long sessionId, int cursorSec) {
+        synchronized (lockFor(sessionId)) {
+            LiveTrackerSession s = getSession(sessionId);
+            if (!"replay".equals(s.getMode())) {
+                return Map.of("ok", true, "skipped", true, "reason", "not_replay_mode");
+            }
+            if (isEmergencyStopped(s)) {
+                return Map.of("ok", false, "skipped", true, "reason", "emergency_stopped");
+            }
+            String sendMode = s.getBotConfig() == null ? "silent" : strOr(s.getBotConfig().get("replay_send_mode"), "silent");
+            if (!"test_group_throttled".equals(sendMode)) {
+                return Map.of("ok", true, "skipped", true, "reason", "replay_silent");
+            }
+            // 安全护栏：回放发群必须显式配置 test_group_id，严禁回退发往 default_group_id（正式志愿者群）
+            Map<String, Object> cfg = s.getBotConfig() == null ? Map.of() : s.getBotConfig();
+            if (boolVal(cfg.get("onebot_enabled"), false) && strOr(cfg.get("test_group_id"), "").trim().isEmpty()) {
+                return Map.of("ok", false, "skipped", true, "reason", "test_group_not_configured");
+            }
+            LiveTrackerDataset ds = readDataset(sessionId);
+            if (ds == null) {
+                return Map.of("ok", false, "skipped", true, "reason", "dataset_empty");
+            }
+
+            ReconcileSummary summary = reconcileTasks(s, ds, Math.max(0, cursorSec), true);
+            if (summary.created() > 0 || summary.cancelled() > 0 || summary.anomalies() > 0) {
+                s.setDataRevision(s.getDataRevision() + 1);
+                s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+                sessions.save(s);
+            }
+            checkReminders(sessionId);
+
+            return Map.of(
+                    "ok", true,
+                    "created", summary.created(),
+                    "cancelled", summary.cancelled(),
+                    "data_revision", s.getDataRevision()
+            );
+        }
+    }
+
+    private void dispatchNewTaskNotification(LiveTrackerSession session, LiveTrackerTask task, boolean useTestGroup) {
+        if (Boolean.TRUE.equals(task.getNotified())) {
+            return;
+        }
+        String prefix = (useTestGroup && "replay".equals(session.getMode())) ? "【历史演练】" : "";
+        String msg = prefix + botService.formatNewTaskMessage(task);
         LiveTrackerBotService.PushOutcome outcome =
-                botService.pushTaskNotification(session, task, "new_task", msg, false, false);
+                botService.pushTaskNotification(session, task, "new_task", msg, useTestGroup, false);
         if (outcome.ok() && !"simulated".equals(outcome.channel())) {
             task.setNotified(true);
             task.setNotifiedAt(LocalDateTime.now(ZoneOffset.UTC));
@@ -797,7 +869,7 @@ public class LiveTrackerService {
         }
         LiveTrackerBotService.ParsedCommand cmd = botService.parseOneBotEvent(fakeEvent);
         if (cmd == null) {
-            throw ApiException.badRequest("未识别到有效群指令（示例：「领」「领 242」「完」「待发」「接 1」「完 1」「退 1」）");
+            throw ApiException.badRequest("未识别到有效群指令（示例：「领」「领 242」「已送」「待发」「接 1」「已送 1」「退 1」）");
         }
         return executeInboundCommand(List.of(s), cmd, true);
     }
@@ -934,7 +1006,7 @@ public class LiveTrackerService {
                 StringBuilder warn = new StringBuilder();
                 warn.append("⚠️ ").append(cmd.senderName()).append(" 你手头已有 ").append(myClaimed.size())
                         .append(" 单正在配送中（已达单人上限 ").append(maxPerVolunteer)
-                        .append(" 单），请先送完发「完」核销后再继续「领」～\n当前在途：\n");
+                        .append(" 单），请先送完发「已送」核销后再继续「领」～\n当前在途：\n");
                 for (LiveTrackerTask t : myClaimed) {
                     warn.append("• #").append(t.getSeqNo()).append("  ")
                             .append(LiveTrackerBotService.buildLocationDisplay(t))
@@ -1031,7 +1103,7 @@ public class LiveTrackerService {
         }
     }
 
-    /** 发「完」一键核销该志愿者名下全部在途任务，明确逐条列出，并同步把原消息表态从 👌 换成 ✅。 */
+    /** 发「已送」一键核销该志愿者名下全部在途任务，明确逐条列出，并同步把原消息表态从 👌 换成 ✅。 */
     private Map<String, Object> executeDeliverAllCommand(Long sid,
                                                          LiveTrackerBotService.ParsedCommand cmd,
                                                          boolean simulated) {
@@ -1138,7 +1210,7 @@ public class LiveTrackerService {
         }
     }
 
-    /** 引用回复某条「批次派单消息」并输入「完」或「退」，对该批次内未完成任务批量处理。 */
+    /** 引用回复某条「批次派单消息」并输入「已送」或「退」，对该批次内未完成任务批量处理。 */
     private Map<String, Object> executeBatchReplyAction(Long sid,
                                                         String replyMsgId,
                                                         LiveTrackerBotService.ParsedCommand cmd,
@@ -1227,20 +1299,32 @@ public class LiveTrackerService {
     }
 
     /**
-     * 后台定时检查并发送「积压轻提醒」与「在途超时提醒」（由 LiveTrackerScheduler 调用）。
+     * 后台定时检查并发送「积压轻提醒」与「在途超时提醒」（实时模式发往正式群；回放模式开启发送开关时发往测试群，逻辑 100% 一致）。
      */
     public void checkReminders(Long sid) {
         synchronized (lockFor(sid)) {
             LiveTrackerSession session = sessions.findById(sid).orElse(null);
-            if (session == null || !"live".equals(session.getMode()) || isEmergencyStopped(session)) {
+            if (session == null || isEmergencyStopped(session)) {
                 return;
             }
             Map<String, Object> cfg = session.getBotConfig();
             if (cfg == null || !boolVal(cfg.get("onebot_enabled"), false)) {
                 return;
             }
-            String defaultGroup = strOr(cfg.get("default_group_id"), "").trim();
-            if (defaultGroup.isEmpty()) {
+            boolean isReplay = "replay".equals(session.getMode());
+            if (isReplay) {
+                if (!"test_group_throttled".equals(strOr(cfg.get("replay_send_mode"), "silent"))) {
+                    return;
+                }
+            } else if (!"live".equals(session.getMode())) {
+                return;
+            }
+
+            // 回放模式严禁回退到 default_group_id，防止演练提醒泄漏到正式志愿者群
+            String targetGroup = isReplay
+                    ? strOr(cfg.get("test_group_id"), "").trim()
+                    : strOr(cfg.get("default_group_id"), "").trim();
+            if (targetGroup.isEmpty()) {
                 return;
             }
 
@@ -1276,10 +1360,11 @@ public class LiveTrackerService {
                                 shouldRemind = true;
                             }
                         }
-                        if (shouldRemind) {
-                            String msg = botService.formatBacklogRemindMessage(byRoom, oldestMinutesByRoom);
+                        if (shouldRemind && !isEmergencyStopped(session)) {
+                            String prefix = isReplay ? "【历史演练】" : "";
+                            String msg = prefix + botService.formatBacklogRemindMessage(byRoom, oldestMinutesByRoom);
                             LiveTrackerBotService.PushOutcome out = botService.sendOneBotGroupMessage(
-                                    sid, cfg, null, "backlog_remind", defaultGroup, msg);
+                                    sid, cfg, null, "backlog_remind", targetGroup, msg);
                             if (out.ok()) {
                                 lastBacklogRemindAt.put(sid, now);
                             }
@@ -1289,7 +1374,7 @@ public class LiveTrackerService {
             }
 
             // 2. 在途超时未核销提醒（按志愿者聚合，每人仅提醒一次直到退回/核销）
-            if (boolVal(cfg.get("overdue_remind_enabled"), true)) {
+            if (boolVal(cfg.get("overdue_remind_enabled"), true) && !isEmergencyStopped(session)) {
                 int overdueMin = clampInt(toInt(cfg.get("overdue_remind_minutes"), 10), 2, 120);
                 Set<Long> alreadyReminded = remindedOverdueTaskIds.computeIfAbsent(
                         sid, k -> ConcurrentHashMap.newKeySet());
@@ -1304,9 +1389,13 @@ public class LiveTrackerService {
                     }
                 }
                 for (Map.Entry<String, List<LiveTrackerTask>> e : overdueByVolunteer.entrySet()) {
-                    String msg = botService.formatOverdueRemindMessage(e.getKey(), e.getValue(), overdueMin);
+                    if (isEmergencyStopped(session)) {
+                        break;
+                    }
+                    String prefix = isReplay ? "【历史演练】" : "";
+                    String msg = prefix + botService.formatOverdueRemindMessage(e.getKey(), e.getValue(), overdueMin);
                     LiveTrackerBotService.PushOutcome out = botService.sendOneBotGroupMessage(
-                            sid, cfg, e.getValue().get(0), "overdue_remind", defaultGroup, msg);
+                            sid, cfg, e.getValue().get(0), "overdue_remind", targetGroup, msg);
                     if (out.ok()) {
                         for (LiveTrackerTask t : e.getValue()) {
                             alreadyReminded.add(t.getId());
@@ -1488,6 +1577,11 @@ public class LiveTrackerService {
         if (groupId == null || groupId.isBlank()) return false;
         Map<String, Object> cfg = s.getBotConfig();
         if (cfg == null) return false;
+        // 回放会话严格只响应测试群（test_group_id），绝不截获或回复正式志愿者群消息
+        if ("replay".equals(s.getMode())) {
+            String testGroup = strOr(cfg.get("test_group_id"), "").trim();
+            return !testGroup.isEmpty() && groupId.equals(testGroup);
+        }
         if (groupId.equals(strOr(cfg.get("default_group_id"), "").trim())) return true;
         if (groupId.equals(strOr(cfg.get("test_group_id"), "").trim())) return true;
         if (cfg.get("room_group_routes") instanceof List<?> routes) {
@@ -1509,9 +1603,9 @@ public class LiveTrackerService {
         if (customMsg.isEmpty()) {
             customMsg = "🧪【ContestHelper 志愿派发机器人就绪】\n"
                     + "会话：" + s.getTitle() + "\n"
-                    + "🎈 首 A 气球：实时秒推到群，回复「接 编号」或引用回复「接」认领\n"
-                    + "🍭 过题棒棒糖：不刷屏，按需发「领」（自动领最急机房）或「领 242」领同机房一批\n"
-                    + "✅ 核销/查询：送完发「完」核销名下全部在途单（也可「完 编号」「退 编号」「待发」）\n"
+                    + "🎈 首 A 气球：实时秒推到群，回复「接 编号」或引用回复「接」认领，「已送 编号」/引用「已送」核销\n"
+                    + "🍭 过题棒棒糖：绝不刷屏，按需发「领」（自动领最急机房）或「领 242」领同机房一批\n"
+                    + "✅ 核销/查询：送完发「已送」核销名下全部在途单（也可「已送 编号」「退 编号」「待发」）\n"
                     + "🏷️ 消息下方小图标：空白=待认领 · 👌=配送中 · ✅=已送达";
         }
         LiveTrackerBotService.PushOutcome outcome =
@@ -1547,6 +1641,15 @@ public class LiveTrackerService {
                         "channel", "none",
                         "target", "",
                         "error", "尚未启用 QQ 机器人或 Webhook，请先点击「配置群聊 / 机器人」开启并选择测试群"
+                );
+            }
+            if (realSend && pushToGroup && boolVal(cfg.get("onebot_enabled"), false)
+                    && strOr(cfg.get("test_group_id"), "").trim().isEmpty()) {
+                return Map.of(
+                        "ok", false,
+                        "channel", "onebot",
+                        "target", "",
+                        "error", "未配置「测试发送群」，为防止演练消息误发到正式志愿者群已拦截"
                 );
             }
 

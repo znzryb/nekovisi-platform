@@ -121,6 +121,13 @@ public class LiveTrackerController {
         return trackerService.pushReplaySample(id, body);
     }
 
+    @PostMapping("/sessions/{id}/replay-advance")
+    public Map<String, Object> replayAdvance(@PathVariable Long id,
+                                             @RequestBody Map<String, Object> body) {
+        int cursorSec = body.get("cursor_sec") instanceof Number n ? n.intValue() : 0;
+        return trackerService.advanceReplay(id, cursorSec);
+    }
+
     @PostMapping("/sessions/{id}/seat-map")
     public Map<String, Object> importSeatMapJson(@PathVariable Long id,
                                                  @RequestBody Map<String, Object> body) {
