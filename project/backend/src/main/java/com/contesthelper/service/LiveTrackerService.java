@@ -1531,14 +1531,17 @@ public class LiveTrackerService {
         return botService.fetchOneBotStatusAndGroups(s.getBotConfig());
     }
 
-    /** 历史时间轴回放时单条试发或演练日志写入（强制仅发测试群或静音记录，绝不炸正式群）。 */
+    /** 历史时间轴回放时任务落库与按需推送测试群（首 A 自动推测试群，棒棒糖静默入库供群内「领」演练，绝不炸正式群）。 */
     public Map<String, Object> pushReplaySample(Long sessionId, Map<String, Object> body) {
         synchronized (lockFor(sessionId)) {
             LiveTrackerSession s = getSession(sessionId);
             boolean realSend = boolVal(body.get("real_send"), true);
+            String ruleType = strOr(body.get("rule_type"), "first_blood");
+            boolean pushToGroup = boolVal(body.get("push_to_group"), "first_blood".equals(ruleType));
+            boolean forceRepush = boolVal(body.get("force_repush"), false);
             Map<String, Object> cfg = s.getBotConfig() == null ? Map.of() : s.getBotConfig();
             boolean anyChannelOn = boolVal(cfg.get("onebot_enabled"), false) || boolVal(cfg.get("webhook_enabled"), false);
-            if (realSend && !anyChannelOn) {
+            if (realSend && pushToGroup && !anyChannelOn) {
                 return Map.of(
                         "ok", false,
                         "channel", "none",
@@ -1548,7 +1551,6 @@ public class LiveTrackerService {
             }
 
             int requestedSeq = Math.max(1, toInt(body.get("seq_no"), 1));
-            String ruleType = strOr(body.get("rule_type"), "first_blood");
             String teamName = strOr(body.get("team_name"), "测试队伍");
             String title = strOr(body.get("title"), "首 A 气球");
             String dedupeKey = strOr(body.get("dedupe_key"),
@@ -1556,7 +1558,7 @@ public class LiveTrackerService {
 
             LiveTrackerTask task;
             if (realSend) {
-                // 落库演练任务并绑定 bot_message_id，支持在测试群直接引用回复「接」「已送」「退回」或发「接 1」「已送 1」
+                // 落库演练任务：首 A 绑定 bot_message_id 供引用回复/表态；棒棒糖静默入库供测试群发「领」批量顺路领取
                 LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
                 Optional<LiveTrackerTask> existingOpt = tasks.findBySessionIdAndDedupeKey(sessionId, dedupeKey);
                 if (existingOpt.isPresent()) {
@@ -1582,7 +1584,12 @@ public class LiveTrackerService {
                             .teamOrg(strOr(body.get("team_org"), ""))
                             .teamGroup(strOr(body.get("team_group"), ""))
                             .teamStarred(boolVal(body.get("team_starred"), false))
+                            .roomId(toLong(body.get("room_id")))
                             .roomName(strOr(body.get("room_name"), null))
+                            .seatId(toLong(body.get("seat_id")))
+                            .seatNo(toInt(body.get("seat_no"), null))
+                            .seatX(toInt(body.get("seat_x"), null))
+                            .seatY(toInt(body.get("seat_y"), null))
                             .locationText(strOr(body.get("location_text"), "未分配座位"))
                             .triggerTimeSec(toInt(body.get("trigger_time_sec"), 0))
                             .status("pending")
@@ -1592,6 +1599,40 @@ public class LiveTrackerService {
                             .updatedAt(now)
                             .build();
                     task = tasks.save(task);
+                    s.setDataRevision(s.getDataRevision() + 1);
+                    sessions.save(s);
+                }
+
+                // 非推送规则（如棒棒糖）：仅静默入库排队，不往测试群逐条发消息
+                if (!pushToGroup) {
+                    return Map.of(
+                            "ok", true,
+                            "channel", "queued",
+                            "target", "",
+                            "remote_message_id", "",
+                            "task_seq_no", task.getSeqNo(),
+                            "error", ""
+                    );
+                }
+                if (isEmergencyStopped(s)) {
+                    return Map.of(
+                            "ok", false,
+                            "channel", "stopped",
+                            "target", "",
+                            "remote_message_id", "",
+                            "task_seq_no", task.getSeqNo(),
+                            "error", "当前处于急停状态，已拦截推群"
+                    );
+                }
+                if (Boolean.TRUE.equals(task.getNotified()) && !forceRepush) {
+                    return Map.of(
+                            "ok", true,
+                            "channel", "already_sent",
+                            "target", strOr(task.getBotGroupId(), ""),
+                            "remote_message_id", strOr(task.getBotMessageId(), ""),
+                            "task_seq_no", task.getSeqNo(),
+                            "error", ""
+                    );
                 }
             } else {
                 task = LiveTrackerTask.builder()

@@ -151,6 +151,8 @@ export function pushReplaySample(
   sessionId: number,
   payload: {
     real_send: boolean
+    push_to_group?: boolean
+    force_repush?: boolean
     seq_no: number
     dedupe_key?: string
     rule_id?: string
@@ -166,7 +168,12 @@ export function pushReplaySample(
     team_org?: string | null
     team_group?: string | null
     team_starred?: boolean
+    room_id?: number | null
     room_name?: string | null
+    seat_id?: number | null
+    seat_no?: number | null
+    seat_x?: number | null
+    seat_y?: number | null
     location_text?: string | null
     trigger_time_sec: number
   },

@@ -110,7 +110,6 @@ let pollTimer: ReturnType<typeof setInterval> | undefined
 const seenLiveTaskIds = new Set<number>()
 const seenAnomalyTaskIds = new Set<number>()
 const seenReplayKeys = new Set<string>()
-let lastReplayPushAt = 0
 
 // 模拟群回复测试框
 const simSenderName = ref('志愿者小王')
@@ -119,8 +118,22 @@ const simMessage = ref('领')
 const simRunning = ref(false)
 
 const isReplayMode = computed(() => activeSession.value?.mode === 'replay')
+const isReplaySendEnabled = computed(() => activeSession.value?.bot_config?.replay_send_mode === 'test_group_throttled')
+const replayToggleBusy = ref(false)
 const isEmergencyStopped = computed(() => Boolean(activeSession.value?.bot_config?.emergency_stopped))
 const emergencyBusy = ref(false)
+
+const cursorProgressPct = computed(() => {
+  const max = maxDurationSec.value
+  if (max <= 0) return 0
+  return Math.min(100, Math.max(0, (cursorSec.value / max) * 100))
+})
+
+function eventTimePct(t: number) {
+  const max = maxDurationSec.value
+  if (max <= 0) return 0
+  return Math.min(100, Math.max(0, (t / max) * 100))
+}
 
 const maxDurationSec = computed(() => {
   const fromDs = dataset.value?.duration_sec ?? 0
@@ -558,7 +571,86 @@ function resetTimeline() {
   seenReplayKeys.clear()
 }
 
-// 监听回放模式的新增触发事件：播放区分音效 + 若显式开启了测试群限速发送则自动推测试群
+async function toggleReplaySendMode() {
+  if (!activeSession.value) return
+  replayToggleBusy.value = true
+  try {
+    const nextEnabled = !isReplaySendEnabled.value
+    const nextMode = nextEnabled ? 'test_group_throttled' : 'silent'
+    const updated = await updateTrackerSession(activeSession.value.id, {
+      bot_config: {
+        ...(activeSession.value.bot_config ?? {}),
+        replay_send_mode: nextMode,
+      },
+    })
+    activeSession.value = updated
+    if (nextEnabled) {
+      toast.success('已开启回放消息发送：首 A 自动推测试群，棒棒糖自动入库供测试群发「领」演练')
+    } else {
+      toast.info('已关闭回放消息发送（静音演练，绝不向 QQ 群发消息）')
+    }
+  } catch (err) {
+    toast.error(`切换回放发送开关失败：${(err as Error).message}`)
+  } finally {
+    replayToggleBusy.value = false
+  }
+}
+
+function shouldRulePushToGroup(task: LiveTrackerTask): boolean {
+  const rules = activeSession.value?.rules_config ?? []
+  const matched = rules.find((r) => r.id === task.rule_id || r.type === task.rule_type)
+  if (matched) return Boolean(matched.notify_enabled)
+  return task.rule_type === 'first_blood'
+}
+
+let replayFlushPromise: Promise<void> = Promise.resolve()
+
+function enqueueReplayDispatch(sessionId: number, newlyTriggered: LiveTrackerTask[]) {
+  replayFlushPromise = replayFlushPromise
+    .then(async () => {
+      let touched = false
+      for (const item of newlyTriggered) {
+        if (!activeSession.value || activeSession.value.id !== sessionId) break
+        if (!isReplaySendEnabled.value || isEmergencyStopped.value) break
+        if (persistedByDedupeKey.value.has(item.dedupe_key)) continue
+        const pushToGroup = shouldRulePushToGroup(item)
+        const res = await pushReplaySample(sessionId, {
+          real_send: true,
+          push_to_group: pushToGroup,
+          seq_no: item.seq_no,
+          dedupe_key: item.dedupe_key,
+          rule_id: item.rule_id,
+          rule_type: item.rule_type,
+          title: item.title,
+          item_label: item.item_label,
+          problem_id: item.problem_id,
+          problem_label: item.problem_label,
+          problem_color: item.problem_color,
+          milestone_count: item.milestone_count,
+          team_id: item.team_id,
+          team_name: item.team_name,
+          team_org: item.team_org,
+          team_group: item.team_group,
+          team_starred: item.team_starred,
+          room_id: item.room_id,
+          room_name: item.room_name,
+          seat_id: item.seat_id,
+          seat_no: item.seat_no,
+          seat_x: item.seat_x,
+          seat_y: item.seat_y,
+          location_text: item.location_text,
+          trigger_time_sec: item.trigger_time_sec,
+        })
+        if (res.ok) touched = true
+      }
+      if (touched && activeSession.value?.id === sessionId) {
+        await loadState(sessionId, true)
+      }
+    })
+    .catch(() => {})
+}
+
+// 监听回放模式的新增触发事件：播放区分音效 + 若开启了回放发送则按规则分级落库/推测试群
 watch(
   () => timelineSnapshot.value?.tasks.length ?? 0,
   () => {
@@ -584,28 +676,9 @@ watch(
       else playMilestoneSound()
     }
 
-    // 回放模式下，仅当用户显式开启 test_group_throttled 且在播放时才限速发测试群
-    if (isPlaying.value && activeSession.value.bot_config?.replay_send_mode === 'test_group_throttled') {
-      const now = Date.now()
-      const throttle = Math.max(800, activeSession.value.bot_config?.replay_throttle_ms ?? 1500)
-      if (now - lastReplayPushAt >= throttle) {
-        lastReplayPushAt = now
-        const sample = newlyTriggered[newlyTriggered.length - 1]
-        void pushReplaySample(activeSession.value.id, {
-          real_send: true,
-          seq_no: sample.seq_no,
-          rule_type: sample.rule_type,
-          title: sample.title,
-          item_label: sample.item_label,
-          team_name: sample.team_name,
-          team_org: sample.team_org,
-          team_group: sample.team_group,
-          team_starred: sample.team_starred,
-          room_name: sample.room_name,
-          location_text: sample.location_text,
-          trigger_time_sec: sample.trigger_time_sec,
-        })
-      }
+    // 回放模式下开启消息发送时：首 A 自动推测试群，棒棒糖静默入库排队供测试群「领」演练
+    if (isReplaySendEnabled.value && !isEmergencyStopped.value) {
+      enqueueReplayDispatch(activeSession.value.id, newlyTriggered)
     }
   },
 )
@@ -643,6 +716,8 @@ async function handleTestPushTask(task: LiveTrackerTask) {
       // 用户主动点击「试发到测试群」时，始终要求后端真发到测试群并落库，方便直接测 QQ 群引用回复核销
       const res = await pushReplaySample(activeSession.value.id, {
         real_send: true,
+        push_to_group: true,
+        force_repush: true,
         seq_no: task.seq_no,
         dedupe_key: task.dedupe_key,
         rule_id: task.rule_id,
@@ -658,7 +733,12 @@ async function handleTestPushTask(task: LiveTrackerTask) {
         team_org: task.team_org,
         team_group: task.team_group,
         team_starred: task.team_starred,
+        room_id: task.room_id,
         room_name: task.room_name,
+        seat_id: task.seat_id,
+        seat_no: task.seat_no,
+        seat_x: task.seat_x,
+        seat_y: task.seat_y,
         location_text: task.location_text,
         trigger_time_sec: task.trigger_time_sec,
       })
@@ -917,6 +997,24 @@ function onSessionCreated(s: LiveTrackerSession) {
             >
               已急停 · 点击恢复
             </Button>
+
+            <!-- 回放模式专属：一键开启/关闭消息发送开关（首 A 自动推测试群 + 棒棒糖静默入库供「领」） -->
+            <Button
+              v-if="isReplayMode"
+              :variant="isReplaySendEnabled ? 'default' : 'outline'"
+              size="sm"
+              class="h-8 text-xs font-semibold"
+              :class="
+                isReplaySendEnabled
+                  ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                  : 'border-muted-foreground/30 text-muted-foreground'
+              "
+              :disabled="replayToggleBusy"
+              @click="toggleReplaySendMode"
+            >
+              <Send class="mr-1.5 size-3.5" />
+              {{ isReplaySendEnabled ? '回放发送：已开启（发测试群）' : '回放发送：已关闭（点击开启）' }}
+            </Button>
           </div>
 
           <div class="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
@@ -1027,41 +1125,63 @@ function onSessionCreated(s: LiveTrackerSession) {
             </div>
 
             <div class="flex items-center gap-2 text-xs">
-              <span
-                class="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+              <button
+                type="button"
+                class="rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors"
                 :class="
-                  activeSession.bot_config?.replay_send_mode === 'test_group_throttled'
-                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  isReplaySendEnabled
+                    ? 'bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300'
+                    : 'bg-muted text-muted-foreground hover:bg-muted/80'
                 "
+                @click="toggleReplaySendMode"
               >
                 {{
-                  activeSession.bot_config?.replay_send_mode === 'test_group_throttled'
-                    ? '回放保护：限速推送到测试群'
-                    : '回放保护：静音演练（绝不向 QQ 群刷屏）'
+                  isReplaySendEnabled
+                    ? '消息发送已开启：首 A 自动推测试群 · 棒棒糖入库供「领」'
+                    : '消息发送已关闭（静音演练，点击开启）'
                 }}
-              </span>
+              </button>
               <span class="font-mono text-sm font-bold text-primary">
                 {{ formatRelTime(cursorSec) }} / {{ formatRelTime(maxDurationSec) }}
               </span>
             </div>
           </div>
 
-          <!-- 带首 A 刻度标记的进度条 -->
-          <div class="relative pt-1">
-            <input
-              v-model.number="cursorSec"
-              type="range"
-              :min="0"
-              :max="maxDurationSec"
-              class="h-2 w-full cursor-pointer accent-primary"
-            />
-            <div class="pointer-events-none relative mt-1 h-2 w-full">
+          <!-- 带事件刻度标记的进度条（滑块圆心、游标竖线与下方黄条共享同一 mx-[8px] 坐标系，严格居中对齐） -->
+          <div class="relative select-none pt-1 pb-0.5">
+            <div class="relative flex h-5 items-center">
+              <!-- 轨道与圆心精确对齐层（左右各内缩 8px = 16px 滑块半径） -->
+              <div class="pointer-events-none relative mx-[8px] h-1.5 flex-1 rounded-full bg-muted-foreground/20">
+                <div
+                  class="absolute inset-y-0 left-0 rounded-full bg-primary"
+                  :style="{ width: `${cursorProgressPct}%` }"
+                />
+                <span
+                  class="absolute top-1/2 size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-background bg-primary shadow"
+                  :style="{ left: `${cursorProgressPct}%` }"
+                />
+              </div>
+              <!-- 透明原生 range 叠加在全宽上，16px 拇指行程恰为 [8px, W-8px]，拖拽与键盘完全原生 -->
+              <input
+                v-model.number="cursorSec"
+                type="range"
+                :min="0"
+                :max="maxDurationSec"
+                class="absolute inset-0 h-full w-full cursor-pointer appearance-none bg-transparent opacity-0 [&::-moz-range-thumb]:size-4 [&::-webkit-slider-thumb]:size-4 [&::-webkit-slider-thumb]:appearance-none"
+              />
+            </div>
+            <!-- 下方事件刻度条：与上方轨道严格共享同一 mx-[8px] 左右内缩，每个黄条居中于其时间点 -->
+            <div class="pointer-events-none relative mx-[8px] mt-0.5 h-2.5">
               <span
-                v-for="t in (timelineSnapshot?.all_event_times ?? []).slice(0, 120)"
+                v-for="t in (timelineSnapshot?.all_event_times ?? []).slice(0, 180)"
                 :key="t"
-                class="absolute top-0 h-1.5 w-0.5 rounded-full bg-amber-500/70"
-                :style="{ left: `${Math.min(100, (t / maxDurationSec) * 100)}%` }"
+                class="absolute top-0.5 h-1.5 w-[2px] -translate-x-1/2 rounded-full bg-amber-500/75"
+                :style="{ left: `${eventTimePct(t)}%` }"
+              />
+              <!-- 与滑块圆心严格同列的 1px 蓝色对齐基准线 -->
+              <span
+                class="absolute top-0 h-2.5 w-[1.5px] -translate-x-1/2 rounded-full bg-primary/70"
+                :style="{ left: `${cursorProgressPct}%` }"
               />
             </div>
           </div>
@@ -1348,6 +1468,7 @@ function onSessionCreated(s: LiveTrackerSession) {
                   </Button>
                 </template>
                 <Button
+                  v-if="!isReplayMode || t.rule_type === 'first_blood'"
                   variant="outline"
                   size="sm"
                   class="h-7 text-xs"
@@ -1356,7 +1477,7 @@ function onSessionCreated(s: LiveTrackerSession) {
                 >
                   <Loader2 v-if="pushingTaskKey === `${t.id}-${t.dedupe_key}`" class="mr-1 size-3 animate-spin" />
                   <Send v-else class="mr-1 size-3" />
-                  {{ isReplayMode ? '试发到测试群' : t.notified ? '重推群' : '推群' }}
+                  {{ isReplayMode ? (t.notified ? '重发首 A' : '补发首 A') : t.notified ? '重推群' : '推群' }}
                 </Button>
               </div>
             </div>
