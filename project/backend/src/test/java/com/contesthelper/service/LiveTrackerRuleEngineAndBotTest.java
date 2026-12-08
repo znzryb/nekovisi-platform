@@ -1,17 +1,26 @@
 package com.contesthelper.service;
 
+import com.contesthelper.model.LiveTrackerPushLog;
 import com.contesthelper.model.LiveTrackerSession;
 import com.contesthelper.model.LiveTrackerTask;
+import com.contesthelper.repository.LiveTrackerPushLogRepository;
 import com.contesthelper.repository.LiveTrackerSessionRepository;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class LiveTrackerRuleEngineAndBotTest {
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private LiveTrackerDataset sampleDataset() {
         List<LiveTrackerDataset.ProblemItem> problems = List.of(
@@ -50,6 +59,17 @@ class LiveTrackerRuleEngineAndBotTest {
                 problems, teams, subs, List.of());
     }
 
+    private static Map<String, Object> groupEvent(String message) {
+        return Map.of(
+                "post_type", "message",
+                "message_type", "group",
+                "group_id", 123456L,
+                "user_id", 100001L,
+                "sender", Map.of("nickname", "志愿者甲"),
+                "message", message
+        );
+    }
+
     @Test
     void defaultFreshmenPresetIncludesStarredForFirstBloodAndMilestones() {
         List<Map<String, Object>> rules = LiveTrackerRuleEngine.defaultFreshmen2026Rules();
@@ -66,6 +86,7 @@ class LiveTrackerRuleEngineAndBotTest {
                 .findFirst().orElseThrow();
         assertEquals("t1", fbA.teamId());
         assertTrue(fbA.teamStarred());
+        assertTrue(fbA.notifyEnabled());
 
         LiveTrackerRuleEngine.DesiredTask fbB = desired.stream()
                 .filter(d -> "first_blood".equals(d.ruleType()) && "pB".equals(d.problemId()))
@@ -78,6 +99,25 @@ class LiveTrackerRuleEngineAndBotTest {
         assertEquals("t2", ms3.teamId());
         assertEquals(3, ms3.milestoneCount());
         assertEquals("pC", ms3.problemId());
+        assertTrue(ms3.notifyEnabled(), "默认棒棒糖任务应开启主动推送");
+    }
+
+    @Test
+    void defaultFreshmenPresetAndBotConfigEnableActivePushReplayTestSendAndNativeEmojis() {
+        List<Map<String, Object>> rules = LiveTrackerRuleEngine.defaultFreshmen2026Rules();
+        Map<String, Object> fb = rules.stream().filter(r -> "first_blood".equals(r.get("type"))).findFirst().orElseThrow();
+        Map<String, Object> ms = rules.stream().filter(r -> "milestone".equals(r.get("type"))).findFirst().orElseThrow();
+        Map<String, Object> pb = rules.stream().filter(r -> "problem_balloon".equals(r.get("type"))).findFirst().orElseThrow();
+
+        assertEquals(Boolean.TRUE, fb.get("notify_enabled"));
+        assertEquals(Boolean.TRUE, ms.get("notify_enabled"));
+        assertEquals(Boolean.FALSE, pb.get("enabled"));
+        assertEquals(Boolean.FALSE, pb.get("notify_enabled"));
+
+        Map<String, Object> botCfg = LiveTrackerRuleEngine.defaultBotConfig();
+        assertEquals("test_group_throttled", botCfg.get("replay_send_mode"));
+        assertEquals("124", botCfg.get("emoji_claimed_id"));
+        assertEquals("76", botCfg.get("emoji_delivered_id"));
     }
 
     @Test
@@ -108,10 +148,31 @@ class LiveTrackerRuleEngineAndBotTest {
     }
 
     @Test
-    void oneBotCommandParsingAndSecretVerification() {
-        LiveTrackerBotService bot = new LiveTrackerBotService(null, new com.fasterxml.jackson.databind.ObjectMapper());
+    void shouldAutoPushTaskRespectsNotifyEnabledAcrossAllRuleTypes() {
+        assertTrue(LiveTrackerService.shouldAutoPushTask("first_blood", true));
+        assertFalse(LiveTrackerService.shouldAutoPushTask("first_blood", false));
+        assertTrue(LiveTrackerService.shouldAutoPushTask("milestone", true));
+        assertFalse(LiveTrackerService.shouldAutoPushTask("milestone", false));
+        assertTrue(LiveTrackerService.shouldAutoPushTask("problem_balloon", true));
+        assertFalse(LiveTrackerService.shouldAutoPushTask("problem_balloon", false));
+    }
 
-        // 1. CQ 码引用回复 + 无编号短语
+    @Test
+    void resolveDeliveredEmojiIdFallsBackFromLegacy9989AndBlankToNative76() {
+        assertEquals("76", LiveTrackerService.resolveDeliveredEmojiId(null));
+        assertEquals("76", LiveTrackerService.resolveDeliveredEmojiId(Map.of()));
+        assertEquals("76", LiveTrackerService.resolveDeliveredEmojiId(Map.of("emoji_delivered_id", "")));
+        assertEquals("76", LiveTrackerService.resolveDeliveredEmojiId(Map.of("emoji_delivered_id", "   ")));
+        assertEquals("76", LiveTrackerService.resolveDeliveredEmojiId(Map.of("emoji_delivered_id", "9989")));
+        assertEquals("76", LiveTrackerService.resolveDeliveredEmojiId(Map.of("emoji_delivered_id", "76")));
+        assertEquals("66", LiveTrackerService.resolveDeliveredEmojiId(Map.of("emoji_delivered_id", "66")));
+    }
+
+    @Test
+    void oneBotCommandParsingAndSecretVerification() {
+        LiveTrackerBotService bot = new LiveTrackerBotService(null, MAPPER);
+
+        // 1. CQ 码引用回复 + 无编号短语（接 / 已送 / 退）
         Map<String, Object> replyEv = Map.of(
                 "post_type", "message",
                 "message_type", "group",
@@ -126,6 +187,16 @@ class LiveTrackerRuleEngineAndBotTest {
         assertEquals("90001", cmd1.replyMessageId());
         assertNull(cmd1.seqNo());
         assertEquals("志愿者小李", cmd1.senderName());
+
+        LiveTrackerBotService.ParsedCommand replyClaim = bot.parseOneBotEvent(groupEvent("[CQ:reply,id=90002] 接"));
+        assertNotNull(replyClaim);
+        assertEquals("claim", replyClaim.action());
+        assertEquals("90002", replyClaim.replyMessageId());
+
+        LiveTrackerBotService.ParsedCommand replyUnclaim = bot.parseOneBotEvent(groupEvent("[CQ:reply,id=90003] 退"));
+        assertNotNull(replyUnclaim);
+        assertEquals("unclaim", replyUnclaim.action());
+        assertEquals("90003", replyUnclaim.replyMessageId());
 
         // 2. 数组段格式短指令
         Map<String, Object> arrEv = Map.of(
@@ -142,15 +213,7 @@ class LiveTrackerRuleEngineAndBotTest {
         assertEquals(12, cmd2.seqNo());
 
         // 3. 倒装指令 & 退回指令
-        Map<String, Object> unclaimEv = Map.of(
-                "post_type", "message",
-                "message_type", "group",
-                "group_id", 123456L,
-                "user_id", 7777L,
-                "sender", Map.of("nickname", "张三"),
-                "message", "12 退回"
-        );
-        LiveTrackerBotService.ParsedCommand cmd3 = bot.parseOneBotEvent(unclaimEv);
+        LiveTrackerBotService.ParsedCommand cmd3 = bot.parseOneBotEvent(groupEvent("12 退回"));
         assertNotNull(cmd3);
         assertEquals("unclaim", cmd3.action());
         assertEquals(12, cmd3.seqNo());
@@ -181,88 +244,227 @@ class LiveTrackerRuleEngineAndBotTest {
         assertEquals(9, loc.seatNo());
         assertEquals("141 #009", loc.locationText());
 
-        // 6. 按需领单（领 / 领242 / 领 242 5 / 领5）、全核销（完）、全退回（退）、待发（待发），且不误触普通聊天
-        LiveTrackerBotService.ParsedCommand pullBare = bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "领"));
-        assertNotNull(pullBare);
-        assertEquals("pull", pullBare.action());
-        assertNull(pullBare.roomFilter());
-        assertNull(pullBare.pullCount());
-
-        LiveTrackerBotService.ParsedCommand pullRoom = bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "领242"));
-        assertNotNull(pullRoom);
-        assertEquals("pull", pullRoom.action());
-        assertEquals("242", pullRoom.roomFilter());
-        assertNull(pullRoom.pullCount());
-
-        LiveTrackerBotService.ParsedCommand pullRoomCount = bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "领 242机房 5"));
-        assertNotNull(pullRoomCount);
-        assertEquals("pull", pullRoomCount.action());
-        assertEquals("242", pullRoomCount.roomFilter());
-        assertEquals(5, pullRoomCount.pullCount());
-
-        LiveTrackerBotService.ParsedCommand pullCountOnly = bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "领 3"));
-        assertNotNull(pullCountOnly);
-        assertEquals("pull", pullCountOnly.action());
-        assertNull(pullCountOnly.roomFilter());
-        assertEquals(3, pullCountOnly.pullCount());
-
-        LiveTrackerBotService.ParsedCommand deliverAll = bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "完"));
+        // 6. 全局快捷指令保持有效：已送 / 完 / 退 / 待发
+        LiveTrackerBotService.ParsedCommand deliverAll = bot.parseOneBotEvent(groupEvent("完"));
         assertNotNull(deliverAll);
         assertEquals("deliver_all", deliverAll.action());
 
-        LiveTrackerBotService.ParsedCommand deliverOne = bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "完 18"));
+        LiveTrackerBotService.ParsedCommand deliverOne = bot.parseOneBotEvent(groupEvent("完 18"));
         assertNotNull(deliverOne);
         assertEquals("deliver", deliverOne.action());
         assertEquals(18, deliverOne.seqNo());
 
-        LiveTrackerBotService.ParsedCommand unclaimAll = bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "退"));
+        LiveTrackerBotService.ParsedCommand unclaimAll = bot.parseOneBotEvent(groupEvent("退"));
         assertNotNull(unclaimAll);
         assertEquals("unclaim_all", unclaimAll.action());
 
-        LiveTrackerBotService.ParsedCommand statusCmd = bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "待发"));
+        LiveTrackerBotService.ParsedCommand statusCmd = bot.parseOneBotEvent(groupEvent("待发"));
         assertNotNull(statusCmd);
         assertEquals("status", statusCmd.action());
-
-        // 普通闲聊不应误触发指令
-        assertNull(bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "领导好")));
-        assertNull(bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L, "sender", Map.of("nickname", "甲"), "message", "ok")));
     }
 
     @Test
-    void defaultFreshmenPresetUsesTieredPushFirstBloodOnLollipopPull() {
-        List<Map<String, Object>> rules = LiveTrackerRuleEngine.defaultFreshmen2026Rules();
-        Map<String, Object> fb = rules.stream().filter(r -> "first_blood".equals(r.get("type"))).findFirst().orElseThrow();
-        Map<String, Object> ms = rules.stream().filter(r -> "milestone".equals(r.get("type"))).findFirst().orElseThrow();
-        assertEquals(Boolean.TRUE, fb.get("notify_enabled"));
-        assertEquals(Boolean.FALSE, ms.get("notify_enabled"));
+    void parseRoomVolunteerCommandsPositiveAndNegativeBoundaries() {
+        LiveTrackerBotService bot = new LiveTrackerBotService(null, MAPPER);
+
+        // 1. 纯房号直发（单房 / 带后缀 / 多房空格或顿号 / 带楼栋名）
+        Map<String, List<String>> bindCases = new LinkedHashMap<>();
+        bindCases.put("242", List.of("242"));
+        bindCases.put("242房", List.of("242"));
+        bindCases.put("242号机房", List.of("242"));
+        bindCases.put("141 142", List.of("141", "142"));
+        bindCases.put("141、142", List.of("141", "142"));
+        bindCases.put("141,142", List.of("141", "142"));
+        bindCases.put("1号学院楼 242", List.of("1号学院楼 242"));
+        bindCases.put("1号学院楼 242房", List.of("1号学院楼 242"));
+        bindCases.put("141房 142", List.of("141", "142"));
+        // 2. 显式指令绑定
+        bindCases.put("我在 242", List.of("242"));
+        bindCases.put("我在242", List.of("242"));
+        bindCases.put("我在 A242", List.of("A242"));
+        bindCases.put("绑定 242", List.of("242"));
+        bindCases.put("绑定 1号学院楼 242", List.of("1号学院楼 242"));
+        bindCases.put("值守 242", List.of("242"));
+        bindCases.put("房间 242", List.of("242"));
+        bindCases.put("机房 242", List.of("242"));
+        bindCases.put("绑定 141 142", List.of("141", "142"));
+        bindCases.put("绑定 141、142", List.of("141", "142"));
+        bindCases.put("我在 1号学院楼 242", List.of("1号学院楼 242"));
+        bindCases.put("负责 141和142", List.of("141", "142"));
+
+        for (Map.Entry<String, List<String>> e : bindCases.entrySet()) {
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(groupEvent(e.getKey()));
+            assertNotNull(cmd, "应识别为绑定指令: " + e.getKey());
+            assertEquals("bind_rooms", cmd.action(), "动作应为 bind_rooms: " + e.getKey());
+            assertEquals(e.getValue(), cmd.roomTokens(), "解析机房列表不匹配: " + e.getKey());
+        }
+
+        // 3. 解绑指令（全部解绑 + 按机房局部解绑）
+        for (String text : List.of("解绑", "取消绑定", "退出值守", "下班", "取消值守")) {
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(groupEvent(text));
+            assertNotNull(cmd, "应识别为全量解绑: " + text);
+            assertEquals("unbind_rooms", cmd.action(), text);
+            assertTrue(cmd.roomTokens().isEmpty(), "无参解绑 roomTokens 应为空: " + text);
+        }
+        Map<String, List<String>> partialUnbindCases = new LinkedHashMap<>();
+        partialUnbindCases.put("解绑 242", List.of("242"));
+        partialUnbindCases.put("解绑242", List.of("242"));
+        partialUnbindCases.put("解绑 141 142", List.of("141", "142"));
+        partialUnbindCases.put("取消绑定 1号学院楼 242", List.of("1号学院楼 242"));
+        for (Map.Entry<String, List<String>> e : partialUnbindCases.entrySet()) {
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(groupEvent(e.getKey()));
+            assertNotNull(cmd, "应识别为局部解绑: " + e.getKey());
+            assertEquals("unbind_rooms", cmd.action(), e.getKey());
+            assertEquals(e.getValue(), cmd.roomTokens(), e.getKey());
+        }
+
+        // 4. 值班表查询指令
+        for (String text : List.of("值班", "值班表", "房间", "值守", "值守表", "机房", "绑定表", "谁在", "duty")) {
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(groupEvent(text));
+            assertNotNull(cmd, "应识别为值班表查询: " + text);
+            assertEquals("duty_list", cmd.action(), text);
+        }
+
+        // 5. 严格负例：1~2 位纯数字、已下线的「领」单指令、日常闲聊（含带前缀+楼栋词/房号词的闲聊）均绝不能误触发！
+        List<String> negatives = List.of(
+                "1", "12", "99", "1 2", "12 34", "绑定 12", "我在 9",
+                "领", "领单", "领 242", "领242", "领 242机房 5", "领 3",
+                "我在吃饭", "下班了", "房间里好热", "领导好", "ok", "收到", "好的", "我在路上", "解绑 12",
+                "我在机房门口", "我在考场外", "我在242门口等外卖", "负责考场卫生"
+        );
+        for (String text : negatives) {
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(groupEvent(text));
+            assertNull(cmd, "负例绝不应被解析为任何指令: 「" + text + "」，实际解析: " + cmd);
+        }
+    }
+
+    @Test
+    void roomNumberExtractionNormalizationAndBidirectionalMatchingBoundaries() {
+        // 1. 提取 3~4 位核心房号：截断 # 后座位号，不误提 012，不把 1141 截成 141
+        assertEquals("141", LiveTrackerBotService.extractRoomNumber("1号学院楼 141 #012"));
+        assertEquals("242", LiveTrackerBotService.extractRoomNumber("1号学院楼 242"));
+        assertEquals("242", LiveTrackerBotService.extractRoomNumber("242 #005"));
+        assertEquals("1141", LiveTrackerBotService.extractRoomNumber("1号学院楼 1141 #012"));
+        assertEquals("1141", LiveTrackerBotService.extractRoomNumber("1141"));
+        assertNull(LiveTrackerBotService.extractRoomNumber("未分配座位"));
+        assertNull(LiveTrackerBotService.extractRoomNumber("12"));
+
+        // 2. 双向规范匹配：242 <-> 1号学院楼 242，141 绝不误匹配 1141
+        assertTrue(LiveTrackerBotService.roomKeysMatch("242", "1号学院楼 242"));
+        assertTrue(LiveTrackerBotService.roomKeysMatch("1号学院楼 242", "242"));
+        assertTrue(LiveTrackerBotService.roomKeysMatch("242房", "1号学院楼 242 #012"));
+        assertTrue(LiveTrackerBotService.roomKeysMatch("141", "1号学院楼 141 #012"));
+
+        assertFalse(LiveTrackerBotService.roomKeysMatch("141", "1141"));
+        assertFalse(LiveTrackerBotService.roomKeysMatch("141", "1号学院楼 1141"));
+        assertFalse(LiveTrackerBotService.roomKeysMatch("1141", "1号学院楼 141"));
+        assertFalse(LiveTrackerBotService.roomKeysMatch("141", "242"));
+        assertFalse(LiveTrackerBotService.roomKeysMatch("141", "未分配机房"));
+        assertFalse(LiveTrackerBotService.roomKeysMatch("未分配座位", "未分配座位"));
+
+        // 3. 结合会话已知机房规范化（优先精确匹配，其次核心房号边界匹配，未导入座位表保留原 token）
+        List<String> knownRooms = List.of("1号学院楼 1141", "1号学院楼 141", "1号学院楼 242");
+        assertEquals("1号学院楼 242", LiveTrackerBotService.normalizeRoomKeyForSession("242", knownRooms));
+        assertEquals("1号学院楼 141", LiveTrackerBotService.normalizeRoomKeyForSession("141", knownRooms));
+        assertEquals("1号学院楼 1141", LiveTrackerBotService.normalizeRoomKeyForSession("1141", knownRooms));
+        assertEquals("141", LiveTrackerBotService.normalizeRoomKeyForSession("141", List.of("1号学院楼 1141")));
+        assertEquals("242", LiveTrackerBotService.normalizeRoomKeyForSession("242房", List.of()));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void sendOneBotGroupMessageBuildsStandardAtSegmentsFiltersInvalidQqsAndLogsMentions() throws Exception {
+        List<Map<String, Object>> capturedPayloads = Collections.synchronizedList(new ArrayList<>());
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/send_group_msg", exchange -> {
+            String raw = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            capturedPayloads.add(MAPPER.readValue(raw, Map.class));
+            byte[] resp = "{\"status\":\"ok\",\"retcode\":0,\"data\":{\"message_id\":77701}}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, resp.length);
+            try (var os = exchange.getResponseBody()) {
+                os.write(resp);
+            }
+        });
+        server.start();
+        try {
+            LiveTrackerPushLogRepository mockLogs = mock(LiveTrackerPushLogRepository.class);
+            when(mockLogs.save(any())).thenAnswer(inv -> inv.getArgument(0));
+            LiveTrackerBotService bot = new LiveTrackerBotService(mockLogs, MAPPER);
+
+            Map<String, Object> cfg = Map.of(
+                    "onebot_http_url", "http://127.0.0.1:" + server.getAddress().getPort(),
+                    "onebot_access_token", ""
+            );
+
+            // 1. 合法 QQ 去重保序 + 非法非数字/过短 QQ 严格过滤
+            List<String> sanitized = LiveTrackerBotService.sanitizeMentionQqs(
+                    Arrays.asList("100001", "not_a_qq", "1234", "100002", "100001", "  ", null, "100002 "));
+            assertEquals(List.of("100001", "100002"), sanitized);
+
+            LiveTrackerBotService.PushOutcome out1 = bot.sendOneBotGroupMessage(
+                    1L, cfg, null, "new_task", "999999", "任务正文内容",
+                    List.of("100001", "abc", "123", "100002", "100001"),
+                    List.of("志愿者甲", "志愿者乙"));
+            assertTrue(out1.ok());
+            assertEquals("77701", out1.remoteMessageId());
+
+            Map<String, Object> payload1 = capturedPayloads.get(0);
+            assertEquals(999999L, ((Number) payload1.get("group_id")).longValue());
+            assertInstanceOf(List.class, payload1.get("message"), "存在合法 QQ 时必须使用 OneBot v11 消息段数组");
+            List<Map<String, Object>> segments = (List<Map<String, Object>>) payload1.get("message");
+            assertEquals(5, segments.size());
+            assertEquals("at", segments.get(0).get("type"));
+            assertEquals(Map.of("qq", "100001"), segments.get(0).get("data"));
+            assertEquals("text", segments.get(1).get("type"));
+            assertEquals(Map.of("text", " "), segments.get(1).get("data"));
+            assertEquals("at", segments.get(2).get("type"));
+            assertEquals(Map.of("qq", "100002"), segments.get(2).get("data"));
+            assertEquals("text", segments.get(3).get("type"));
+            assertEquals(Map.of("text", "\n"), segments.get(3).get("data"));
+            assertEquals("text", segments.get(4).get("type"));
+            assertEquals(Map.of("text", "任务正文内容"), segments.get(4).get("data"));
+
+            // 2. 全部是非法 QQ 时退化为纯文本字符串，不发送任何 at 消息段
+            LiveTrackerBotService.PushOutcome out2 = bot.sendOneBotGroupMessage(
+                    1L, cfg, null, "new_task", "999999", "无合法QQ正文",
+                    List.of("bad_qq", "999"), List.of());
+            assertTrue(out2.ok());
+            Map<String, Object> payload2 = capturedPayloads.get(1);
+            assertEquals("无合法QQ正文", payload2.get("message"));
+
+            // 3. message == null 且带 mentionQqs 时防 NPE（正常发送空正文 text 段）
+            LiveTrackerBotService.PushOutcome out3 = assertDoesNotThrow(() -> bot.sendOneBotGroupMessage(
+                    1L, cfg, null, "new_task", "999999", null,
+                    List.of("100001"), List.of("志愿者甲")));
+            assertTrue(out3.ok());
+            Map<String, Object> payload3 = capturedPayloads.get(2);
+            assertInstanceOf(List.class, payload3.get("message"));
+            List<Map<String, Object>> segs3 = (List<Map<String, Object>>) payload3.get("message");
+            assertEquals(3, segs3.size());
+            assertEquals(Map.of("qq", "100001"), segs3.get(0).get("data"));
+            assertEquals(Map.of("text", "\n"), segs3.get(1).get("data"));
+            assertEquals(Map.of("text", ""), segs3.get(2).get("data"));
+
+            // 4. 验证 push_logs 记录了可读 @ 信息与 [AT:...]
+            ArgumentCaptor<LiveTrackerPushLog> logCaptor = ArgumentCaptor.forClass(LiveTrackerPushLog.class);
+            verify(mockLogs, times(3)).save(logCaptor.capture());
+            String loggedMsg1 = logCaptor.getAllValues().get(0).getMessage();
+            assertTrue(loggedMsg1.contains("@志愿者甲 @志愿者乙"), loggedMsg1);
+            assertTrue(loggedMsg1.contains("[AT:100001,100002]"), loggedMsg1);
+            assertTrue(loggedMsg1.contains("任务正文内容"), loggedMsg1);
+            assertEquals("无合法QQ正文", logCaptor.getAllValues().get(1).getMessage());
+            assertTrue(logCaptor.getAllValues().get(2).getMessage().contains("[AT:100001]"));
+        } finally {
+            server.stop(0);
+        }
     }
 
     @Test
     void setMessageEmojiLikeSendsExactNapCatPayloadAndHandlesNegativeMessageId() throws Exception {
         List<String> capturedBodies = Collections.synchronizedList(new ArrayList<>());
         List<String> capturedAuth = Collections.synchronizedList(new ArrayList<>());
-        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
-                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/set_msg_emoji_like", exchange -> {
             capturedAuth.add(exchange.getRequestHeaders().getFirst("Authorization"));
             String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
@@ -277,7 +479,7 @@ class LiveTrackerRuleEngineAndBotTest {
         server.start();
         try {
             int port = server.getAddress().getPort();
-            LiveTrackerBotService bot = new LiveTrackerBotService(null, new com.fasterxml.jackson.databind.ObjectMapper());
+            LiveTrackerBotService bot = new LiveTrackerBotService(null, MAPPER);
             Map<String, Object> cfg = new LinkedHashMap<>();
             cfg.put("onebot_enabled", true);
             cfg.put("emoji_react_enabled", true);
@@ -286,7 +488,7 @@ class LiveTrackerRuleEngineAndBotTest {
 
             assertTrue(bot.setMessageEmojiLike(cfg, "-1430394283", "124", true));
             assertTrue(bot.setMessageEmojiLike(cfg, "-1430394283", "124", false));
-            assertTrue(bot.setMessageEmojiLike(cfg, "-1430394283", "9989", true));
+            assertTrue(bot.setMessageEmojiLike(cfg, "-1430394283", "76", true));
 
             assertEquals(3, capturedBodies.size());
             assertEquals("Bearer tok123", capturedAuth.get(0));
@@ -294,28 +496,15 @@ class LiveTrackerRuleEngineAndBotTest {
             assertTrue(capturedBodies.get(0).contains("\"emoji_id\":\"124\""));
             assertTrue(capturedBodies.get(0).contains("\"set\":true"));
             assertTrue(capturedBodies.get(1).contains("\"set\":false"));
-            assertTrue(capturedBodies.get(2).contains("\"emoji_id\":\"9989\""));
+            assertTrue(capturedBodies.get(2).contains("\"emoji_id\":\"76\""));
         } finally {
             server.stop(0);
         }
     }
 
     @Test
-    void shouldAutoPushTaskOnlyAllowsFirstBloodWhenNotifyEnabled() {
-        assertTrue(LiveTrackerService.shouldAutoPushTask("first_blood", true));
-        assertFalse(LiveTrackerService.shouldAutoPushTask("first_blood", false));
-        // 硬约束：即使历史遗留会话把 milestone / problem_balloon 的 notify_enabled 设为 true，也绝不自动推群
-        assertFalse(LiveTrackerService.shouldAutoPushTask("milestone", true));
-        assertFalse(LiveTrackerService.shouldAutoPushTask("milestone", false));
-        assertFalse(LiveTrackerService.shouldAutoPushTask("problem_balloon", true));
-        assertFalse(LiveTrackerService.shouldAutoPushTask("problem_balloon", false));
-        assertFalse(LiveTrackerService.shouldAutoPushTask(null, true));
-        assertFalse(LiveTrackerService.shouldAutoPushTask("", true));
-    }
-
-    @Test
-    void formattedMessagesUseYiSongConsistentlyWithoutLegacyWanPrompts() {
-        LiveTrackerBotService bot = new LiveTrackerBotService(null, new com.fasterxml.jackson.databind.ObjectMapper());
+    void formattedMessagesUseYiSongAndThumbsUpLegendWithoutLegacyWanOrPullCopy() {
+        LiveTrackerBotService bot = new LiveTrackerBotService(null, MAPPER);
 
         LiveTrackerTask fbTask = LiveTrackerTask.builder()
                 .seqNo(7)
@@ -347,44 +536,56 @@ class LiveTrackerRuleEngineAndBotTest {
                 .triggerTimeSec(600)
                 .build();
 
-        String newTaskMsg = bot.formatNewTaskMessage(fbTask);
-        assertTrue(newTaskMsg.contains("「接 7」"), newTaskMsg);
-        assertTrue(newTaskMsg.contains("「已送 7」"), newTaskMsg);
-        assertTrue(newTaskMsg.contains("「接」「已送」"), newTaskMsg);
-        assertFalse(newTaskMsg.contains("「完"), "formatNewTaskMessage 不应再提示「完」: " + newTaskMsg);
+        // 1. 有值守志愿者的新任务消息：展示值守人，不显示无人绑定轻提示，图例含 👍=已送达
+        String boundTaskMsg = bot.formatNewTaskMessage(fbTask, List.of("志愿者甲", "志愿者乙"));
+        assertTrue(boundTaskMsg.contains("值守：志愿者甲、志愿者乙"), boundTaskMsg);
+        assertTrue(boundTaskMsg.contains("「接 7」"), boundTaskMsg);
+        assertTrue(boundTaskMsg.contains("「已送 7」"), boundTaskMsg);
+        assertTrue(boundTaskMsg.contains("「接」「已送」"), boundTaskMsg);
+        assertTrue(boundTaskMsg.contains("👌=配送中 · 👍=已送达"), boundTaskMsg);
+        assertFalse(boundTaskMsg.contains("⚠️ 该机房暂无绑定志愿者"), boundTaskMsg);
 
-        String pullFreshMsg = bot.formatPullBatchMessage("小张", "242", List.of(msTask), 0);
-        assertTrue(pullFreshMsg.contains("「已送」"), pullFreshMsg);
-        assertTrue(pullFreshMsg.contains("「已送 编号」"), pullFreshMsg);
-        assertFalse(pullFreshMsg.contains("「完"), "formatPullBatchMessage(prev=0) 不应再提示「完」: " + pullFreshMsg);
-
-        String pullWithPrevMsg = bot.formatPullBatchMessage("小张", "242", List.of(msTask), 2);
-        assertTrue(pullWithPrevMsg.contains("共有 3 单"), pullWithPrevMsg);
-        assertTrue(pullWithPrevMsg.contains("回复「已送」将一次性全部核销"), pullWithPrevMsg);
-        assertTrue(pullWithPrevMsg.contains("「已送 编号」"), pullWithPrevMsg);
-        assertFalse(pullWithPrevMsg.contains("「完"), "formatPullBatchMessage(prev>0) 不应再提示「完」: " + pullWithPrevMsg);
+        // 2. 无人绑定机房的新任务消息：底部带轻提示
+        String unboundTaskMsg = bot.formatNewTaskMessage(msTask, List.of());
+        assertFalse(unboundTaskMsg.contains("值守："), unboundTaskMsg);
+        assertTrue(unboundTaskMsg.contains("⚠️ 该机房暂无绑定志愿者"), unboundTaskMsg);
+        assertTrue(unboundTaskMsg.contains("👌=配送中 · 👍=已送达"), unboundTaskMsg);
 
         Map<String, List<LiveTrackerTask>> pendingByRoom = new LinkedHashMap<>();
         pendingByRoom.put("242", List.of(msTask));
         String statusMsg = bot.formatQueueStatusMessage(pendingByRoom, List.of(fbTask), 2);
         assertTrue(statusMsg.contains("送完发「已送」全核销"), statusMsg);
-        assertFalse(statusMsg.contains("「完"), "formatQueueStatusMessage 不应再提示「完」: " + statusMsg);
+
+        String backlogMsg = bot.formatBacklogRemindMessage(pendingByRoom, Map.of("242", 5L), Map.of("242", List.of("志愿者甲")));
+        assertTrue(backlogMsg.contains("送完发「已送」核销"), backlogMsg);
+        assertTrue(backlogMsg.contains("👌=配送中 · 👍=已送达"), backlogMsg);
+        assertTrue(backlogMsg.contains("值守：志愿者甲"), backlogMsg);
 
         String overdueMsg = bot.formatOverdueRemindMessage("小张", List.of(msTask), 10);
         assertTrue(overdueMsg.contains("请发「已送」核销"), overdueMsg);
-        assertFalse(overdueMsg.contains("「完"), "formatOverdueRemindMessage 不应再提示「完」: " + overdueMsg);
+
+        String deliverAllMsg = bot.formatDeliverAllMessage("小张", List.of(msTask));
+        String unclaimAllMsg = bot.formatUnclaimAllMessage("小张", List.of(msTask));
+        String bindMsg = bot.formatBindRoomsMessage("小张", List.of("1号学院楼 242"));
+        String dutyMsg = bot.formatDutyListMessage(Map.of("1号学院楼 242", List.of("小张")));
+
+        // 全链路防回退：绝不含旧「完」提示、绝不含发「领」/发『领』残留、绝不含 ✅=已送达
+        for (String msg : List.of(boundTaskMsg, unboundTaskMsg, statusMsg, backlogMsg, overdueMsg,
+                deliverAllMsg, unclaimAllMsg, bindMsg, dutyMsg)) {
+            assertFalse(msg.contains("「完"), "不应再提示「完」: " + msg);
+            assertFalse(msg.contains("发「领」") || msg.contains("发『领』") || msg.contains("「领"),
+                    "不应残留「领」单引导文案: " + msg);
+            assertFalse(msg.contains("✅=已送达"), "表态图例不应残留 ✅=已送达: " + msg);
+        }
     }
 
     @Test
     void parseOneBotEventAcceptsBothYiSongAndWanAliases() {
-        LiveTrackerBotService bot = new LiveTrackerBotService(null, new com.fasterxml.jackson.databind.ObjectMapper());
+        LiveTrackerBotService bot = new LiveTrackerBotService(null, MAPPER);
 
         // 全局全核销：已送 / 已送达 / 完 / 完成
         for (String text : List.of("已送", "已送达", "完", "完成")) {
-            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(Map.of(
-                    "post_type", "message", "message_type", "group",
-                    "group_id", 123456L, "user_id", 1111L,
-                    "sender", Map.of("nickname", "甲"), "message", text));
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(groupEvent(text));
             assertNotNull(cmd, "应识别全核销指令: " + text);
             assertEquals("deliver_all", cmd.action(), "指令动作应为 deliver_all: " + text);
             assertNull(cmd.seqNo());
@@ -392,10 +593,7 @@ class LiveTrackerRuleEngineAndBotTest {
 
         // 带编号单条核销（正装 + #号 + 倒装）：已送 / 完 均须兼容
         for (String text : List.of("已送 12", "已送 #12", "12 已送", "完 12", "完 #12", "12 完")) {
-            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(Map.of(
-                    "post_type", "message", "message_type", "group",
-                    "group_id", 123456L, "user_id", 1111L,
-                    "sender", Map.of("nickname", "甲"), "message", text));
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(groupEvent(text));
             assertNotNull(cmd, "应识别单条核销指令: " + text);
             assertEquals("deliver", cmd.action(), "指令动作应为 deliver: " + text);
             assertEquals(12, cmd.seqNo(), "编号应为 12: " + text);
@@ -403,10 +601,7 @@ class LiveTrackerRuleEngineAndBotTest {
 
         // 引用回复无编号短语：已送 / 完 均须兼容
         for (String text : List.of("[CQ:reply,id=90001] 已送", "[CQ:reply,id=90001] 完")) {
-            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(Map.of(
-                    "post_type", "message", "message_type", "group",
-                    "group_id", 123456L, "user_id", 1111L,
-                    "sender", Map.of("nickname", "甲"), "message", text));
+            LiveTrackerBotService.ParsedCommand cmd = bot.parseOneBotEvent(groupEvent(text));
             assertNotNull(cmd, "应识别引用核销指令: " + text);
             assertEquals("deliver", cmd.action());
             assertEquals("90001", cmd.replyMessageId());
@@ -415,7 +610,7 @@ class LiveTrackerRuleEngineAndBotTest {
     }
 
     @Test
-    void schedulerTickRunsCheckRemindersOnlyForThrottledReplaySessions() {
+    void schedulerTickRunsCheckRemindersForThrottledAndLegacyMissingModeReplaySessions() {
         LiveTrackerSessionRepository mockRepo = mock(LiveTrackerSessionRepository.class);
         LiveTrackerService mockService = mock(LiveTrackerService.class);
 
@@ -429,27 +624,40 @@ class LiveTrackerRuleEngineAndBotTest {
                 .mode("replay")
                 .botConfig(Map.of("replay_send_mode", "test_group_throttled"))
                 .build();
-        LiveTrackerSession nullCfgReplay = LiveTrackerSession.builder()
+        LiveTrackerSession legacyMissingModeReplay = LiveTrackerSession.builder()
                 .id(103L)
+                .mode("replay")
+                .botConfig(Map.of("onebot_enabled", true, "test_group_id", "999999"))
+                .build();
+        LiveTrackerSession emergencyStoppedReplay = LiveTrackerSession.builder()
+                .id(104L)
+                .mode("replay")
+                .botConfig(Map.of("replay_send_mode", "test_group_throttled", "emergency_stopped", true))
+                .build();
+        LiveTrackerSession nullCfgReplay = LiveTrackerSession.builder()
+                .id(105L)
                 .mode("replay")
                 .botConfig(null)
                 .build();
 
         when(mockRepo.findByModeAndAutoRefreshEnabledTrue("live")).thenReturn(List.of());
-        when(mockRepo.findByMode("replay")).thenReturn(List.of(silentReplay, throttledReplay, nullCfgReplay));
+        when(mockRepo.findByMode("replay")).thenReturn(List.of(
+                silentReplay, throttledReplay, legacyMissingModeReplay, emergencyStoppedReplay, nullCfgReplay));
 
         LiveTrackerScheduler scheduler = new LiveTrackerScheduler(mockRepo, mockService);
         scheduler.tick();
 
         verify(mockService, times(1)).checkReminders(102L);
+        verify(mockService, times(1)).checkReminders(103L);
         verify(mockService, never()).checkReminders(101L);
-        verify(mockService, never()).checkReminders(103L);
+        verify(mockService, never()).checkReminders(104L);
+        verify(mockService, never()).checkReminders(105L);
         verify(mockService, never()).syncSession(anyLong(), anyBoolean());
     }
 
     @Test
     void resolveTargetGroupIdNeverFallsBackToDefaultGroupInTestModeAndSupportsNegativeReplyId() {
-        LiveTrackerBotService bot = new LiveTrackerBotService(null, new com.fasterxml.jackson.databind.ObjectMapper());
+        LiveTrackerBotService bot = new LiveTrackerBotService(null, MAPPER);
 
         // 空 test_group_id + 非空 default_group_id：useTestGroup=true 严禁回退发往正式群
         Map<String, Object> cfg = new LinkedHashMap<>();
@@ -459,12 +667,8 @@ class LiveTrackerRuleEngineAndBotTest {
         assertEquals("888888", bot.resolveTargetGroupId(cfg, "242", "242 #001", false));
 
         // 负数 message_id 引用回复（NTQQ/NapCat 有符号 32 位消息 ID）
-        LiveTrackerBotService.ParsedCommand negReply = bot.parseOneBotEvent(Map.of(
-                "post_type", "message", "message_type", "group",
-                "group_id", 123456L, "user_id", 1111L,
-                "sender", Map.of("nickname", "甲"),
-                "message", "[CQ:reply,id=-2147483001] 已送"
-        ));
+        LiveTrackerBotService.ParsedCommand negReply = bot.parseOneBotEvent(
+                groupEvent("[CQ:reply,id=-2147483001] 已送"));
         assertNotNull(negReply);
         assertEquals("deliver", negReply.action());
         assertEquals("-2147483001", negReply.replyMessageId());

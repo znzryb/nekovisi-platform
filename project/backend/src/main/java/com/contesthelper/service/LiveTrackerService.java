@@ -43,6 +43,7 @@ public class LiveTrackerService {
     private final LiveTrackerSessionRepository sessions;
     private final LiveTrackerTaskRepository tasks;
     private final LiveTrackerPushLogRepository pushLogs;
+    private final LiveTrackerRoomVolunteerRepository roomVolunteers;
     private final ContestRepository contests;
     private final OjConfigRepository ojConfigs;
     private final ContestAccountRepository contestAccounts;
@@ -63,12 +64,19 @@ public class LiveTrackerService {
     private final ConcurrentHashMap<Long, LocalDateTime> lastBacklogRemindAt = new ConcurrentHashMap<>();
     /** 已发送过超时在途提醒的任务 ID 集合（sessionId -> Set<taskId>） */
     private final ConcurrentHashMap<Long, Set<Long>> remindedOverdueTaskIds = new ConcurrentHashMap<>();
+    /** 机器人群消息当前已贴表态状态缓存（"sessionId:botMessageId" -> 当前 emojiId，"" 表示无表态） */
+    private final ConcurrentHashMap<String, String> messageEmojiState = new ConcurrentHashMap<>();
+    /** 撤除旧表情与贴上新表情之间的间隔（毫秒），测试可通过 package-private setter 置 0 */
+    private volatile long emojiSwitchDelayMs = 200L;
+    /** 贴新表情失败时的单次轻重试间隔（毫秒），测试可通过 package-private setter 置 0 */
+    private volatile long emojiRetryDelayMs = 250L;
 
     public LiveTrackerService(AppProperties props,
                               ObjectMapper mapper,
                               LiveTrackerSessionRepository sessions,
                               LiveTrackerTaskRepository tasks,
                               LiveTrackerPushLogRepository pushLogs,
+                              LiveTrackerRoomVolunteerRepository roomVolunteers,
                               ContestRepository contests,
                               OjConfigRepository ojConfigs,
                               ContestAccountRepository contestAccounts,
@@ -86,6 +94,7 @@ public class LiveTrackerService {
         this.sessions = sessions;
         this.tasks = tasks;
         this.pushLogs = pushLogs;
+        this.roomVolunteers = roomVolunteers;
         this.contests = contests;
         this.ojConfigs = ojConfigs;
         this.contestAccounts = contestAccounts;
@@ -98,6 +107,14 @@ public class LiveTrackerService {
         this.domjudgeClient = domjudgeClient;
         this.rollcallSlotService = rollcallSlotService;
         this.botService = botService;
+    }
+
+    void setEmojiSwitchDelayMs(long delayMs) {
+        this.emojiSwitchDelayMs = Math.max(0L, delayMs);
+    }
+
+    void setEmojiRetryDelayMs(long delayMs) {
+        this.emojiRetryDelayMs = Math.max(0L, delayMs);
     }
 
     // ==================== 会话 CRUD ====================
@@ -289,14 +306,16 @@ public class LiveTrackerService {
             }
             pushLogs.deleteBySessionId(id);
             tasks.deleteBySessionId(id);
+            roomVolunteers.deleteBySessionId(id);
             sessions.deleteById(id);
             lastBacklogRemindAt.remove(id);
             remindedOverdueTaskIds.remove(id);
+            clearEmojiStateForSession(id);
             deleteSessionDir(id);
         }
     }
 
-    /** 重置会话下的任务与推送日志（适合测试演练后清空重新来）。 */
+    /** 重置会话下的任务与推送日志（保留机房志愿者绑定，适合测试演练后清空重新来）。 */
     @Transactional
     public Map<String, Object> resetTasks(Long id, boolean reEvaluate) {
         synchronized (lockFor(id)) {
@@ -305,6 +324,7 @@ public class LiveTrackerService {
             tasks.deleteBySessionId(id);
             lastBacklogRemindAt.remove(id);
             remindedOverdueTaskIds.remove(id);
+            clearEmojiStateForSession(id);
             s.setBaselineTimeSec(null);
             s.setDataRevision(s.getDataRevision() + 1);
             s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
@@ -418,11 +438,10 @@ public class LiveTrackerService {
     }
 
     /**
-     * 只有首 A 气球（first_blood）允许主动逐条推送到群；
-     * 棒棒糖（milestone）等非首 A 任务永远静默入库排队，只通过「领」按需批量拉取与积压轻提醒触发。
+     * 只要规则开启了主动推送（notify_enabled == true），即自动逐条推送到群（覆盖首 A、棒棒糖、普通气球等）。
      */
     static boolean shouldAutoPushTask(String ruleType, boolean ruleNotifyEnabled) {
-        return "first_blood".equals(ruleType) && ruleNotifyEnabled;
+        return ruleNotifyEnabled;
     }
 
     /**
@@ -501,7 +520,9 @@ public class LiveTrackerService {
                         syncMessageEmojiStatus(session, existing.getBotMessageId());
                         if (Boolean.TRUE.equals(existing.getNotified()) && !isEmergencyStopped(session)) {
                             String msg = botService.formatCancelMessage(existing, reason);
-                            botService.pushTaskNotification(session, existing, "rejudge_cancel", msg, useTestGroup, false);
+                            MentionTarget mentions = resolveCancelMentions(session.getId(), existing);
+                            botService.pushTaskNotification(session, existing, "rejudge_cancel", msg,
+                                    useTestGroup, false, mentions.qqs(), mentions.names());
                         }
                     }
                 } else if (Boolean.TRUE.equals(existing.getRejudgeAnomaly())) {
@@ -514,7 +535,7 @@ public class LiveTrackerService {
             }
         }
 
-        // 2. 新增（或恢复）期望任务：仅首 A 气球加入自动推送队列；棒棒糖等非首 A 任务永远静默入库排队供「领」
+        // 2. 新增（或恢复）期望任务：凡开启 notify_enabled 的规则任务均加入自动推送队列
         List<LiveTrackerTask> toNotify = new ArrayList<>();
         for (LiveTrackerRuleEngine.DesiredTask d : desiredList) {
             LiveTrackerTask existing = existingByKey.get(d.dedupeKey());
@@ -604,8 +625,10 @@ public class LiveTrackerService {
             if (isEmergencyStopped(s)) {
                 return Map.of("ok", false, "skipped", true, "reason", "emergency_stopped");
             }
-            String sendMode = s.getBotConfig() == null ? "silent" : strOr(s.getBotConfig().get("replay_send_mode"), "silent");
-            if (!"test_group_throttled".equals(sendMode)) {
+            String sendMode = s.getBotConfig() == null
+                    ? "test_group_throttled"
+                    : strOr(s.getBotConfig().get("replay_send_mode"), "test_group_throttled").trim();
+            if ("silent".equalsIgnoreCase(sendMode)) {
                 return Map.of("ok", true, "skipped", true, "reason", "replay_silent");
             }
             // 安全护栏：回放发群必须显式配置 test_group_id，严禁回退发往 default_group_id（正式志愿者群）
@@ -639,15 +662,18 @@ public class LiveTrackerService {
         if (Boolean.TRUE.equals(task.getNotified())) {
             return;
         }
+        MentionTarget mentions = resolveDutyMentionsForTask(session.getId(), task);
         String prefix = (useTestGroup && "replay".equals(session.getMode())) ? "【历史演练】" : "";
-        String msg = prefix + botService.formatNewTaskMessage(task);
+        String msg = prefix + botService.formatNewTaskMessage(task, mentions.names());
         LiveTrackerBotService.PushOutcome outcome =
-                botService.pushTaskNotification(session, task, "new_task", msg, useTestGroup, false);
+                botService.pushTaskNotification(session, task, "new_task", msg, useTestGroup, false,
+                        mentions.qqs(), mentions.names());
         if (outcome.ok() && !"simulated".equals(outcome.channel())) {
             task.setNotified(true);
             task.setNotifiedAt(LocalDateTime.now(ZoneOffset.UTC));
             if (outcome.remoteMessageId() != null) {
                 task.setBotMessageId(outcome.remoteMessageId());
+                messageEmojiState.put(emojiStateKey(session.getId(), outcome.remoteMessageId()), "");
             }
             if ("onebot".equals(outcome.channel()) && outcome.target() != null && !outcome.target().isBlank()) {
                 task.setBotGroupId(outcome.target());
@@ -680,13 +706,121 @@ public class LiveTrackerService {
         LiveTrackerDataset ds = readDataset(id);
         List<LiveTrackerTask> taskList = tasks.findBySessionIdOrderBySeqNoDesc(id);
         List<LiveTrackerPushLog> logList = pushLogs.findTop200BySessionIdOrderByCreatedAtDescIdDesc(id);
+        List<LiveTrackerRoomVolunteer> volunteerList = roomVolunteers.findBySessionIdOrderByRoomKeyAscUpdatedAtAsc(id);
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("session", s);
         out.put("dataset", ds);
         out.put("tasks", taskList);
         out.put("push_logs", logList);
+        out.put("room_volunteers", volunteerList);
         return out;
+    }
+
+    // ==================== 志愿者分机房值守绑定管理 ====================
+
+    public List<LiveTrackerRoomVolunteer> listRoomVolunteers(Long sessionId) {
+        getSession(sessionId);
+        return roomVolunteers.findBySessionIdOrderByRoomKeyAscUpdatedAtAsc(sessionId);
+    }
+
+    public Map<String, Object> upsertRoomVolunteers(Long sessionId, Map<String, Object> body) {
+        synchronized (lockFor(sessionId)) {
+            LiveTrackerSession session = getSession(sessionId);
+            String volunteerQq = strOr(body.get("volunteer_qq"), "").trim();
+            if (!LiveTrackerBotService.isValidQq(volunteerQq)) {
+                throw ApiException.badRequest("志愿者 QQ 号须为 5~15 位纯数字");
+            }
+            String volunteerName = truncate(strOr(body.get("volunteer_name"), volunteerQq).trim(), 120);
+            if (volunteerName.isEmpty()) volunteerName = volunteerQq;
+            boolean replaceExisting = boolVal(body.get("replace_existing"), false);
+
+            List<String> rawRoomInputs = new ArrayList<>();
+            if (body.get("room_keys") instanceof Collection<?> col) {
+                for (Object item : col) {
+                    if (item != null && !String.valueOf(item).isBlank()) {
+                        rawRoomInputs.add(String.valueOf(item).trim());
+                    }
+                }
+            }
+            if (rawRoomInputs.isEmpty() && body.get("room_key") != null) {
+                String single = String.valueOf(body.get("room_key")).trim();
+                if (!single.isEmpty()) {
+                    List<String> split = LiveTrackerBotService.splitRoomTokens(single, false);
+                    if (!split.isEmpty()) {
+                        rawRoomInputs.addAll(split);
+                    } else {
+                        rawRoomInputs.add(single);
+                    }
+                }
+            }
+
+            List<String> knownRooms = collectKnownRooms(sessionId);
+            LinkedHashSet<String> normalizedRooms = new LinkedHashSet<>();
+            for (String raw : rawRoomInputs) {
+                String norm = truncate(LiveTrackerBotService.normalizeRoomKeyForSession(raw, knownRooms).trim(), 120);
+                if (!norm.isEmpty()) {
+                    normalizedRooms.add(norm);
+                }
+            }
+            if (normalizedRooms.isEmpty()) {
+                throw ApiException.badRequest("请提供至少一个有效机房（room_key 或 room_keys）");
+            }
+
+            List<LiveTrackerRoomVolunteer> savedItems = applyVolunteerRoomBinding(
+                    sessionId, volunteerQq, volunteerName, new ArrayList<>(normalizedRooms), replaceExisting);
+
+            session.setDataRevision(session.getDataRevision() + 1);
+            session.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+            sessions.save(session);
+
+            List<LiveTrackerRoomVolunteer> all = roomVolunteers.findBySessionIdOrderByRoomKeyAscUpdatedAtAsc(sessionId);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("bound_rooms", new ArrayList<>(normalizedRooms));
+            out.put("items", savedItems);
+            out.put("room_volunteers", all);
+            out.put("data_revision", session.getDataRevision());
+            return out;
+        }
+    }
+
+    public Map<String, Object> deleteRoomVolunteer(Long sessionId, Long volunteerId) {
+        synchronized (lockFor(sessionId)) {
+            LiveTrackerSession session = getSession(sessionId);
+            LiveTrackerRoomVolunteer existing = roomVolunteers.findById(volunteerId)
+                    .filter(v -> sessionId.equals(v.getSessionId()))
+                    .orElseThrow(() -> ApiException.notFound("机房志愿者绑定记录不存在"));
+            roomVolunteers.delete(existing);
+
+            session.setDataRevision(session.getDataRevision() + 1);
+            session.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+            sessions.save(session);
+
+            List<LiveTrackerRoomVolunteer> all = roomVolunteers.findBySessionIdOrderByRoomKeyAscUpdatedAtAsc(sessionId);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("deleted_id", volunteerId);
+            out.put("room_volunteers", all);
+            out.put("data_revision", session.getDataRevision());
+            return out;
+        }
+    }
+
+    @Transactional
+    public Map<String, Object> clearRoomVolunteers(Long sessionId) {
+        synchronized (lockFor(sessionId)) {
+            LiveTrackerSession session = getSession(sessionId);
+            roomVolunteers.deleteBySessionId(sessionId);
+            session.setDataRevision(session.getDataRevision() + 1);
+            session.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+            sessions.save(session);
+            return Map.of(
+                    "ok", true,
+                    "room_volunteers", List.of(),
+                    "data_revision", session.getDataRevision()
+            );
+        }
     }
 
     public LiveTrackerTask applyTaskAction(Long sessionId, Long taskId, String action, String actor, String actorQq) {
@@ -869,7 +1003,7 @@ public class LiveTrackerService {
         }
         LiveTrackerBotService.ParsedCommand cmd = botService.parseOneBotEvent(fakeEvent);
         if (cmd == null) {
-            throw ApiException.badRequest("未识别到有效群指令（示例：「领」「领 242」「已送」「待发」「接 1」「已送 1」「退 1」）");
+            throw ApiException.badRequest("未识别到有效群指令（示例：「242」「我在 242」「解绑」「值班」「接 1」「已送 1」「已送」「退 1」「待发」）");
         }
         return executeInboundCommand(List.of(s), cmd, true);
     }
@@ -877,14 +1011,16 @@ public class LiveTrackerService {
     private Map<String, Object> executeInboundCommand(List<LiveTrackerSession> authorizedSessions,
                                                       LiveTrackerBotService.ParsedCommand cmd,
                                                       boolean simulated) {
-        // 0. 批量领单 / 名下全核销 / 名下全退回 / 队列进度查询
-        if (Set.of("pull", "deliver_all", "unclaim_all", "status").contains(cmd.action())) {
+        // 0. 志愿者分机房绑定/解绑/值班表 + 名下全核销/全退回/进度查询
+        if (Set.of("bind_rooms", "unbind_rooms", "duty_list", "deliver_all", "unclaim_all", "status").contains(cmd.action())) {
             LiveTrackerSession targetSession = resolveSessionForGroup(authorizedSessions, cmd.groupId(), simulated);
             if (targetSession == null) {
                 return Map.of("ok", true, "handled", false, "reason", "session_not_matched");
             }
             return switch (cmd.action()) {
-                case "pull" -> executePullCommand(targetSession.getId(), cmd, simulated);
+                case "bind_rooms" -> executeBindRoomsCommand(targetSession.getId(), cmd, simulated);
+                case "unbind_rooms" -> executeUnbindRoomsCommand(targetSession.getId(), cmd, simulated);
+                case "duty_list" -> executeDutyListCommand(targetSession.getId(), cmd, simulated);
                 case "deliver_all" -> executeDeliverAllCommand(targetSession.getId(), cmd, simulated);
                 case "unclaim_all" -> executeUnclaimAllCommand(targetSession.getId(), cmd, simulated);
                 case "status" -> executeStatusCommand(targetSession.getId(), cmd, simulated);
@@ -892,7 +1028,7 @@ public class LiveTrackerService {
             };
         }
 
-        // 1. 若带引用 reply_message_id，优先按 bot_message_id 精准定位任务（兼容单条首 A 与批次领单消息）
+        // 1. 若带引用 reply_message_id，优先按 bot_message_id 精准定位任务
         LiveTrackerTask targetTask = null;
         LiveTrackerSession targetSession = null;
         Set<Long> allowedSessionIds = new HashSet<>();
@@ -984,126 +1120,143 @@ public class LiveTrackerService {
         return null;
     }
 
-    /**
-     * 按需拉取领单（Pull）：同机房打包、按座位顺路排序、原子防撞单，并给派发消息贴 👌 表态图标。
-     */
-    private Map<String, Object> executePullCommand(Long sid,
-                                                   LiveTrackerBotService.ParsedCommand cmd,
-                                                   boolean simulated) {
+    /** 志愿者群内发房号（如 242 / 我在 242 / 141 142）：先清除原绑定，再写入新值守机房（支持一房多人、单人换房/兼管）。 */
+    private Map<String, Object> executeBindRoomsCommand(Long sid,
+                                                        LiveTrackerBotService.ParsedCommand cmd,
+                                                        boolean simulated) {
         synchronized (lockFor(sid)) {
             LiveTrackerSession session = getSession(sid);
-            Map<String, Object> cfg = session.getBotConfig() == null ? Map.of() : session.getBotConfig();
-            int defaultBatchSize = clampInt(toInt(cfg.get("pull_batch_size"), 4), 1, 6);
-            int maxPerVolunteer = clampInt(toInt(cfg.get("pull_max_per_volunteer"), 8), 1, 20);
-            int requestedCount = cmd.pullCount() != null ? clampInt(cmd.pullCount(), 1, 6) : defaultBatchSize;
+            String qq = strOr(cmd.senderQq(), "").trim();
+            String name = strOr(cmd.senderName(), qq.isEmpty() ? "志愿者" : qq).trim();
+            if (qq.isEmpty()) {
+                return Map.of("ok", true, "handled", false, "reason", "missing_sender_qq");
+            }
 
-            List<LiveTrackerTask> allClaimed = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "claimed");
-            List<LiveTrackerTask> myClaimed = allClaimed.stream()
-                    .filter(t -> isClaimedByVolunteer(t, cmd.senderQq(), cmd.senderName()))
-                    .toList();
-
-            if (myClaimed.size() >= maxPerVolunteer) {
-                StringBuilder warn = new StringBuilder();
-                warn.append("⚠️ ").append(cmd.senderName()).append(" 你手头已有 ").append(myClaimed.size())
-                        .append(" 单正在配送中（已达单人上限 ").append(maxPerVolunteer)
-                        .append(" 单），请先送完发「已送」核销后再继续「领」～\n当前在途：\n");
-                for (LiveTrackerTask t : myClaimed) {
-                    warn.append("• #").append(t.getSeqNo()).append("  ")
-                            .append(LiveTrackerBotService.buildLocationDisplay(t))
-                            .append("  ").append(t.getTeamName()).append('\n');
+            List<String> knownRooms = collectKnownRooms(sid);
+            LinkedHashSet<String> normalizedRooms = new LinkedHashSet<>();
+            for (String raw : cmd.roomTokens()) {
+                String norm = LiveTrackerBotService.normalizeRoomKeyForSession(raw, knownRooms);
+                if (!norm.isEmpty()) {
+                    normalizedRooms.add(norm);
                 }
-                String ack = warn.toString().trim();
-                sendGroupReply(session, null, "pull_batch", cmd.groupId(), ack, simulated);
-                return Map.of("ok", true, "handled", true, "changed", false, "action", "pull", "ack_message", ack);
+            }
+            if (normalizedRooms.isEmpty()) {
+                return Map.of("ok", true, "handled", false, "reason", "no_valid_room");
             }
 
-            List<LiveTrackerTask> pendingAll = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "pending");
-            List<LiveTrackerTask> pendingPullable = pendingAll.stream()
-                    .filter(t -> !"first_blood".equals(t.getRuleType()))
-                    .toList();
-            List<LiveTrackerTask> pendingFb = pendingAll.stream()
-                    .filter(t -> "first_blood".equals(t.getRuleType()))
-                    .toList();
-
-            if (pendingPullable.isEmpty()) {
-                String ack = pendingFb.isEmpty()
-                        ? "ℹ️ 目前暂无待领棒棒糖，大家可以稍作休息～（发「待发」可随时查看队列）"
-                        : "ℹ️ 目前暂无待领棒棒糖；另有 " + pendingFb.size()
-                        + " 条首 A 气球待认领（请发「接 编号」或引用首 A 消息回复「接」）";
-                sendGroupReply(session, null, "pull_batch", cmd.groupId(), ack, simulated);
-                return Map.of("ok", true, "handled", true, "changed", false, "action", "pull", "ack_message", ack);
-            }
-
-            Map<String, List<LiveTrackerTask>> byRoom = groupTasksByRoom(pendingPullable);
-            String chosenRoom = chooseRoomForPull(byRoom, cmd.roomFilter(), resolveGroupRoomPattern(cfg, cmd.groupId()));
-
-            if (chosenRoom == null) {
-                String otherSummary = byRoom.entrySet().stream()
-                        .map(e -> e.getKey() + "(" + e.getValue().size() + ")")
-                        .collect(java.util.stream.Collectors.joining(" · "));
-                String ack = "ℹ️ 【" + cmd.roomFilter() + "】机房目前暂无待领棒棒糖。\n"
-                        + "当前其他机房待领：" + otherSummary + "\n"
-                        + "👉 发「领」可自动领最急机房，或发「领 " + byRoom.keySet().iterator().next() + "」指定领取";
-                sendGroupReply(session, null, "pull_batch", cmd.groupId(), ack, simulated);
-                return Map.of("ok", true, "handled", true, "changed", false, "action", "pull", "ack_message", ack);
-            }
-
-            int allowed = Math.min(requestedCount, maxPerVolunteer - myClaimed.size());
-            List<LiveTrackerTask> roomQueue = new ArrayList<>(byRoom.get(chosenRoom));
-            // 先按等待最久挑出前 allowed 单，再按座位号升序排好顺路路线
-            roomQueue.sort(Comparator
-                    .comparing(LiveTrackerTask::getCreatedAt, Comparator.nullsLast(Comparator.naturalOrder()))
-                    .thenComparing(LiveTrackerTask::getSeqNo));
-            List<LiveTrackerTask> picked = new ArrayList<>(roomQueue.subList(0, Math.min(allowed, roomQueue.size())));
-            picked.sort(Comparator
-                    .comparing(LiveTrackerTask::getSeatNo, Comparator.nullsLast(Comparator.naturalOrder()))
-                    .thenComparing(t -> strOr(t.getLocationText(), ""))
-                    .thenComparing(LiveTrackerTask::getSeqNo));
-
-            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
-            for (LiveTrackerTask t : picked) {
-                t.setStatus("claimed");
-                t.setClaimedBy(cmd.senderName());
-                t.setClaimedByQq(cmd.senderQq());
-                t.setClaimedAt(now);
-                t.setUpdatedAt(now);
-            }
-            picked = tasks.saveAll(picked);
-
+            List<String> boundRoomList = new ArrayList<>(normalizedRooms);
+            applyVolunteerRoomBinding(sid, qq, name, boundRoomList, true);
             session.setDataRevision(session.getDataRevision() + 1);
+            session.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
             sessions.save(session);
 
-            String ack = botService.formatPullBatchMessage(cmd.senderName(), chosenRoom, picked, myClaimed.size());
-            LiveTrackerBotService.PushOutcome outcome =
-                    sendGroupReply(session, picked.get(0), "pull_batch", cmd.groupId(), ack, simulated);
+            String ack = botService.formatBindRoomsMessage(name, boundRoomList);
+            sendGroupReply(session, null, "room_bind", cmd.groupId(), ack, simulated, List.of(qq), List.of(name));
 
-            if (!simulated && outcome != null && outcome.ok()
-                    && outcome.remoteMessageId() != null && !outcome.remoteMessageId().isBlank()) {
-                for (LiveTrackerTask t : picked) {
-                    t.setNotified(true);
-                    t.setNotifiedAt(now);
-                    t.setBotMessageId(outcome.remoteMessageId());
-                    t.setBotGroupId(cmd.groupId());
-                    t.setUpdatedAt(now);
-                }
-                picked = tasks.saveAll(picked);
-                syncMessageEmojiStatus(session, outcome.remoteMessageId());
-            }
-
+            List<LiveTrackerRoomVolunteer> all = roomVolunteers.findBySessionIdOrderByRoomKeyAscUpdatedAtAsc(sid);
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("ok", true);
             out.put("handled", true);
             out.put("changed", true);
-            out.put("action", "pull");
-            out.put("room", chosenRoom);
-            out.put("count", picked.size());
+            out.put("action", "bind_rooms");
+            out.put("volunteer_qq", qq);
+            out.put("volunteer_name", name);
+            out.put("bound_rooms", boundRoomList);
             out.put("ack_message", ack);
-            out.put("tasks", picked);
+            out.put("room_volunteers", all);
             return out;
         }
     }
 
-    /** 发「已送」一键核销该志愿者名下全部在途任务，明确逐条列出，并同步把原消息表态从 👌 换成 ✅。 */
+    /** 志愿者群内发「解绑 / 下班 / 解绑 242」：全部解绑或按机房局部解绑。 */
+    private Map<String, Object> executeUnbindRoomsCommand(Long sid,
+                                                          LiveTrackerBotService.ParsedCommand cmd,
+                                                          boolean simulated) {
+        synchronized (lockFor(sid)) {
+            LiveTrackerSession session = getSession(sid);
+            String qq = strOr(cmd.senderQq(), "").trim();
+            String name = strOr(cmd.senderName(), qq.isEmpty() ? "志愿者" : qq).trim();
+            if (qq.isEmpty()) {
+                return Map.of("ok", true, "handled", false, "reason", "missing_sender_qq");
+            }
+
+            List<LiveTrackerRoomVolunteer> existing = roomVolunteers.findBySessionIdAndVolunteerQq(sid, qq);
+            List<LiveTrackerRoomVolunteer> toDelete = new ArrayList<>();
+            List<String> remainingRooms = new ArrayList<>();
+
+            if (cmd.roomTokens().isEmpty()) {
+                toDelete.addAll(existing);
+            } else {
+                List<String> knownRooms = collectKnownRooms(sid);
+                List<String> targets = cmd.roomTokens().stream()
+                        .map(tok -> LiveTrackerBotService.normalizeRoomKeyForSession(tok, knownRooms))
+                        .filter(s -> !s.isEmpty())
+                        .toList();
+                for (LiveTrackerRoomVolunteer v : existing) {
+                    boolean matched = targets.stream().anyMatch(t -> LiveTrackerBotService.roomKeysMatch(v.getRoomKey(), t));
+                    if (matched) {
+                        toDelete.add(v);
+                    } else {
+                        remainingRooms.add(v.getRoomKey());
+                    }
+                }
+            }
+
+            List<String> removedRooms = toDelete.stream().map(LiveTrackerRoomVolunteer::getRoomKey).distinct().toList();
+            if (!toDelete.isEmpty()) {
+                roomVolunteers.deleteAll(toDelete);
+                session.setDataRevision(session.getDataRevision() + 1);
+                session.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+                sessions.save(session);
+            }
+
+            String ack = botService.formatUnbindRoomsMessage(name, removedRooms, remainingRooms);
+            sendGroupReply(session, null, "room_unbind", cmd.groupId(), ack, simulated, List.of(qq), List.of(name));
+
+            List<LiveTrackerRoomVolunteer> all = roomVolunteers.findBySessionIdOrderByRoomKeyAscUpdatedAtAsc(sid);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("handled", true);
+            out.put("changed", !removedRooms.isEmpty());
+            out.put("action", "unbind_rooms");
+            out.put("removed_rooms", removedRooms);
+            out.put("remaining_rooms", remainingRooms);
+            out.put("ack_message", ack);
+            out.put("room_volunteers", all);
+            return out;
+        }
+    }
+
+    /** 志愿者群内发「值班 / 值班表 / 值守表」查询当前各机房绑定值守人员。 */
+    private Map<String, Object> executeDutyListCommand(Long sid,
+                                                       LiveTrackerBotService.ParsedCommand cmd,
+                                                       boolean simulated) {
+        synchronized (lockFor(sid)) {
+            LiveTrackerSession session = getSession(sid);
+            List<LiveTrackerRoomVolunteer> all = roomVolunteers.findBySessionIdOrderByRoomKeyAscUpdatedAtAsc(sid);
+            Map<String, List<String>> byRoom = new LinkedHashMap<>();
+            for (LiveTrackerRoomVolunteer v : all) {
+                List<String> names = byRoom.computeIfAbsent(v.getRoomKey(), k -> new ArrayList<>());
+                String display = strOr(v.getVolunteerName(), v.getVolunteerQq());
+                if (!names.contains(display)) {
+                    names.add(display);
+                }
+            }
+            String ack = botService.formatDutyListMessage(byRoom);
+            sendGroupReply(session, null, "duty_list", cmd.groupId(), ack, simulated);
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("handled", true);
+            out.put("changed", false);
+            out.put("action", "duty_list");
+            out.put("ack_message", ack);
+            out.put("room_volunteers", all);
+            return out;
+        }
+    }
+
+    /** 发「已送」一键核销该志愿者名下全部在途任务，明确逐条列出，并同步把原消息表态从 👌 换成 👍。 */
     private Map<String, Object> executeDeliverAllCommand(Long sid,
                                                          LiveTrackerBotService.ParsedCommand cmd,
                                                          boolean simulated) {
@@ -1113,7 +1266,7 @@ public class LiveTrackerService {
                     .filter(t -> isClaimedByVolunteer(t, cmd.senderQq(), cmd.senderName()))
                     .toList();
             if (myClaimed.isEmpty()) {
-                String ack = "ℹ️ " + cmd.senderName() + " 你当前没有正在配送中的任务（发「领」或「领 房号」可领取棒棒糖）";
+                String ack = "ℹ️ " + cmd.senderName() + " 你当前没有正在配送中的任务（可发「待发」查看待认领任务）";
                 sendGroupReply(session, null, "reply_ack", cmd.groupId(), ack, simulated);
                 return Map.of("ok", true, "handled", true, "changed", false, "action", "deliver_all", "ack_message", ack);
             }
@@ -1313,7 +1466,8 @@ public class LiveTrackerService {
             }
             boolean isReplay = "replay".equals(session.getMode());
             if (isReplay) {
-                if (!"test_group_throttled".equals(strOr(cfg.get("replay_send_mode"), "silent"))) {
+                String sendMode = strOr(cfg.get("replay_send_mode"), "test_group_throttled").trim();
+                if ("silent".equalsIgnoreCase(sendMode)) {
                     return;
                 }
             } else if (!"live".equals(session.getMode())) {
@@ -1330,7 +1484,7 @@ public class LiveTrackerService {
 
             LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
 
-            // 1. 棒棒糖/非首 A 待领积压轻提醒
+            // 1. 未认领待送积压提醒（覆盖所有 pending 任务，按机房汇总并 @ 积压机房的已绑定志愿者）
             if (boolVal(cfg.get("backlog_remind_enabled"), true)) {
                 int minWaitMinutes = clampInt(toInt(cfg.get("backlog_remind_minutes"), 3), 1, 60);
                 int minCount = clampInt(toInt(cfg.get("backlog_remind_count"), 5), 1, 50);
@@ -1340,14 +1494,11 @@ public class LiveTrackerService {
                         || java.time.Duration.between(lastSent, now).getSeconds() >= cooldownSec;
 
                 if (cooldownOk) {
-                    List<LiveTrackerTask> pendingPullable = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "pending")
-                            .stream()
-                            .filter(t -> !"first_blood".equals(t.getRuleType()))
-                            .toList();
-                    if (!pendingPullable.isEmpty()) {
-                        Map<String, List<LiveTrackerTask>> byRoom = groupTasksByRoom(pendingPullable);
+                    List<LiveTrackerTask> pendingAll = tasks.findBySessionIdAndStatusOrderBySeqNoAsc(sid, "pending");
+                    if (!pendingAll.isEmpty()) {
+                        Map<String, List<LiveTrackerTask>> byRoom = groupTasksByRoom(pendingAll);
                         Map<String, Long> oldestMinutesByRoom = new LinkedHashMap<>();
-                        boolean shouldRemind = false;
+                        List<String> backloggedRooms = new ArrayList<>();
                         for (Map.Entry<String, List<LiveTrackerTask>> e : byRoom.entrySet()) {
                             long oldestMin = e.getValue().stream()
                                     .map(LiveTrackerTask::getCreatedAt)
@@ -1357,14 +1508,38 @@ public class LiveTrackerService {
                                     .orElse(0L);
                             oldestMinutesByRoom.put(e.getKey(), oldestMin);
                             if (oldestMin >= minWaitMinutes || e.getValue().size() >= minCount) {
-                                shouldRemind = true;
+                                backloggedRooms.add(e.getKey());
                             }
                         }
-                        if (shouldRemind && !isEmergencyStopped(session)) {
+                        if (!backloggedRooms.isEmpty() && !isEmergencyStopped(session)) {
+                            List<LiveTrackerRoomVolunteer> allVols =
+                                    roomVolunteers.findBySessionIdOrderByRoomKeyAscUpdatedAtAsc(sid);
+                            Map<String, List<String>> volunteersByRoom = new LinkedHashMap<>();
+                            LinkedHashSet<String> mentionQqs = new LinkedHashSet<>();
+                            LinkedHashSet<String> mentionNames = new LinkedHashSet<>();
+                            for (String room : byRoom.keySet()) {
+                                List<LiveTrackerRoomVolunteer> matched = matchVolunteersForRoom(allVols, room);
+                                if (!matched.isEmpty()) {
+                                    List<String> names = matched.stream()
+                                            .map(v -> strOr(v.getVolunteerName(), v.getVolunteerQq()))
+                                            .distinct()
+                                            .toList();
+                                    volunteersByRoom.put(room, names);
+                                    if (backloggedRooms.contains(room)) {
+                                        for (LiveTrackerRoomVolunteer v : matched) {
+                                            if (v.getVolunteerQq() != null && !v.getVolunteerQq().isBlank()) {
+                                                mentionQqs.add(v.getVolunteerQq().trim());
+                                            }
+                                            mentionNames.add(strOr(v.getVolunteerName(), v.getVolunteerQq()));
+                                        }
+                                    }
+                                }
+                            }
                             String prefix = isReplay ? "【历史演练】" : "";
-                            String msg = prefix + botService.formatBacklogRemindMessage(byRoom, oldestMinutesByRoom);
+                            String msg = prefix + botService.formatBacklogRemindMessage(byRoom, oldestMinutesByRoom, volunteersByRoom);
                             LiveTrackerBotService.PushOutcome out = botService.sendOneBotGroupMessage(
-                                    sid, cfg, null, "backlog_remind", targetGroup, msg);
+                                    sid, cfg, null, "backlog_remind", targetGroup, msg,
+                                    new ArrayList<>(mentionQqs), new ArrayList<>(mentionNames));
                             if (out.ok()) {
                                 lastBacklogRemindAt.put(sid, now);
                             }
@@ -1373,7 +1548,7 @@ public class LiveTrackerService {
                 }
             }
 
-            // 2. 在途超时未核销提醒（按志愿者聚合，每人仅提醒一次直到退回/核销）
+            // 2. 在途超时未核销提醒（按认领人聚合，直接使用 claimedByQq 真实 @ 认领人本人）
             if (boolVal(cfg.get("overdue_remind_enabled"), true) && !isEmergencyStopped(session)) {
                 int overdueMin = clampInt(toInt(cfg.get("overdue_remind_minutes"), 10), 2, 120);
                 Set<Long> alreadyReminded = remindedOverdueTaskIds.computeIfAbsent(
@@ -1384,20 +1559,27 @@ public class LiveTrackerService {
                     if (t.getClaimedAt() == null || alreadyReminded.contains(t.getId())) continue;
                     long heldMin = java.time.Duration.between(t.getClaimedAt(), now).toMinutes();
                     if (heldMin >= overdueMin) {
-                        String key = strOr(t.getClaimedBy(), "志愿者");
+                        String key = (t.getClaimedByQq() != null && !t.getClaimedByQq().isBlank())
+                                ? ("qq:" + t.getClaimedByQq().trim())
+                                : ("name:" + strOr(t.getClaimedBy(), "志愿者"));
                         overdueByVolunteer.computeIfAbsent(key, k -> new ArrayList<>()).add(t);
                     }
                 }
-                for (Map.Entry<String, List<LiveTrackerTask>> e : overdueByVolunteer.entrySet()) {
+                for (List<LiveTrackerTask> overdueTasks : overdueByVolunteer.values()) {
                     if (isEmergencyStopped(session)) {
                         break;
                     }
+                    LiveTrackerTask first = overdueTasks.get(0);
+                    String volunteerName = strOr(first.getClaimedBy(), "志愿者");
+                    String volunteerQq = strOr(first.getClaimedByQq(), "").trim();
+                    List<String> mentionQqs = volunteerQq.isEmpty() ? List.of() : List.of(volunteerQq);
+                    List<String> mentionNames = volunteerQq.isEmpty() ? List.of() : List.of(volunteerName);
                     String prefix = isReplay ? "【历史演练】" : "";
-                    String msg = prefix + botService.formatOverdueRemindMessage(e.getKey(), e.getValue(), overdueMin);
+                    String msg = prefix + botService.formatOverdueRemindMessage(volunteerName, overdueTasks, overdueMin);
                     LiveTrackerBotService.PushOutcome out = botService.sendOneBotGroupMessage(
-                            sid, cfg, e.getValue().get(0), "overdue_remind", targetGroup, msg);
+                            sid, cfg, first, "overdue_remind", targetGroup, msg, mentionQqs, mentionNames);
                     if (out.ok()) {
-                        for (LiveTrackerTask t : e.getValue()) {
+                        for (LiveTrackerTask t : overdueTasks) {
                             alreadyReminded.add(t.getId());
                         }
                     }
@@ -1407,8 +1589,8 @@ public class LiveTrackerService {
     }
 
     /**
-     * 同步某条机器人群消息下方的表情表态小图标（👌=配送中 / ✅=已送达 / 无标=待认领或已撤回）。
-     * 兼容单条首 A 消息与多任务批次「领」单消息。
+     * 同步某条机器人群消息下方的表情表态小图标（👌=124 配送中 / 👍=76 已送达 / 无标=待认领或已撤回）。
+     * 维护已贴表态缓存，避免对未贴过的表情盲目 set=false；切换表情时在撤旧与贴新间插入短延迟并支持单次轻重试。
      */
     private void syncMessageEmojiStatus(LiveTrackerSession session, String botMessageId) {
         if (session == null || botMessageId == null || botMessageId.isBlank() || isEmergencyStopped(session)) {
@@ -1419,31 +1601,239 @@ public class LiveTrackerService {
             return;
         }
         String claimedEmoji = strOr(cfg.get("emoji_claimed_id"), "124").trim();
-        String deliveredEmoji = strOr(cfg.get("emoji_delivered_id"), "9989").trim();
+        String deliveredEmoji = resolveDeliveredEmojiId(cfg);
 
         List<LiveTrackerTask> related = tasks.findBySessionIdAndBotMessageId(session.getId(), botMessageId).stream()
                 .filter(t -> !"cancelled".equals(t.getStatus()))
                 .toList();
 
+        String targetEmoji;
         if (related.isEmpty()) {
-            botService.setMessageEmojiLike(cfg, botMessageId, claimedEmoji, false);
-            botService.setMessageEmojiLike(cfg, botMessageId, deliveredEmoji, false);
+            targetEmoji = "";
+        } else {
+            boolean allDelivered = related.stream().allMatch(t -> "delivered".equals(t.getStatus()));
+            boolean anyClaimed = related.stream().anyMatch(t -> "claimed".equals(t.getStatus()));
+            if (allDelivered) {
+                targetEmoji = deliveredEmoji;
+            } else if (anyClaimed) {
+                targetEmoji = claimedEmoji;
+            } else {
+                targetEmoji = "";
+            }
+        }
+
+        String stateKey = emojiStateKey(session.getId(), botMessageId);
+        String currentEmoji = messageEmojiState.get(stateKey);
+        if (currentEmoji != null && currentEmoji.equals(targetEmoji)) {
             return;
         }
 
-        boolean allDelivered = related.stream().allMatch(t -> "delivered".equals(t.getStatus()));
-        boolean anyClaimed = related.stream().anyMatch(t -> "claimed".equals(t.getStatus()));
-
-        if (allDelivered) {
-            botService.setMessageEmojiLike(cfg, botMessageId, claimedEmoji, false);
-            botService.setMessageEmojiLike(cfg, botMessageId, deliveredEmoji, true);
-        } else if (anyClaimed) {
-            botService.setMessageEmojiLike(cfg, botMessageId, deliveredEmoji, false);
-            botService.setMessageEmojiLike(cfg, botMessageId, claimedEmoji, true);
+        boolean removedAny = false;
+        boolean removedKnownOld = false;
+        if (currentEmoji != null) {
+            if (!currentEmoji.isEmpty()) {
+                removedKnownOld = botService.setMessageEmojiLike(cfg, botMessageId, currentEmoji, false);
+                removedAny = true;
+            }
         } else {
-            botService.setMessageEmojiLike(cfg, botMessageId, claimedEmoji, false);
-            botService.setMessageEmojiLike(cfg, botMessageId, deliveredEmoji, false);
+            // 进程重启后首次切换（未知旧状态）：稳妥撤除可能残留的另一种表情
+            if (targetEmoji.isEmpty()) {
+                botService.setMessageEmojiLike(cfg, botMessageId, claimedEmoji, false);
+                sleepQuietly(emojiSwitchDelayMs);
+                botService.setMessageEmojiLike(cfg, botMessageId, deliveredEmoji, false);
+                removedAny = true;
+            } else {
+                String opposite = targetEmoji.equals(deliveredEmoji) ? claimedEmoji : deliveredEmoji;
+                if (!opposite.equals(targetEmoji)) {
+                    botService.setMessageEmojiLike(cfg, botMessageId, opposite, false);
+                    removedAny = true;
+                }
+            }
         }
+
+        if (targetEmoji.isEmpty()) {
+            if (currentEmoji == null || currentEmoji.isEmpty() || removedKnownOld) {
+                messageEmojiState.put(stateKey, "");
+            }
+            return;
+        }
+
+        if (removedAny) {
+            sleepQuietly(emojiSwitchDelayMs);
+        }
+
+        boolean applied = botService.setMessageEmojiLike(cfg, botMessageId, targetEmoji, true);
+        if (!applied) {
+            sleepQuietly(emojiRetryDelayMs);
+            applied = botService.setMessageEmojiLike(cfg, botMessageId, targetEmoji, true);
+        }
+        if (applied) {
+            messageEmojiState.put(stateKey, targetEmoji);
+        } else if (removedKnownOld) {
+            // 撤旧已成功但贴新两次均失败：清空缓存为 ""（无表态），避免残留旧表态导致后续切回旧状态被误跳过
+            messageEmojiState.put(stateKey, "");
+        }
+    }
+
+    /** 运行时兜底：若配置中仍残留旧默认 9989（Unicode ✅），自动视为 QQ 原生系统表情 76（👍 赞）。 */
+    static String resolveDeliveredEmojiId(Map<String, Object> cfg) {
+        String id = cfg == null ? "76" : strOr(cfg.get("emoji_delivered_id"), "76").trim();
+        if (id.isEmpty() || "9989".equals(id)) {
+            return "76";
+        }
+        return id;
+    }
+
+    private static String emojiStateKey(Long sessionId, String botMessageId) {
+        return sessionId + ":" + botMessageId.trim();
+    }
+
+    private void clearEmojiStateForSession(Long sessionId) {
+        String prefix = sessionId + ":";
+        messageEmojiState.keySet().removeIf(k -> k.startsWith(prefix));
+    }
+
+    private static void sleepQuietly(long ms) {
+        if (ms <= 0L) return;
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private record MentionTarget(List<String> qqs, List<String> names) {
+        static final MentionTarget EMPTY = new MentionTarget(List.of(), List.of());
+    }
+
+    private List<String> collectKnownRooms(Long sessionId) {
+        LinkedHashSet<String> known = new LinkedHashSet<>();
+        LiveTrackerDataset ds = readDataset(sessionId);
+        if (ds != null) {
+            if (ds.rooms() != null) {
+                for (LiveTrackerDataset.RoomLayoutItem r : ds.rooms()) {
+                    if (r.roomName() != null && !r.roomName().isBlank()) {
+                        known.add(r.roomName().trim());
+                    }
+                }
+            }
+            if (ds.teams() != null) {
+                for (LiveTrackerDataset.TeamItem t : ds.teams()) {
+                    if (t.roomName() != null && !t.roomName().isBlank()) {
+                        known.add(t.roomName().trim());
+                    }
+                }
+            }
+        }
+        for (LiveTrackerTask t : tasks.findBySessionIdOrderBySeqNoAsc(sessionId)) {
+            String rk = resolveRoomKey(t);
+            if (!"未分配机房".equals(rk)) {
+                known.add(rk);
+            }
+        }
+        return new ArrayList<>(known);
+    }
+
+    private List<LiveTrackerRoomVolunteer> applyVolunteerRoomBinding(Long sessionId,
+                                                                     String volunteerQq,
+                                                                     String volunteerName,
+                                                                     List<String> targetRooms,
+                                                                     boolean replaceExisting) {
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        String safeQq = truncate(strOr(volunteerQq, "").trim(), 64);
+        String safeName = truncate(strOr(volunteerName, safeQq).trim(), 120);
+        if (safeName.isEmpty()) safeName = safeQq;
+
+        List<LiveTrackerRoomVolunteer> existing = roomVolunteers.findBySessionIdAndVolunteerQq(sessionId, safeQq);
+        Map<String, LiveTrackerRoomVolunteer> existingByRoom = new LinkedHashMap<>();
+        for (LiveTrackerRoomVolunteer v : existing) {
+            existingByRoom.put(v.getRoomKey(), v);
+        }
+
+        LinkedHashSet<String> targetSet = new LinkedHashSet<>();
+        for (String rawRoom : targetRooms) {
+            if (rawRoom == null) continue;
+            String safeRoom = truncate(rawRoom.trim(), 120);
+            if (!safeRoom.isEmpty()) {
+                targetSet.add(safeRoom);
+            }
+        }
+        if (replaceExisting) {
+            List<LiveTrackerRoomVolunteer> toDelete = existing.stream()
+                    .filter(v -> !targetSet.contains(v.getRoomKey()))
+                    .toList();
+            if (!toDelete.isEmpty()) {
+                roomVolunteers.deleteAll(toDelete);
+            }
+        }
+
+        List<LiveTrackerRoomVolunteer> result = new ArrayList<>();
+        for (String roomKey : targetSet) {
+            LiveTrackerRoomVolunteer entity = existingByRoom.get(roomKey);
+            if (entity == null) {
+                entity = roomVolunteers.findBySessionIdAndRoomKeyAndVolunteerQq(sessionId, roomKey, safeQq).orElse(null);
+            }
+            if (entity != null) {
+                entity.setVolunteerName(safeName);
+                entity.setUpdatedAt(now);
+            } else {
+                entity = LiveTrackerRoomVolunteer.builder()
+                        .sessionId(sessionId)
+                        .roomKey(roomKey)
+                        .volunteerQq(safeQq)
+                        .volunteerName(safeName)
+                        .createdAt(now)
+                        .updatedAt(now)
+                        .build();
+            }
+            result.add(roomVolunteers.save(entity));
+        }
+        return result;
+    }
+
+    private MentionTarget resolveDutyMentionsForTask(Long sessionId, LiveTrackerTask task) {
+        if (task == null) return MentionTarget.EMPTY;
+        String taskRoom = resolveRoomKey(task);
+        if ("未分配机房".equals(taskRoom)) return MentionTarget.EMPTY;
+        List<LiveTrackerRoomVolunteer> all = roomVolunteers.findBySessionIdOrderByRoomKeyAscUpdatedAtAsc(sessionId);
+        List<LiveTrackerRoomVolunteer> matched = matchVolunteersForRoom(all, taskRoom);
+        if (matched.isEmpty()) return MentionTarget.EMPTY;
+        LinkedHashSet<String> qqs = new LinkedHashSet<>();
+        LinkedHashSet<String> names = new LinkedHashSet<>();
+        for (LiveTrackerRoomVolunteer v : matched) {
+            if (v.getVolunteerQq() != null && !v.getVolunteerQq().isBlank()) {
+                qqs.add(v.getVolunteerQq().trim());
+            }
+            names.add(strOr(v.getVolunteerName(), v.getVolunteerQq()));
+        }
+        return new MentionTarget(new ArrayList<>(qqs), new ArrayList<>(names));
+    }
+
+    private MentionTarget resolveCancelMentions(Long sessionId, LiveTrackerTask task) {
+        if (task == null) return MentionTarget.EMPTY;
+        if (task.getClaimedByQq() != null && !task.getClaimedByQq().isBlank()) {
+            String qq = task.getClaimedByQq().trim();
+            String name = strOr(task.getClaimedBy(), qq);
+            return new MentionTarget(List.of(qq), List.of(name));
+        }
+        return resolveDutyMentionsForTask(sessionId, task);
+    }
+
+    private static List<LiveTrackerRoomVolunteer> matchVolunteersForRoom(List<LiveTrackerRoomVolunteer> all, String roomKey) {
+        if (all == null || all.isEmpty() || roomKey == null || roomKey.isBlank() || "未分配机房".equals(roomKey)) {
+            return List.of();
+        }
+        List<LiveTrackerRoomVolunteer> matched = new ArrayList<>();
+        Set<String> seenQq = new HashSet<>();
+        for (LiveTrackerRoomVolunteer v : all) {
+            if (LiveTrackerBotService.roomKeysMatch(v.getRoomKey(), roomKey)) {
+                String dedupe = strOr(v.getVolunteerQq(), String.valueOf(v.getId()));
+                if (seenQq.add(dedupe)) {
+                    matched.add(v);
+                }
+            }
+        }
+        return matched;
     }
 
     private LiveTrackerBotService.PushOutcome sendGroupReply(LiveTrackerSession session,
@@ -1452,14 +1842,26 @@ public class LiveTrackerService {
                                                              String groupId,
                                                              String message,
                                                              boolean simulated) {
+        return sendGroupReply(session, task, eventType, groupId, message, simulated, List.of(), List.of());
+    }
+
+    private LiveTrackerBotService.PushOutcome sendGroupReply(LiveTrackerSession session,
+                                                             LiveTrackerTask task,
+                                                             String eventType,
+                                                             String groupId,
+                                                             String message,
+                                                             boolean simulated,
+                                                             List<String> mentionQqs,
+                                                             List<String> mentionNames) {
         if (isEmergencyStopped(session)) {
             return null;
         }
         if (simulated) {
-            return botService.pushTaskNotification(session, task, eventType, message, true, true);
+            return botService.pushTaskNotification(session, task, eventType, message, true, true, mentionQqs, mentionNames);
         }
         if (groupId != null && !groupId.isBlank()) {
-            return botService.sendOneBotGroupMessage(session.getId(), session.getBotConfig(), task, eventType, groupId, message);
+            return botService.sendOneBotGroupMessage(session.getId(), session.getBotConfig(), task, eventType,
+                    groupId, message, mentionQqs, mentionNames);
         }
         return null;
     }
@@ -1501,73 +1903,6 @@ public class LiveTrackerService {
         return "未分配机房";
     }
 
-    private static String chooseRoomForPull(Map<String, List<LiveTrackerTask>> byRoom,
-                                            String explicitFilter,
-                                            String groupRoutePattern) {
-        if (byRoom.isEmpty()) return null;
-        if (explicitFilter != null && !explicitFilter.isBlank()) {
-            String q = explicitFilter.trim().toLowerCase(Locale.ROOT);
-            // 优先精确匹配，其次包含匹配（如 "242" 命中 "1号学院楼 242"）
-            for (String room : byRoom.keySet()) {
-                if (room.toLowerCase(Locale.ROOT).equals(q)) return room;
-            }
-            List<String> matched = byRoom.keySet().stream()
-                    .filter(r -> r.toLowerCase(Locale.ROOT).contains(q))
-                    .toList();
-            if (matched.isEmpty()) return null;
-            return pickMostUrgentRoom(byRoom, matched);
-        }
-        if (groupRoutePattern != null && !groupRoutePattern.isBlank()) {
-            String gp = groupRoutePattern.trim().toLowerCase(Locale.ROOT);
-            List<String> matched = byRoom.keySet().stream()
-                    .filter(r -> r.toLowerCase(Locale.ROOT).contains(gp))
-                    .toList();
-            if (!matched.isEmpty()) {
-                return pickMostUrgentRoom(byRoom, matched);
-            }
-        }
-        return pickMostUrgentRoom(byRoom, new ArrayList<>(byRoom.keySet()));
-    }
-
-    private static String pickMostUrgentRoom(Map<String, List<LiveTrackerTask>> byRoom, Collection<String> candidates) {
-        String best = null;
-        LocalDateTime bestOldest = null;
-        int bestCount = -1;
-        for (String room : candidates) {
-            List<LiveTrackerTask> list = byRoom.get(room);
-            if (list == null || list.isEmpty()) continue;
-            LocalDateTime oldest = list.stream()
-                    .map(LiveTrackerTask::getCreatedAt)
-                    .filter(Objects::nonNull)
-                    .min(Comparator.naturalOrder())
-                    .orElse(LocalDateTime.MAX);
-            int cnt = list.size();
-            boolean better = best == null
-                    || oldest.isBefore(bestOldest)
-                    || (oldest.equals(bestOldest) && cnt > bestCount);
-            if (better) {
-                best = room;
-                bestOldest = oldest;
-                bestCount = cnt;
-            }
-        }
-        return best;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static String resolveGroupRoomPattern(Map<String, Object> cfg, String groupId) {
-        if (cfg == null || groupId == null || groupId.isBlank()) return null;
-        if (cfg.get("room_group_routes") instanceof List<?> routes) {
-            for (Object item : routes) {
-                if (item instanceof Map<?, ?> m && groupId.equals(strOr(m.get("group_id"), "").trim())) {
-                    String pat = strOr(m.get("room_pattern"), "").trim();
-                    if (!pat.isEmpty()) return pat;
-                }
-            }
-        }
-        return null;
-    }
-
     private static int clampInt(int v, int min, int max) {
         return Math.max(min, Math.min(max, v));
     }
@@ -1603,10 +1938,10 @@ public class LiveTrackerService {
         if (customMsg.isEmpty()) {
             customMsg = "🧪【ContestHelper 志愿派发机器人就绪】\n"
                     + "会话：" + s.getTitle() + "\n"
-                    + "🎈 首 A 气球：实时秒推到群，回复「接 编号」或引用回复「接」认领，「已送 编号」/引用「已送」核销\n"
-                    + "🍭 过题棒棒糖：绝不刷屏，按需发「领」（自动领最急机房）或「领 242」领同机房一批\n"
-                    + "✅ 核销/查询：送完发「已送」核销名下全部在途单（也可「已送 编号」「退 编号」「待发」）\n"
-                    + "🏷️ 消息下方小图标：空白=待认领 · 👌=配送中 · ✅=已送达";
+                    + "📍 值守绑定：群内直接发房号（如「242」或「141 142」）绑定值守机房，后续该机房新任务将自动 @ 你（发「值班」查表、「解绑」退出）\n"
+                    + "🎈🍭 任务推送：首 A 气球与过题棒棒糖均实时推群，回复「接 编号」或引用回复「接」认领，「已送 编号」/引用「已送」核销\n"
+                    + "👍 快捷核销：送完直接发「已送」一键核销名下全部在途单（也可「退 编号」「退」「待发」）\n"
+                    + "🏷️ 下方小图标：空白=待认领 · 👌=配送中 · 👍=已送达";
         }
         LiveTrackerBotService.PushOutcome outcome =
                 botService.pushTaskNotification(s, null, "test", customMsg, useTestGroup, false);
@@ -1625,13 +1960,13 @@ public class LiveTrackerService {
         return botService.fetchOneBotStatusAndGroups(s.getBotConfig());
     }
 
-    /** 历史时间轴回放时任务落库与按需推送测试群（首 A 自动推测试群，棒棒糖静默入库供群内「领」演练，绝不炸正式群）。 */
+    /** 历史时间轴回放时任务落库与按需推送测试群（绑定 bot_message_id 与机房值守 @，绝不炸正式群）。 */
     public Map<String, Object> pushReplaySample(Long sessionId, Map<String, Object> body) {
         synchronized (lockFor(sessionId)) {
             LiveTrackerSession s = getSession(sessionId);
             boolean realSend = boolVal(body.get("real_send"), true);
             String ruleType = strOr(body.get("rule_type"), "first_blood");
-            boolean pushToGroup = boolVal(body.get("push_to_group"), "first_blood".equals(ruleType));
+            boolean pushToGroup = boolVal(body.get("push_to_group"), true);
             boolean forceRepush = boolVal(body.get("force_repush"), false);
             Map<String, Object> cfg = s.getBotConfig() == null ? Map.of() : s.getBotConfig();
             boolean anyChannelOn = boolVal(cfg.get("onebot_enabled"), false) || boolVal(cfg.get("webhook_enabled"), false);
@@ -1661,7 +1996,7 @@ public class LiveTrackerService {
 
             LiveTrackerTask task;
             if (realSend) {
-                // 落库演练任务：首 A 绑定 bot_message_id 供引用回复/表态；棒棒糖静默入库供测试群发「领」批量顺路领取
+                // 落库演练任务并绑定 bot_message_id 供引用回复与表情表态同步
                 LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
                 Optional<LiveTrackerTask> existingOpt = tasks.findBySessionIdAndDedupeKey(sessionId, dedupeKey);
                 if (existingOpt.isPresent()) {
@@ -1706,7 +2041,7 @@ public class LiveTrackerService {
                     sessions.save(s);
                 }
 
-                // 非推送规则（如棒棒糖）：仅静默入库排队，不往测试群逐条发消息
+                // 按 pushToGroup 参数决定是否推群：false 时仅落库排队，不往测试群发消息
                 if (!pushToGroup) {
                     return Map.of(
                             "ok", true,
@@ -1754,15 +2089,18 @@ public class LiveTrackerService {
                         .build();
             }
 
-            String msg = "【历史演练】" + botService.formatNewTaskMessage(task);
+            MentionTarget mentions = resolveDutyMentionsForTask(sessionId, task);
+            String msg = "【历史演练】" + botService.formatNewTaskMessage(task, mentions.names());
             LiveTrackerBotService.PushOutcome outcome =
-                    botService.pushTaskNotification(s, task, "new_task", msg, true, !realSend);
+                    botService.pushTaskNotification(s, task, "new_task", msg, true, !realSend,
+                            mentions.qqs(), mentions.names());
 
             if (realSend && outcome.ok() && !"simulated".equals(outcome.channel())) {
                 task.setNotified(true);
                 task.setNotifiedAt(LocalDateTime.now(ZoneOffset.UTC));
                 if (outcome.remoteMessageId() != null && !outcome.remoteMessageId().isBlank()) {
                     task.setBotMessageId(outcome.remoteMessageId());
+                    messageEmojiState.put(emojiStateKey(sessionId, outcome.remoteMessageId()), "");
                 }
                 if ("onebot".equals(outcome.channel()) && outcome.target() != null && !outcome.target().isBlank()) {
                     task.setBotGroupId(outcome.target());
@@ -1787,13 +2125,18 @@ public class LiveTrackerService {
         LiveTrackerTask task = tasks.findById(taskId)
                 .filter(t -> t.getSessionId().equals(sessionId))
                 .orElseThrow(() -> ApiException.notFound("任务不存在"));
-        String msg = botService.formatNewTaskMessage(task);
+        MentionTarget mentions = resolveDutyMentionsForTask(sessionId, task);
+        String msg = botService.formatNewTaskMessage(task, mentions.names());
         LiveTrackerBotService.PushOutcome outcome =
-                botService.pushTaskNotification(s, task, "new_task", msg, useTestGroup, false);
+                botService.pushTaskNotification(s, task, "new_task", msg, useTestGroup, false,
+                        mentions.qqs(), mentions.names());
         if (outcome.ok() && !"simulated".equals(outcome.channel())) {
             task.setNotified(true);
             task.setNotifiedAt(LocalDateTime.now(ZoneOffset.UTC));
-            if (outcome.remoteMessageId() != null) task.setBotMessageId(outcome.remoteMessageId());
+            if (outcome.remoteMessageId() != null) {
+                task.setBotMessageId(outcome.remoteMessageId());
+                messageEmojiState.put(emojiStateKey(sessionId, outcome.remoteMessageId()), "");
+            }
             if ("onebot".equals(outcome.channel()) && outcome.target() != null) task.setBotGroupId(outcome.target());
             tasks.save(task);
         }

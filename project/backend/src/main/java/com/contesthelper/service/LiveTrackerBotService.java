@@ -43,7 +43,6 @@ public class LiveTrackerBotService {
     private static final Pattern CQ_TAG_STRIP = Pattern.compile("\\[CQ:[^\\]]+]");
 
     // 短指令（带明确编号）：接 12 / 接单 #12 / 认领 12 / 完 12 / 已送 12 / 退 12 / 退回 12
-    // 注意：保留「领 / 领单」专用于按需批量拉取（如 领 / 领 242 / 领 5），避免与单号认领冲突
     private static final Pattern CMD_CLAIM_PREFIX = Pattern.compile("^(?:接单|接|认领|我去|我送|claim)\\s*#?(\\d+)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern CMD_DELIVER_PREFIX = Pattern.compile("^(?:已送达|已送|送达|送|完成|完|核销|搞定|done|ok)\\s*#?(\\d+)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern CMD_UNCLAIM_PREFIX = Pattern.compile("^(?:退回|退单|退|取消认领|释放|unclaim)\\s*#?(\\d+)$", Pattern.CASE_INSENSITIVE);
@@ -53,18 +52,26 @@ public class LiveTrackerBotService {
     private static final Pattern CMD_DELIVER_SUFFIX = Pattern.compile("^#?(\\d+)\\s*(?:已送达|已送|送达|送|完成|完|核销|搞定|done|ok)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern CMD_UNCLAIM_SUFFIX = Pattern.compile("^#?(\\d+)\\s*(?:退回|退单|退|取消认领|释放|unclaim)$", Pattern.CASE_INSENSITIVE);
 
-    // 按需拉取领单指令：领 / 领单 / 领242 / 领 242 / 领5 / 领 5 / 领 242 5
-    private static final Pattern CMD_PULL_BARE = Pattern.compile("^(?:领单|领|来单|拿单|pull)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern CMD_PULL_COMPACT = Pattern.compile("^(?:领单|领|来单|拿单|pull)(\\d{1,4})(?:机房|房间|房|根|个|单)?(?:\\s+(\\d{1,2})(?:根|个|单)?)?$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern CMD_PULL_SPACED = Pattern.compile("^(?:领单|领|来单|拿单|pull)\\s+([A-Za-z0-9\\u4e00-\\u9fa5_-]{1,12})(?:\\s+(\\d{1,2})(?:根|个|单)?)?$", Pattern.CASE_INSENSITIVE);
+    // 志愿者分机房值守绑定 / 解绑 / 值班表查询指令
+    private static final Pattern CMD_DUTY_LIST = Pattern.compile("^(?:值班表|值班|值守表|值守|房间|机房|绑定表|谁在|duty)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CMD_UNBIND_BARE = Pattern.compile("^(?:解绑|取消绑定|退出值守|下班|离开机房|取消值守)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CMD_UNBIND_ARGS = Pattern.compile("^(?:解绑|取消绑定|退出值守|下班|离开机房|取消值守)(?:\\s*[:：]\\s*|\\s+)(.+)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CMD_UNBIND_COMPACT = Pattern.compile("^(?:解绑|取消绑定|退出值守|取消值守)(\\d{3,4}(?:号机房|号房间|号教室|号房|机房|房间|教室|考场|房|号)?)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CMD_BIND_PREFIX = Pattern.compile("^(?:我在|绑定|值守|负责|房间|机房|房)\\s*[:：]?\\s*(.+)$", Pattern.CASE_INSENSITIVE);
 
-    // 无编号快捷指令（非引用回复）：完（全核销）、退（全退回）、待发（查各机房积压）
+    private static final Pattern BARE_ROOM_NUMBER_TOKEN = Pattern.compile("^\\d{3,4}(?:号机房|号房间|号教室|号房|机房|房间|教室|考场|房|号)?$");
+    private static final Pattern ALPHA_ROOM_TOKEN = Pattern.compile("^[A-Za-z]{1,4}[-_]?\\d{3,4}(?:号机房|号房间|号教室|号房|机房|房间|教室|考场|房|号)?$");
+    private static final Pattern BUILDING_ROOM_TOKEN = Pattern.compile("^(?:[\\u4e00-\\u9fa5A-Za-z0-9]{0,12}(?:楼|栋|馆|区|院|中心|机房|房间|教室|考场))\\s*\\d{3,4}(?:号机房|号房间|号教室|号房|机房|房间|教室|考场|房|号)?$");
+    private static final Pattern CORE_ROOM_NUMBER = Pattern.compile("(?<!\\d)(\\d{3,4})(?!\\d)");
+    private static final Pattern VALID_QQ_PATTERN = Pattern.compile("^\\d{5,15}$");
+
+    // 无编号快捷指令（非引用回复）：已送/完（全核销）、退（全退回）、待发（查进度）
     private static final Pattern CMD_DELIVER_ALL = Pattern.compile("^(?:完|完成|已送|已送达|送达|送到|全部送达|全部完成|核销|搞定|done)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern CMD_UNCLAIM_ALL = Pattern.compile("^(?:退|退回|退单|全部退回|取消认领|释放)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern CMD_STATUS = Pattern.compile("^(?:待发|待领|队列|看|余量|积压|进度|status|queue)$", Pattern.CASE_INSENSITIVE);
 
     // 引用回复时的无编号短语
-    private static final Pattern REPLY_CLAIM = Pattern.compile("^(?:接单|接|认领|领|我去|我送|我来|claim|1)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern REPLY_CLAIM = Pattern.compile("^(?:接单|接|认领|我去|我送|我来|claim|1)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern REPLY_DELIVER = Pattern.compile("^(?:已送达|已送|送达|送|送到|完成|完|核销|搞定|已发|done|ok|2)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern REPLY_UNCLAIM = Pattern.compile("^(?:退回|退单|退|取消认领|释放|不去了|unclaim)$", Pattern.CASE_INSENSITIVE);
 
@@ -81,16 +88,18 @@ public class LiveTrackerBotService {
     }
 
     public record ParsedCommand(
-            String action,          // claim | deliver | unclaim | pull | deliver_all | unclaim_all | status
+            String action,          // claim | deliver | unclaim | deliver_all | unclaim_all | status | bind_rooms | unbind_rooms | duty_list
             Integer seqNo,          // 非引用单条指令的短序号
             String replyMessageId,  // 引用回复对应的机器人 message_id
-            String roomFilter,      // 领单指定机房关键词（如 242）
-            Integer pullCount,      // 领单指定数量（1..6）
+            List<String> roomTokens,// bind_rooms / unbind_rooms 解析出的机房 token 列表
             String groupId,
             String senderName,
             String senderQq,
             String rawText
     ) {
+        public ParsedCommand {
+            roomTokens = roomTokens == null ? List.of() : List.copyOf(roomTokens);
+        }
     }
 
     public record PushOutcome(
@@ -181,6 +190,10 @@ public class LiveTrackerBotService {
     // ==================== 格式化消息 ====================
 
     public String formatNewTaskMessage(LiveTrackerTask task) {
+        return formatNewTaskMessage(task, List.of());
+    }
+
+    public String formatNewTaskMessage(LiveTrackerTask task, List<String> dutyVolunteerNames) {
         String icon = switch (strOrEmpty(task.getRuleType())) {
             case "first_blood" -> "🎈";
             case "milestone" -> "🍭";
@@ -195,45 +208,28 @@ public class LiveTrackerBotService {
         if (!tags.isEmpty()) {
             teamLine = teamLine + "（" + String.join(" · ", tags) + "）";
         }
+        List<String> cleanDutyNames = dutyVolunteerNames == null ? List.of() : dutyVolunteerNames.stream()
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .distinct()
+                .toList();
+
         StringBuilder sb = new StringBuilder();
         sb.append(icon).append("【").append(task.getTitle()).append("】任务 #").append(task.getSeqNo()).append('\n');
         sb.append("物资：").append(task.getItemLabel()).append('\n');
         sb.append("位置：").append(loc).append('\n');
         sb.append("选手：").append(teamLine).append('\n');
         sb.append("时间：").append(formatRelTime(task.getTriggerTimeSec())).append('\n');
+        if (!cleanDutyNames.isEmpty()) {
+            sb.append("值守：").append(String.join("、", cleanDutyNames)).append('\n');
+        }
         sb.append("👉 群内回复「接 ").append(task.getSeqNo()).append("」认领，「已送 ").append(task.getSeqNo())
                 .append("」核销（或直接引用本条回复「接」「已送」）\n");
-        sb.append("🏷️ 下方小图标：空白=待认领 · 👌=配送中 · ✅=已送达");
-        return sb.toString();
-    }
-
-    public String formatPullBatchMessage(String volunteerName,
-                                         String roomDisplay,
-                                         List<LiveTrackerTask> batch,
-                                         int previousClaimedCount) {
-        int totalNow = previousClaimedCount + batch.size();
-        StringBuilder sb = new StringBuilder();
-        sb.append("🍭【领单成功 · ").append(roomDisplay).append("】共 ").append(batch.size())
-                .append(" 单（按座位顺路）· 配送人：").append(volunteerName).append('\n');
-        for (LiveTrackerTask t : batch) {
-            sb.append("• #").append(t.getSeqNo())
-                    .append("  ").append(buildLocationDisplay(t))
-                    .append("  ").append(t.getTeamName())
-                    .append("（").append(t.getItemLabel());
-            if (t.getMilestoneCount() != null) {
-                sb.append(" · 第").append(t.getMilestoneCount()).append("题");
-            } else if (t.getProblemLabel() != null && !t.getProblemLabel().isBlank()) {
-                sb.append(" · ").append(t.getProblemLabel()).append("题");
-            }
-            sb.append("）\n");
+        sb.append("🏷️ 下方小图标：空白=待认领 · 👌=配送中 · 👍=已送达");
+        if (cleanDutyNames.isEmpty()) {
+            sb.append("\n⚠️ 该机房暂无绑定志愿者，可回复房号绑定或直接「接 ").append(task.getSeqNo()).append("」");
         }
-        if (previousClaimedCount > 0) {
-            sb.append("⚠️ 提示：加上之前未核销的 ").append(previousClaimedCount)
-                    .append(" 单，你手头当前共有 ").append(totalNow)
-                    .append(" 单在途；回复「已送」将一次性全部核销！\n");
-        }
-        sb.append("👉 全部送完回复「已送」一键核销（也可「已送 编号」单核销、「退 编号」单退回）\n");
-        sb.append("🏷️ 下方小图标：👌=配送中 · ✅=已送达");
         return sb.toString();
     }
 
@@ -246,34 +242,40 @@ public class LiveTrackerBotService {
                     .append("  ").append(t.getTeamName())
                     .append("（").append(t.getTitle()).append("）\n");
         }
-        sb.append("👉 辛苦啦！空闲时可继续发「领」或「待发」查看剩余");
+        sb.append("👉 辛苦啦！可发「待发」查看当前待派发任务");
         return sb.toString();
     }
 
     public String formatUnclaimAllMessage(String volunteerName, List<LiveTrackerTask> unclaimedTasks) {
         StringBuilder sb = new StringBuilder();
-        sb.append("↩️ ").append(volunteerName).append(" 已退回名下全部 ").append(unclaimedTasks.size()).append(" 单至待领队列：\n");
+        sb.append("↩️ ").append(volunteerName).append(" 已退回名下全部 ").append(unclaimedTasks.size()).append(" 单至待认领队列：\n");
         for (LiveTrackerTask t : unclaimedTasks) {
             sb.append("• #").append(t.getSeqNo())
                     .append("  ").append(buildLocationDisplay(t))
                     .append("  ").append(t.getTeamName()).append('\n');
         }
-        sb.append("👉 其他同学可发「领」接手配送");
+        sb.append("👉 其他同学可发「接 编号」接手配送");
         return sb.toString();
     }
 
     public String formatQueueStatusMessage(Map<String, List<LiveTrackerTask>> pendingByRoom,
                                            List<LiveTrackerTask> pendingFirstBlood,
                                            int claimedCount) {
-        int totalPendingPull = pendingByRoom.values().stream().mapToInt(List::size).sum();
+        int totalPendingRegular = pendingByRoom.values().stream().mapToInt(List::size).sum();
         StringBuilder sb = new StringBuilder();
         sb.append("📊【当前物资派发进度】\n");
-        if (totalPendingPull == 0) {
-            sb.append("🍭 待领棒棒糖/常规物资：0 单（全清！）\n");
+        if (totalPendingRegular == 0) {
+            sb.append("🍭 待认领棒棒糖/常规物资：0 单（全清！）\n");
         } else {
-            sb.append("🍭 待领棒棒糖/常规物资：共 ").append(totalPendingPull).append(" 单\n");
+            sb.append("🍭 待认领棒棒糖/常规物资：共 ").append(totalPendingRegular).append(" 单\n");
             for (Map.Entry<String, List<LiveTrackerTask>> e : pendingByRoom.entrySet()) {
-                sb.append("  • ").append(e.getKey()).append("：").append(e.getValue().size()).append(" 单\n");
+                List<String> seqs = e.getValue().stream().limit(5).map(t -> "#" + t.getSeqNo()).toList();
+                sb.append("  • ").append(e.getKey()).append("：").append(e.getValue().size()).append(" 单");
+                if (!seqs.isEmpty()) {
+                    sb.append("（").append(String.join("、", seqs))
+                            .append(e.getValue().size() > 5 ? " 等" : "").append("）");
+                }
+                sb.append('\n');
             }
         }
         if (!pendingFirstBlood.isEmpty()) {
@@ -284,26 +286,76 @@ public class LiveTrackerBotService {
                     .append(String.join("、", fbTags)).append('\n');
         }
         sb.append("🏃 当前配送中：").append(claimedCount).append(" 单\n");
-        sb.append("👉 领糖发「领」或「领 房号」，送完发「已送」全核销；首 A 发「接 编号」");
+        sb.append("👉 回复「接 编号」认领，送完发「已送」全核销；发房号（如「242」）可绑定值守机房，发「值班」查值守表");
         return sb.toString();
     }
 
     public String formatBacklogRemindMessage(Map<String, List<LiveTrackerTask>> pendingByRoom,
                                              Map<String, Long> oldestMinutesByRoom) {
+        return formatBacklogRemindMessage(pendingByRoom, oldestMinutesByRoom, Map.of());
+    }
+
+    public String formatBacklogRemindMessage(Map<String, List<LiveTrackerTask>> pendingByRoom,
+                                             Map<String, Long> oldestMinutesByRoom,
+                                             Map<String, List<String>> volunteersByRoom) {
         int total = pendingByRoom.values().stream().mapToInt(List::size).sum();
-        String sampleRoom = pendingByRoom.keySet().stream().findFirst().orElse("242");
         StringBuilder sb = new StringBuilder();
-        sb.append("🔔【棒棒糖待发提醒】当前共有 ").append(total).append(" 单待领：\n");
+        sb.append("🔔【待认领任务积压提醒】当前共有 ").append(total).append(" 单待认领：\n");
         for (Map.Entry<String, List<LiveTrackerTask>> e : pendingByRoom.entrySet()) {
             long waitMin = oldestMinutesByRoom.getOrDefault(e.getKey(), 0L);
+            List<String> seqTags = e.getValue().stream().limit(5).map(t -> "#" + t.getSeqNo()).toList();
+            List<String> vols = volunteersByRoom == null ? List.of() : volunteersByRoom.getOrDefault(e.getKey(), List.of());
             sb.append("• ").append(e.getKey()).append("：").append(e.getValue().size()).append(" 单");
+            List<String> extras = new ArrayList<>();
             if (waitMin > 0) {
-                sb.append("（最早已等 ").append(waitMin).append(" 分钟）");
+                extras.add("最早已等 " + waitMin + " 分钟");
+            }
+            if (!seqTags.isEmpty()) {
+                extras.add("任务 " + String.join("、", seqTags) + (e.getValue().size() > 5 ? " 等" : ""));
+            }
+            if (!vols.isEmpty()) {
+                extras.add("值守：" + String.join("、", vols));
+            }
+            if (!extras.isEmpty()) {
+                sb.append("（").append(String.join(" · ", extras)).append("）");
             }
             sb.append('\n');
         }
-        sb.append("👉 有空请发「领」（自动派最急机房）或「领 ").append(sampleRoom).append("」领取一批\n");
-        sb.append("🏷️ 状态小图标：👌=配送中 · ✅=已送达");
+        sb.append("👉 请对应机房志愿者回复「接 编号」认领，送完发「已送」核销\n");
+        sb.append("🏷️ 下方小图标：空白=待认领 · 👌=配送中 · 👍=已送达");
+        return sb.toString();
+    }
+
+    public String formatBindRoomsMessage(String volunteerName, List<String> boundRooms) {
+        String roomDisplay = String.join("、", boundRooms);
+        return "✅ 已为 " + volunteerName + " 绑定值守机房：" + roomDisplay
+                + "（后续该机房新任务将自动 @ 你；换房请直接发新房号，退出请发「解绑」）";
+    }
+
+    public String formatUnbindRoomsMessage(String volunteerName, List<String> removedRooms, List<String> remainingRooms) {
+        if (removedRooms == null || removedRooms.isEmpty()) {
+            return "ℹ️ " + volunteerName + " 当前未绑定对应值守机房";
+        }
+        String removed = String.join("、", removedRooms);
+        if (remainingRooms == null || remainingRooms.isEmpty()) {
+            return "↩️ 已解除 " + volunteerName + " 的机房绑定（已移除：" + removed + "）";
+        }
+        return "↩️ 已解除 " + volunteerName + " 的部分机房绑定（已移除：" + removed
+                + "；当前仍值守：" + String.join("、", remainingRooms) + "）";
+    }
+
+    public String formatDutyListMessage(Map<String, List<String>> volunteersByRoom) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("📋【当前机房值守志愿者】\n");
+        if (volunteersByRoom == null || volunteersByRoom.isEmpty()) {
+            sb.append("暂无已绑定志愿者\n");
+            sb.append("👉 群内直接发送房号（如「242」或「141 142」）即可绑定值守机房，新任务将自动 @ 你");
+            return sb.toString();
+        }
+        for (Map.Entry<String, List<String>> e : volunteersByRoom.entrySet()) {
+            sb.append("• ").append(e.getKey()).append("：").append(String.join("、", e.getValue())).append('\n');
+        }
+        sb.append("👉 发送新房号可换房，一次发多个（如「141 142」）可兼管，发「解绑」退出值守");
         return sb.toString();
     }
 
@@ -382,12 +434,26 @@ public class LiveTrackerBotService {
                                             String message,
                                             boolean useTestGroup,
                                             boolean simulateOnly) {
+        return pushTaskNotification(session, task, eventType, message, useTestGroup, simulateOnly, List.of(), List.of());
+    }
+
+    /** 推送一条任务消息（支持可选 QQ 真实 @ 列表），按配置走 OneBot 与/或 Webhook，并写入 push_logs。 */
+    public PushOutcome pushTaskNotification(LiveTrackerSession session,
+                                            LiveTrackerTask task,
+                                            String eventType,
+                                            String message,
+                                            boolean useTestGroup,
+                                            boolean simulateOnly,
+                                            List<String> mentionQqs,
+                                            List<String> mentionNames) {
         Map<String, Object> cfg = session.getBotConfig() == null ? Map.of() : session.getBotConfig();
+        String textWithMentionNames = prependReadableMentions(message, mentionNames, List.of());
+
         if (simulateOnly) {
             String target = resolveTargetGroupId(cfg, task == null ? null : task.getRoomName(),
                     task == null ? null : task.getLocationText(), true);
             saveLog(session.getId(), task, "simulated", eventType,
-                    target.isEmpty() ? "模拟演练" : ("模拟→群 " + target), message, "simulated", null, null);
+                    target.isEmpty() ? "模拟演练" : ("模拟→群 " + target), textWithMentionNames, "simulated", null, null);
             return new PushOutcome(true, "simulated", target, null, null);
         }
 
@@ -401,51 +467,78 @@ public class LiveTrackerBotService {
                     task == null ? null : task.getLocationText(),
                     useTestGroup);
             if (!groupId.isEmpty()) {
-                primary = sendOneBotGroupMessage(session.getId(), cfg, task, eventType, groupId, message);
+                primary = sendOneBotGroupMessage(session.getId(), cfg, task, eventType, groupId, message, mentionQqs, mentionNames);
             } else {
                 String errMsg = useTestGroup
                         ? "未配置测试发送群，为防止误发正式志愿者群已拦截"
                         : "未配置默认群号或分群路由";
-                saveLog(session.getId(), task, "onebot", eventType, "未配置群号", message,
+                String logMsg = prependReadableMentions(message, mentionNames, sanitizeMentionQqs(mentionQqs));
+                saveLog(session.getId(), task, "onebot", eventType, "未配置群号", logMsg,
                         "failed", errMsg, null);
                 primary = new PushOutcome(false, "onebot", "", null, errMsg);
             }
         }
 
         if (webhookEnabled) {
-            PushOutcome wh = sendWebhookMessage(session.getId(), cfg, task, eventType, message);
+            PushOutcome wh = sendWebhookMessage(session.getId(), cfg, task, eventType, textWithMentionNames);
             if (primary == null) {
                 primary = wh;
             }
         }
 
         if (primary == null) {
-            saveLog(session.getId(), task, "simulated", eventType, "未启用外部通道", message,
+            saveLog(session.getId(), task, "simulated", eventType, "未启用外部通道", textWithMentionNames,
                     "simulated", null, null);
             return new PushOutcome(true, "simulated", "", null, null);
         }
         return primary;
     }
 
-    /** 直接向指定 QQ 群发回执/测试消息（通过 OneBot v11 HTTP API）。 */
-    @SuppressWarnings("unchecked")
+    /** 直接向指定 QQ 群发回执/测试消息（通过 OneBot v11 HTTP API，无 @）。 */
     public PushOutcome sendOneBotGroupMessage(Long sessionId,
                                               Map<String, Object> cfg,
                                               LiveTrackerTask task,
                                               String eventType,
                                               String groupId,
                                               String message) {
+        return sendOneBotGroupMessage(sessionId, cfg, task, eventType, groupId, message, List.of(), List.of());
+    }
+
+    /** 直接向指定 QQ 群发消息（支持 OneBot v11 标准 at 消息段数组真实 @ 指定志愿者）。 */
+    @SuppressWarnings("unchecked")
+    public PushOutcome sendOneBotGroupMessage(Long sessionId,
+                                              Map<String, Object> cfg,
+                                              LiveTrackerTask task,
+                                              String eventType,
+                                              String groupId,
+                                              String message,
+                                              List<String> mentionQqs,
+                                              List<String> mentionNames) {
+        List<String> validQqs = sanitizeMentionQqs(mentionQqs);
+        String logMessage = prependReadableMentions(message, mentionNames, validQqs);
+
         String baseUrl = strOrEmpty(cfg.get("onebot_http_url")).trim().replaceAll("/+$", "");
         String token = strOrEmpty(cfg.get("onebot_access_token")).trim();
         if (baseUrl.isEmpty()) {
-            saveLog(sessionId, task, "onebot", eventType, groupId, message, "failed", "未配置 OneBot HTTP 地址", null);
+            saveLog(sessionId, task, "onebot", eventType, groupId, logMessage, "failed", "未配置 OneBot HTTP 地址", null);
             return new PushOutcome(false, "onebot", groupId, null, "未配置 OneBot HTTP 地址");
         }
         try {
             long gid = Long.parseLong(groupId.trim());
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("group_id", gid);
-            payload.put("message", message);
+            String safeMessage = message == null ? "" : message;
+            if (!validQqs.isEmpty()) {
+                List<Map<String, Object>> segments = new ArrayList<>();
+                for (int i = 0; i < validQqs.size(); i++) {
+                    segments.add(Map.of("type", "at", "data", Map.of("qq", validQqs.get(i))));
+                    segments.add(Map.of("type", "text", "data", Map.of("text", i < validQqs.size() - 1 ? " " : "\n")));
+                }
+                segments.add(Map.of("type", "text", "data", Map.of("text", safeMessage)));
+                payload.put("message", segments);
+            } else {
+                payload.put("message", safeMessage);
+            }
             String json = mapper.writeValueAsString(payload);
 
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
@@ -474,11 +567,11 @@ public class LiveTrackerBotService {
                 } catch (Exception ignored) {
                     // 某些兼容端返回非标准 JSON 时按 HTTP 2xx 处理
                 }
-                saveLog(sessionId, task, "onebot", eventType, groupId, message, statusStr, err, remoteMsgId);
+                saveLog(sessionId, task, "onebot", eventType, groupId, logMessage, statusStr, err, remoteMsgId);
                 return new PushOutcome("sent".equals(statusStr), "onebot", groupId, remoteMsgId, err);
             }
             String err = "HTTP " + resp.statusCode();
-            saveLog(sessionId, task, "onebot", eventType, groupId, message, "failed", err, null);
+            saveLog(sessionId, task, "onebot", eventType, groupId, logMessage, "failed", err, null);
             return new PushOutcome(false, "onebot", groupId, null, err);
         } catch (Exception e) {
             if (e instanceof InterruptedException) {
@@ -486,9 +579,53 @@ public class LiveTrackerBotService {
             }
             String err = e.getClass().getSimpleName() + ": " + strOrEmpty(e.getMessage());
             log.warn("OneBot 推送失败 (session={}, group={}): {}", sessionId, groupId, err);
-            saveLog(sessionId, task, "onebot", eventType, groupId, message, "failed", err, null);
+            saveLog(sessionId, task, "onebot", eventType, groupId, logMessage, "failed", err, null);
             return new PushOutcome(false, "onebot", groupId, null, err);
         }
+    }
+
+    /** 校验单个 QQ 号是否为合法的 5~15 位纯数字。 */
+    public static boolean isValidQq(String qq) {
+        return qq != null && VALID_QQ_PATTERN.matcher(qq.trim()).matches();
+    }
+
+    /** 过滤并去重合法 QQ 号（5~15 位纯数字），用于 OneBot v11 at 消息段。 */
+    public static List<String> sanitizeMentionQqs(Collection<String> rawQqs) {
+        if (rawQqs == null || rawQqs.isEmpty()) return List.of();
+        LinkedHashSet<String> valid = new LinkedHashSet<>();
+        for (String q : rawQqs) {
+            if (q == null) continue;
+            String trimmed = q.trim();
+            if (VALID_QQ_PATTERN.matcher(trimmed).matches()) {
+                valid.add(trimmed);
+            }
+        }
+        return new ArrayList<>(valid);
+    }
+
+    private static String prependReadableMentions(String message, List<String> mentionNames, List<String> validQqs) {
+        List<String> cleanNames = mentionNames == null ? List.of() : mentionNames.stream()
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .distinct()
+                .toList();
+        List<String> cleanQqs = validQqs == null ? List.of() : validQqs;
+        if (cleanNames.isEmpty() && cleanQqs.isEmpty()) {
+            return message;
+        }
+        StringBuilder prefix = new StringBuilder();
+        if (!cleanNames.isEmpty()) {
+            for (int i = 0; i < cleanNames.size(); i++) {
+                if (i > 0) prefix.append(' ');
+                prefix.append('@').append(cleanNames.get(i));
+            }
+        }
+        if (!cleanQqs.isEmpty()) {
+            if (prefix.length() > 0) prefix.append(' ');
+            prefix.append("[AT:").append(String.join(",", cleanQqs)).append(']');
+        }
+        return prefix.append('\n').append(message == null ? "" : message).toString();
     }
 
     /**
@@ -671,104 +808,231 @@ public class LiveTrackerBotService {
         Integer seq = matchNumber(CMD_CLAIM_PREFIX, cleanText);
         if (seq == null) seq = matchNumber(CMD_CLAIM_SUFFIX, cleanText);
         if (seq != null) {
-            return new ParsedCommand("claim", seq, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
+            return new ParsedCommand("claim", seq, replyMsgId, List.of(), groupId, senderName, senderQq, cleanText);
         }
         seq = matchNumber(CMD_DELIVER_PREFIX, cleanText);
         if (seq == null) seq = matchNumber(CMD_DELIVER_SUFFIX, cleanText);
         if (seq != null) {
-            return new ParsedCommand("deliver", seq, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
+            return new ParsedCommand("deliver", seq, replyMsgId, List.of(), groupId, senderName, senderQq, cleanText);
         }
         seq = matchNumber(CMD_UNCLAIM_PREFIX, cleanText);
         if (seq == null) seq = matchNumber(CMD_UNCLAIM_SUFFIX, cleanText);
         if (seq != null) {
-            return new ParsedCommand("unclaim", seq, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
+            return new ParsedCommand("unclaim", seq, replyMsgId, List.of(), groupId, senderName, senderQq, cleanText);
         }
 
-        // 2. 若为引用回复机器人消息，支持无编号短语「接」「完/已送」「退回」
+        // 2. 若为引用回复机器人消息，支持无编号短语「接」「已送/完」「退回」
         if (replyMsgId != null && !replyMsgId.isBlank()) {
             if (REPLY_CLAIM.matcher(cleanText).matches()) {
-                return new ParsedCommand("claim", null, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
+                return new ParsedCommand("claim", null, replyMsgId, List.of(), groupId, senderName, senderQq, cleanText);
             }
             if (REPLY_DELIVER.matcher(cleanText).matches()) {
-                return new ParsedCommand("deliver", null, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
+                return new ParsedCommand("deliver", null, replyMsgId, List.of(), groupId, senderName, senderQq, cleanText);
             }
             if (REPLY_UNCLAIM.matcher(cleanText).matches()) {
-                return new ParsedCommand("unclaim", null, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
+                return new ParsedCommand("unclaim", null, replyMsgId, List.of(), groupId, senderName, senderQq, cleanText);
             }
         }
 
-        // 3. 按需批量拉取领单指令：领 / 领242 / 领 242 / 领5 / 领 242 5
-        ParsedCommand pullCmd = tryParsePullCommand(cleanText, replyMsgId, groupId, senderName, senderQq);
-        if (pullCmd != null) {
-            return pullCmd;
+        // 3. 志愿者分机房绑定 / 解绑 / 值班表查询指令
+        ParsedCommand roomCmd = tryParseRoomVolunteerCommand(cleanText, groupId, senderName, senderQq);
+        if (roomCmd != null) {
+            return roomCmd;
         }
 
-        // 4. 无引用无编号的全局快捷指令：完（名下全核销）、退（名下全退回）、待发（查队列）
+        // 4. 无引用无编号的全局快捷指令：已送/完（名下全核销）、退（名下全退回）、待发（查进度）
         if (CMD_DELIVER_ALL.matcher(cleanText).matches()) {
-            return new ParsedCommand("deliver_all", null, null, null, null, groupId, senderName, senderQq, cleanText);
+            return new ParsedCommand("deliver_all", null, null, List.of(), groupId, senderName, senderQq, cleanText);
         }
         if (CMD_UNCLAIM_ALL.matcher(cleanText).matches()) {
-            return new ParsedCommand("unclaim_all", null, null, null, null, groupId, senderName, senderQq, cleanText);
+            return new ParsedCommand("unclaim_all", null, null, List.of(), groupId, senderName, senderQq, cleanText);
         }
         if (CMD_STATUS.matcher(cleanText).matches()) {
-            return new ParsedCommand("status", null, null, null, null, groupId, senderName, senderQq, cleanText);
+            return new ParsedCommand("status", null, null, List.of(), groupId, senderName, senderQq, cleanText);
         }
         return null;
     }
 
-    private ParsedCommand tryParsePullCommand(String cleanText,
-                                              String replyMsgId,
-                                              String groupId,
-                                              String senderName,
-                                              String senderQq) {
-        if (CMD_PULL_BARE.matcher(cleanText).matches()) {
-            return new ParsedCommand("pull", null, replyMsgId, null, null, groupId, senderName, senderQq, cleanText);
+    private ParsedCommand tryParseRoomVolunteerCommand(String cleanText,
+                                                       String groupId,
+                                                       String senderName,
+                                                       String senderQq) {
+        // 3a. 值班表查询（先于显式前缀绑定，防止「值守」「房间」「机房」冲突）
+        if (CMD_DUTY_LIST.matcher(cleanText).matches()) {
+            return new ParsedCommand("duty_list", null, null, List.of(), groupId, senderName, senderQq, cleanText);
         }
-        Matcher m = CMD_PULL_COMPACT.matcher(cleanText);
-        boolean matched = m.matches();
-        if (!matched) {
-            m = CMD_PULL_SPACED.matcher(cleanText);
-            matched = m.matches();
-        }
-        if (!matched) {
-            return null;
-        }
-        String arg1 = m.group(1) == null ? "" : m.group(1).trim();
-        String arg2 = m.group(2) == null ? "" : m.group(2).trim();
-        String roomFilter = null;
-        Integer count = null;
 
-        if (!arg2.isEmpty()) {
-            roomFilter = normalizeRoomArg(arg1);
-            count = parsePositiveInt(arg2);
-        } else if (!arg1.isEmpty()) {
-            Integer num = parsePositiveInt(arg1);
-            if (num != null && num >= 1 && num <= 10) {
-                count = num;
-            } else {
-                roomFilter = normalizeRoomArg(arg1);
+        // 3b. 解绑（无参数表示全部解绑；带参数表示按机房局部解绑）
+        if (CMD_UNBIND_BARE.matcher(cleanText).matches()) {
+            return new ParsedCommand("unbind_rooms", null, null, List.of(), groupId, senderName, senderQq, cleanText);
+        }
+        Matcher unbindCompact = CMD_UNBIND_COMPACT.matcher(cleanText);
+        if (unbindCompact.matches()) {
+            List<String> tokens = splitRoomTokens(unbindCompact.group(1), false);
+            if (!tokens.isEmpty()) {
+                return new ParsedCommand("unbind_rooms", null, null, tokens, groupId, senderName, senderQq, cleanText);
             }
         }
-        if (count != null) {
-            count = Math.max(1, Math.min(6, count));
-        }
-        return new ParsedCommand("pull", null, replyMsgId, roomFilter, count, groupId, senderName, senderQq, cleanText);
-    }
-
-    private static String normalizeRoomArg(String raw) {
-        if (raw == null) return null;
-        String s = raw.trim().replaceAll("^(?:机房|房间|房)", "").replaceAll("(?:机房|房间|房)$", "").trim();
-        return s.isEmpty() ? raw.trim() : s;
-    }
-
-    private static Integer parsePositiveInt(String s) {
-        if (s == null || !s.matches("^\\d+$")) return null;
-        try {
-            int n = Integer.parseInt(s);
-            return n > 0 ? n : null;
-        } catch (NumberFormatException e) {
+        Matcher unbindArgs = CMD_UNBIND_ARGS.matcher(cleanText);
+        if (unbindArgs.matches()) {
+            List<String> tokens = splitRoomTokens(unbindArgs.group(1), false);
+            if (!tokens.isEmpty()) {
+                return new ParsedCommand("unbind_rooms", null, null, tokens, groupId, senderName, senderQq, cleanText);
+            }
             return null;
         }
+
+        // 3c. 显式前缀绑定：我在 242 / 绑定 141 142 / 值守 1号学院楼 242
+        Matcher bindPrefix = CMD_BIND_PREFIX.matcher(cleanText);
+        if (bindPrefix.matches()) {
+            List<String> tokens = splitRoomTokens(bindPrefix.group(1), false);
+            if (!tokens.isEmpty()) {
+                return new ParsedCommand("bind_rooms", null, null, tokens, groupId, senderName, senderQq, cleanText);
+            }
+            return null;
+        }
+
+        // 3d. 纯房号直发：242 / 242房 / 141 142 / 141、142 / 1号学院楼 242（严禁把 1~2 位纯数字识别为房号）
+        List<String> bareTokens = splitRoomTokens(cleanText, true);
+        if (!bareTokens.isEmpty()) {
+            return new ParsedCommand("bind_rooms", null, null, bareTokens, groupId, senderName, senderQq, cleanText);
+        }
+        return null;
+    }
+
+    /**
+     * 拆解多个机房 token，支持带空格的楼栋房号（如 "1号学院楼 242"），最多返回 10 个去重后的标准化 token。
+     */
+    public static List<String> splitRoomTokens(String rawArgs, boolean strictBareOnly) {
+        if (rawArgs == null || rawArgs.isBlank()) return List.of();
+        String normalized = rawArgs.trim().replaceAll("\\s+", " ");
+        // 保护“楼栋/机房词 + 空格 + 3~4位房号”内部的空格（如 "1号学院楼 242"、"机房 242"），同时不粘连 "141房 142"
+        String protectedText = normalized.replaceAll(
+                "(?:(?<=[楼栋区馆中心院室])|(?<=机房|房间|考场|教室))\\s+(?=\\d{3,4}(?:号机房|号房间|号教室|号房|机房|房间|教室|考场|房|号)?(?:[\\s,，、/;；+&]|$))",
+                "\u0001");
+        String splitRegex = strictBareOnly
+                ? "[\\s,，、/;；+&]+"
+                : "[\\s,，、/;；+&]+|(?<=\\d)\\s*[和与跟]\\s*(?=\\d)";
+        String[] parts = protectedText.split(splitRegex);
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        for (String rawPart : parts) {
+            if (rawPart == null || rawPart.isBlank()) continue;
+            String part = rawPart.replace('\u0001', ' ').trim();
+            if (part.isEmpty()) continue;
+
+            if (strictBareOnly) {
+                if (!BARE_ROOM_NUMBER_TOKEN.matcher(part).matches()
+                        && !BUILDING_ROOM_TOKEN.matcher(part).matches()) {
+                    return List.of();
+                }
+            } else {
+                // 显式前缀下同样收紧：必须包含有效 3~4 位房号且不含多余闲聊后缀
+                // 防止「我在机房门口」「我在考场外」「我在242门口等外卖」等闲聊整句被误判为 bind_rooms
+                boolean validRoomToken = BARE_ROOM_NUMBER_TOKEN.matcher(part).matches()
+                        || ALPHA_ROOM_TOKEN.matcher(part).matches()
+                        || BUILDING_ROOM_TOKEN.matcher(part).matches();
+                if (!validRoomToken) {
+                    return List.of();
+                }
+            }
+
+            String cleaned = cleanRoomToken(part);
+            if (!cleaned.isEmpty()) {
+                out.add(cleaned);
+                if (out.size() >= 10) break;
+            }
+        }
+        return new ArrayList<>(out);
+    }
+
+    /** 清理单个房号 token 尾部的无意义后缀（号/房/机房/房间/教室/考场），保留楼栋前缀。 */
+    public static String cleanRoomToken(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim().replaceAll("\\s+", " ");
+        s = s.replaceAll("^(?:机房|房间|房)(?=\\s*\\d)", "").trim();
+        s = s.replaceAll("(?:号机房|号房间|号教室|号房|机房|房间|教室|考场|房|号)$", "").trim();
+        return s.replaceAll("\\s+", " ");
+    }
+
+    /**
+     * 提取机房名中的 3~4 位核心房号（先截断 # 后的座位号，使用数字边界避免 141 误匹配 1141）。
+     */
+    public static String extractRoomNumber(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String s = raw.trim();
+        int hashIdx = s.indexOf('#');
+        if (hashIdx >= 0) {
+            s = s.substring(0, hashIdx).trim();
+        }
+        Matcher m = CORE_ROOM_NUMBER.matcher(s);
+        String last = null;
+        while (m.find()) {
+            last = m.group(1);
+        }
+        return last;
+    }
+
+    /**
+     * 将输入机房 token 结合会话已知机房列表规范化：
+     * 优先精确匹配，其次按 3~4 位核心房号边界匹配（如 "242" -> "1号学院楼 242"），未命中保留清理后的 token。
+     */
+    public static String normalizeRoomKeyForSession(String rawToken, Collection<String> knownRooms) {
+        String cleaned = cleanRoomToken(rawToken);
+        if (cleaned.isEmpty()) return "";
+        if (knownRooms == null || knownRooms.isEmpty()) return cleaned;
+
+        String cleanedCompact = cleaned.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+        for (String known : knownRooms) {
+            if (known == null || known.isBlank()) continue;
+            String kTrim = known.trim();
+            if (kTrim.equalsIgnoreCase(cleaned)
+                    || kTrim.replaceAll("\\s+", "").toLowerCase(Locale.ROOT).equals(cleanedCompact)) {
+                return kTrim;
+            }
+        }
+
+        String tokenNum = extractRoomNumber(cleaned);
+        if (tokenNum != null) {
+            for (String known : knownRooms) {
+                if (known == null || known.isBlank()) continue;
+                String knownNum = extractRoomNumber(known);
+                if (tokenNum.equals(knownNum)) {
+                    return known.trim();
+                }
+            }
+        } else {
+            List<String> partialMatches = new ArrayList<>();
+            for (String known : knownRooms) {
+                if (known == null || known.isBlank()) continue;
+                if (known.toLowerCase(Locale.ROOT).contains(cleaned.toLowerCase(Locale.ROOT))) {
+                    partialMatches.add(known.trim());
+                }
+            }
+            if (partialMatches.size() == 1) {
+                return partialMatches.get(0);
+            }
+        }
+        return cleaned;
+    }
+
+    /**
+     * 双向机房规范匹配：精确相等 OR 双方提取出的 3~4 位核心房号相等（141 绝不误匹配 1141）。
+     */
+    public static boolean roomKeysMatch(String roomA, String roomB) {
+        if (roomA == null || roomB == null) return false;
+        String a = cleanRoomToken(roomA);
+        String b = cleanRoomToken(roomB);
+        if (a.isEmpty() || b.isEmpty()) return false;
+        if ("未分配机房".equals(a) || "未分配座位".equals(a) || "未分配机房".equals(b) || "未分配座位".equals(b)) {
+            return false;
+        }
+        if (a.equalsIgnoreCase(b)
+                || a.replaceAll("\\s+", "").equalsIgnoreCase(b.replaceAll("\\s+", ""))) {
+            return true;
+        }
+        String numA = extractRoomNumber(a);
+        String numB = extractRoomNumber(b);
+        return numA != null && numA.equals(numB);
     }
 
     private static Integer matchNumber(Pattern p, String text) {

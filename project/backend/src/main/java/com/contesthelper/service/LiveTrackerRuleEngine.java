@@ -74,8 +74,8 @@ public final class LiveTrackerRuleEngine {
         ms.put("milestone_targets", List.of(3, 6, 9));
         ms.put("stock_limit", 200);
         ms.put("include_starred", true);
-        // 棒棒糖默认静默入库排队，不逐条刷群，由志愿者在群里发「领」按机房批量顺路拉取
-        ms.put("notify_enabled", false);
+        // 棒棒糖默认主动推送到群，并按机房自动 @ 对应值守志愿者
+        ms.put("notify_enabled", true);
         rules.add(ms);
 
         Map<String, Object> pb = new LinkedHashMap<>();
@@ -101,15 +101,13 @@ public final class LiveTrackerRuleEngine {
         cfg.put("default_group_id", "");
         cfg.put("test_group_id", "");
         cfg.put("room_group_routes", new ArrayList<>());
-        cfg.put("replay_send_mode", "silent");
+        cfg.put("replay_send_mode", "test_group_throttled");
         cfg.put("replay_throttle_ms", 1500);
         cfg.put("reply_ack_enabled", true);
-        // 按需领单（Pull）& 表态状态图标 & 积压/超时轻提醒配置
-        cfg.put("pull_batch_size", 4);
-        cfg.put("pull_max_per_volunteer", 8);
+        // 表态状态图标 & 积压/超时轻提醒配置
         cfg.put("emoji_react_enabled", true);
         cfg.put("emoji_claimed_id", "124");
-        cfg.put("emoji_delivered_id", "9989");
+        cfg.put("emoji_delivered_id", "76");
         cfg.put("backlog_remind_enabled", true);
         cfg.put("backlog_remind_minutes", 3);
         cfg.put("backlog_remind_count", 5);

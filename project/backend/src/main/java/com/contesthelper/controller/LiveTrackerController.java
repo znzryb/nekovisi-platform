@@ -1,5 +1,6 @@
 package com.contesthelper.controller;
 
+import com.contesthelper.model.LiveTrackerRoomVolunteer;
 import com.contesthelper.model.LiveTrackerSession;
 import com.contesthelper.model.LiveTrackerTask;
 import com.contesthelper.service.LiveTrackerRuleEngine;
@@ -149,6 +150,30 @@ public class LiveTrackerController {
     public Map<String, Object> simulateReply(@PathVariable Long id,
                                              @RequestBody Map<String, Object> body) {
         return trackerService.simulateInboundCommand(id, body);
+    }
+
+    // ==================== 机房值守志愿者绑定 ====================
+
+    @GetMapping("/sessions/{id}/room-volunteers")
+    public List<LiveTrackerRoomVolunteer> listRoomVolunteers(@PathVariable Long id) {
+        return trackerService.listRoomVolunteers(id);
+    }
+
+    @PostMapping("/sessions/{id}/room-volunteers")
+    public Map<String, Object> upsertRoomVolunteers(@PathVariable Long id,
+                                                    @RequestBody Map<String, Object> body) {
+        return trackerService.upsertRoomVolunteers(id, body);
+    }
+
+    @DeleteMapping("/sessions/{id}/room-volunteers/{volunteerId}")
+    public Map<String, Object> deleteRoomVolunteer(@PathVariable Long id,
+                                                   @PathVariable Long volunteerId) {
+        return trackerService.deleteRoomVolunteer(id, volunteerId);
+    }
+
+    @DeleteMapping("/sessions/{id}/room-volunteers")
+    public Map<String, Object> clearRoomVolunteers(@PathVariable Long id) {
+        return trackerService.clearRoomVolunteers(id);
     }
 
     @GetMapping("/sessions/{id}/export")

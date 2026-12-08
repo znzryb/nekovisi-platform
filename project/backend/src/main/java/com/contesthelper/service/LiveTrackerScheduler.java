@@ -80,7 +80,9 @@ public class LiveTrackerScheduler {
         }
         for (LiveTrackerSession s : replays) {
             if (s.getBotConfig() == null) continue;
-            if (!"test_group_throttled".equals(String.valueOf(s.getBotConfig().getOrDefault("replay_send_mode", "silent")))) {
+            Object modeVal = s.getBotConfig().get("replay_send_mode");
+            String sendMode = modeVal == null ? "test_group_throttled" : String.valueOf(modeVal).trim();
+            if ("silent".equalsIgnoreCase(sendMode)) {
                 continue;
             }
             if ("true".equalsIgnoreCase(String.valueOf(s.getBotConfig().getOrDefault("emergency_stopped", "false")))) {

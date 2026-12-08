@@ -51,17 +51,25 @@ import {
   type TrackerBotStatusResponse,
 } from '@/api/liveTracker'
 import CreateSessionDialog from '@/components/live-tracker/CreateSessionDialog.vue'
+import RoomVolunteersPanel from '@/components/live-tracker/RoomVolunteersPanel.vue'
 import SeatMapImportDialog from '@/components/live-tracker/SeatMapImportDialog.vue'
 import TrackerConfigDialog from '@/components/live-tracker/TrackerConfigDialog.vue'
 import TrackerRoomMap from '@/components/live-tracker/TrackerRoomMap.vue'
 import TrackerScoreboardPanel from '@/components/live-tracker/TrackerScoreboardPanel.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { evaluateTimeline, formatRelTime } from '@/lib/liveTrackerEngine'
+import {
+  evaluateReplayAdvanceDecision,
+  evaluateTimeline,
+  extractKnownRooms,
+  formatRelTime,
+  isReplaySendModeEnabled,
+} from '@/lib/liveTrackerEngine'
 import { playFirstBloodSound, playMilestoneSound, playWarningSound } from '@/lib/trackerSound'
 import type {
   LiveTrackerDataset,
   LiveTrackerPushLog,
+  LiveTrackerRoomVolunteer,
   LiveTrackerSession,
   LiveTrackerTask,
   TaskStatus,
@@ -76,6 +84,7 @@ const activeSession = ref<LiveTrackerSession | null>(null)
 const dataset = ref<LiveTrackerDataset | null>(null)
 const persistedTasks = ref<LiveTrackerTask[]>([])
 const pushLogs = ref<LiveTrackerPushLog[]>([])
+const roomVolunteers = ref<LiveTrackerRoomVolunteer[]>([])
 
 const loadingList = ref(true)
 const loadingState = ref(false)
@@ -115,14 +124,25 @@ const seenReplayKeys = new Set<string>()
 // 模拟群回复测试框
 const simSenderName = ref('志愿者小王')
 const simSenderQq = ref('10086')
-const simMessage = ref('领')
+const simMessage = ref('242')
 const simRunning = ref(false)
 
 const isReplayMode = computed(() => activeSession.value?.mode === 'replay')
-const isReplaySendEnabled = computed(() => activeSession.value?.bot_config?.replay_send_mode === 'test_group_throttled')
+const isReplaySendEnabled = computed(() => isReplaySendModeEnabled(activeSession.value?.bot_config))
+const isReplayTestGroupMissing = computed(
+  () =>
+    isReplayMode.value &&
+    isReplaySendEnabled.value &&
+    Boolean(activeSession.value?.bot_config?.onebot_enabled) &&
+    !(activeSession.value?.bot_config?.test_group_id ?? '').trim(),
+)
 const replayToggleBusy = ref(false)
 const isEmergencyStopped = computed(() => Boolean(activeSession.value?.bot_config?.emergency_stopped))
 const emergencyBusy = ref(false)
+const isScrubbingTimeline = ref(false)
+let warnedMissingTestGroupSessionId: number | null = null
+
+const knownRooms = computed(() => extractKnownRooms(dataset.value))
 
 const cursorProgressPct = computed(() => {
   const max = maxDurationSec.value
@@ -317,6 +337,7 @@ async function loadState(id: number, silent = false) {
     dataset.value = res.dataset
     persistedTasks.value = res.tasks ?? []
     pushLogs.value = res.push_logs ?? []
+    roomVolunteers.value = res.room_volunteers ?? []
 
     // 更新列表中的摘要
     const idx = sessions.value.findIndex((s) => s.id === res.session.id)
@@ -374,6 +395,8 @@ async function loadBotStatus(id: number) {
 watch(activeSessionId, (id) => {
   loadStateToken++
   clearPendingReplayAdvance()
+  warnedMissingTestGroupSessionId = null
+  isScrubbingTimeline.value = false
   if (id != null) {
     void loadState(id)
     void loadBotStatus(id)
@@ -382,6 +405,7 @@ watch(activeSessionId, (id) => {
     dataset.value = null
     persistedTasks.value = []
     pushLogs.value = []
+    roomVolunteers.value = []
     botStatus.value = null
   }
 })
@@ -399,6 +423,9 @@ async function handleQuickSelectGroup(groupId: string) {
     })
     loadStateToken++
     activeSession.value = updated
+    if (isReplayMode.value && groupId.trim()) {
+      warnedMissingTestGroupSessionId = null
+    }
     const grpName = botStatus.value?.groups.find((g) => g.group_id === groupId)?.group_name || groupId
     toast.success(`已将${isReplayMode.value ? '测试演练群' : '正式通知群'}切换为「${grpName}」`)
   } catch (err) {
@@ -427,7 +454,10 @@ async function handleQuickTestNotify() {
 function startFrontendPoll() {
   stopFrontendPoll()
   pollTimer = setInterval(() => {
-    if (activeSessionId.value != null && (activeSession.value?.mode === 'live' || persistedTasks.value.length > 0)) {
+    if (
+      activeSessionId.value != null &&
+      (activeSession.value?.mode === 'live' || isReplaySendEnabled.value || persistedTasks.value.length > 0)
+    ) {
       void loadState(activeSessionId.value, true)
     }
   }, 3000)
@@ -448,6 +478,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopFrontendPoll()
   stopPlayback()
+  detachTimelineScrubListeners()
 })
 
 // ==================== 同步、模式与时间轴回放 ====================
@@ -536,7 +567,8 @@ async function switchMode(nextMode: 'live' | 'replay') {
     if (nextMode === 'replay') {
       cursorSec.value = 0
       seenReplayKeys.clear()
-      toast.info('已进入「历史时间轴回放」模式（默认静音防炸群）')
+      warnedMissingTestGroupSessionId = null
+      toast.info('已进入「历史时间轴回放」模式（默认向测试发送群发测试消息，严格隔离正式群，可一键静音或急停）')
     } else {
       await loadState(updated.id, true)
       toast.success(`已切换回「实时追踪」模式（自动更新已默认开启，每 ${updated.auto_refresh_interval_sec} 秒拉取）`)
@@ -597,7 +629,7 @@ async function toggleReplaySendMode() {
   if (nextEnabled) {
     const testGroup = (activeSession.value.bot_config?.test_group_id ?? '').trim()
     if (activeSession.value.bot_config?.onebot_enabled && !testGroup) {
-      toast.error('请先在上方选择「测试发送群」，防止演练消息误发到正式志愿者群')
+      toast.warning('请先在上方选择「测试发送群」，防止演练消息误发到正式志愿者群')
       return
     }
   }
@@ -614,13 +646,32 @@ async function toggleReplaySendMode() {
     loadStateToken++
     activeSession.value = updated
     if (nextEnabled) {
-      toast.success('已开启回放消息发送：复用实时引擎（首 A 推测试群，棒棒糖入库供发「领」演练）')
-      // 若当前时间轴已经往前走过，开启开关后立即同步一次当前游标
+      warnedMissingTestGroupSessionId = null
+      toast.success('已开启回放测试发送：仅向测试发送群发测试消息（严格隔离正式群）')
+      // 若当前时间轴已经往前走过，开启开关后基于当前全量未落库任务数决策是否同步或二次确认
       if (cursorSec.value > 0 && !isEmergencyStopped.value) {
-        enqueueReplayAdvance(activeSession.value.id, cursorSec.value)
+        const currentTasks = timelineSnapshot.value?.tasks ?? []
+        const decision = evaluateReplayAdvanceDecision(
+          currentTasks,
+          activeSession.value.rules_config ?? [],
+          persistedByDedupeKey.value,
+        )
+        if (decision.action === 'confirm') {
+          stopPlayback()
+          const confirmed = window.confirm(
+            `本次时间轴推进将一次性新增 ${decision.pendingPushCount} 条待推送任务并向测试群发送消息，可能触发 QQ 群频控。是否确认全部发送到测试群？（点取消则仅更新本地预览，暂不向测试群发送）`,
+          )
+          if (confirmed) {
+            enqueueReplayAdvance(activeSession.value.id, cursorSec.value)
+          } else {
+            toast.info('已取消本次批量推群（仅本地预览；如需推送可继续回退或手动开启）')
+          }
+        } else if (decision.action === 'advance') {
+          enqueueReplayAdvance(activeSession.value.id, cursorSec.value)
+        }
       }
     } else {
-      toast.info('已关闭回放消息发送（静音演练，绝不向 QQ 群发消息）')
+      toast.info('已静音回放测试发送（仅本地预览，绝不向 QQ 群发消息）')
     }
   } catch (err) {
     toast.error(`切换回放发送开关失败：${(err as Error).message}`)
@@ -644,13 +695,24 @@ async function drainReplayAdvanceQueue() {
       pendingReplayAdvance = null
       if (!activeSession.value || activeSession.value.id !== next.sessionId) continue
       if (!isReplayMode.value || !isReplaySendEnabled.value || isEmergencyStopped.value) continue
+      if (isReplayTestGroupMissing.value) {
+        if (warnedMissingTestGroupSessionId !== next.sessionId) {
+          warnedMissingTestGroupSessionId = next.sessionId
+          toast.warning('请先在上方选择「测试发送群」，选择后再推进时间轴即可向测试群发演练消息')
+        }
+        clearPendingReplayAdvance()
+        break
+      }
       // 使用当前最新游标，防止倒拖时间轴后仍发送过期未来游标
       const effectiveCursor = Math.min(next.cursorSec, cursorSec.value)
       if (effectiveCursor <= 0 && cursorSec.value <= 0) continue
       try {
         const res = await advanceReplayTimeline(next.sessionId, effectiveCursor)
         if (!res.ok && res.skipped) {
-          toast.error('回放推送已拦截：请先选择「测试发送群」或检查急停状态')
+          if (warnedMissingTestGroupSessionId !== next.sessionId) {
+            warnedMissingTestGroupSessionId = next.sessionId
+            toast.warning('回放推送暂未发送：请先选择「测试发送群」或检查急停状态')
+          }
           clearPendingReplayAdvance()
           break
         }
@@ -666,37 +728,90 @@ async function drainReplayAdvanceQueue() {
   }
 }
 
-// 监听回放模式的新增触发事件：播放区分音效 + 若开启了回放发送则直接调用后端统一对账/提醒引擎
+function detachTimelineScrubListeners() {
+  if (typeof window === 'undefined') return
+  window.removeEventListener('pointerup', finishTimelineScrub)
+  window.removeEventListener('pointercancel', finishTimelineScrub)
+}
+
+function startTimelineScrub() {
+  if (isScrubbingTimeline.value) return
+  isScrubbingTimeline.value = true
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointerup', finishTimelineScrub, { once: true })
+    window.addEventListener('pointercancel', finishTimelineScrub, { once: true })
+  }
+}
+
+function finishTimelineScrub() {
+  if (!isScrubbingTimeline.value) return
+  isScrubbingTimeline.value = false
+  detachTimelineScrubListeners()
+  processReplayTimelineDelta()
+}
+
+function processReplayTimelineDelta() {
+  if (!isReplayMode.value || !activeSession.value || !timelineSnapshot.value) return
+  const currentTasks = timelineSnapshot.value.tasks
+  if (currentTasks.length < seenReplayKeys.size) {
+    // 用户往回拖了时间轴，丢弃待发旧游标并重建已见集合
+    clearPendingReplayAdvance()
+    seenReplayKeys.clear()
+    for (const t of currentTasks) seenReplayKeys.add(t.dedupe_key)
+    return
+  }
+  const newlyTriggered: LiveTrackerTask[] = []
+  for (const t of currentTasks) {
+    if (!seenReplayKeys.has(t.dedupe_key)) {
+      seenReplayKeys.add(t.dedupe_key)
+      newlyTriggered.push(t)
+    }
+  }
+  if (newlyTriggered.length === 0) return
+
+  if (!soundMuted.value && isPlaying.value) {
+    if (newlyTriggered.some((t) => t.rule_type === 'first_blood')) playFirstBloodSound()
+    else playMilestoneSound()
+  }
+
+  // 回放模式开启消息发送时：与实时模式 100% 走同一套后端 reconcileTasks + checkReminders（仅目标发测试群）
+  if (!isReplaySendEnabled.value || isEmergencyStopped.value) return
+
+  if (isReplayTestGroupMissing.value) {
+    if (warnedMissingTestGroupSessionId !== activeSession.value.id) {
+      warnedMissingTestGroupSessionId = activeSession.value.id
+      toast.warning('请先在上方选择「测试发送群」，选择后再推进时间轴即可向测试群发演练消息')
+    }
+    return
+  }
+
+  const decision = evaluateReplayAdvanceDecision(
+    currentTasks,
+    activeSession.value.rules_config ?? [],
+    persistedByDedupeKey.value,
+  )
+  if (decision.action === 'skip') return
+  if (decision.action === 'confirm') {
+    stopPlayback()
+    const confirmed = window.confirm(
+      `本次时间轴推进将一次性新增 ${decision.pendingPushCount} 条待推送任务并向测试群发送消息，可能触发 QQ 群频控。是否确认全部发送到测试群？（点取消则仅更新本地预览，暂不向测试群发送）`,
+    )
+    if (!confirmed) {
+      clearPendingReplayAdvance()
+      toast.info('已取消本次批量推群（仅本地预览；如需推送可继续回退或手动开启）')
+      return
+    }
+  }
+
+  enqueueReplayAdvance(activeSession.value.id, cursorSec.value)
+}
+
+// 监听回放模式的新增触发事件：拖拽滑块过程中暂缓至松手后再统一判定批量阈值，播放或跳事件时实时处理
 watch(
   () => timelineSnapshot.value?.tasks.length ?? 0,
   () => {
-    if (!isReplayMode.value || !activeSession.value || !timelineSnapshot.value) return
-    const currentTasks = timelineSnapshot.value.tasks
-    if (currentTasks.length < seenReplayKeys.size) {
-      // 用户往回拖了时间轴，丢弃待发旧游标并重建已见集合
-      clearPendingReplayAdvance()
-      seenReplayKeys.clear()
-      for (const t of currentTasks) seenReplayKeys.add(t.dedupe_key)
-      return
-    }
-    const newlyTriggered: LiveTrackerTask[] = []
-    for (const t of currentTasks) {
-      if (!seenReplayKeys.has(t.dedupe_key)) {
-        seenReplayKeys.add(t.dedupe_key)
-        newlyTriggered.push(t)
-      }
-    }
-    if (newlyTriggered.length === 0) return
-
-    if (!soundMuted.value && isPlaying.value) {
-      if (newlyTriggered.some((t) => t.rule_type === 'first_blood')) playFirstBloodSound()
-      else playMilestoneSound()
-    }
-
-    // 回放模式开启消息发送时：与实时模式 100% 走同一套后端 reconcileTasks + checkReminders（仅目标发测试群）
-    if (isReplaySendEnabled.value && !isEmergencyStopped.value) {
-      enqueueReplayAdvance(activeSession.value.id, cursorSec.value)
-    }
+    if (isScrubbingTimeline.value) return
+    processReplayTimelineDelta()
   },
 )
 
@@ -788,11 +903,14 @@ async function handleSimulateReply() {
       sender_name: simSenderName.value.trim() || '志愿者小王',
       sender_qq: simSenderQq.value.trim() || '10086',
     })
+    if (Array.isArray(res.room_volunteers)) {
+      roomVolunteers.value = res.room_volunteers
+    }
     await loadState(activeSession.value.id, true)
     if (res.handled) {
       toast.success(res.ack_message || '已处理群指令')
     } else {
-      toast.warning(`未命中任务（原因：${res.reason || '无匹配任务编号'}）`)
+      toast.warning(`未命中指令（原因：${res.reason || '无匹配房间或任务编号'}）`)
     }
   } catch (err) {
     toast.error(`模拟失败：${(err as Error).message}`)
@@ -829,6 +947,11 @@ async function handleDeleteSession() {
 function downloadExport(format: 'xlsx' | 'csv') {
   if (!activeSession.value) return
   window.open(getTrackerExportUrl(activeSession.value.id, format), '_blank')
+}
+
+function handleRoomVolunteersUpdated(list: LiveTrackerRoomVolunteer[]) {
+  loadStateToken++
+  roomVolunteers.value = list
 }
 
 function onSessionCreated(s: LiveTrackerSession) {
@@ -868,7 +991,7 @@ function onSessionCreated(s: LiveTrackerSession) {
             </span>
           </div>
           <p class="text-xs text-muted-foreground">
-            首 A 气球与过题棒棒糖实时跟踪 · QQ 群机器人双向认领防撞单 · 支持滚榜槽位历史回放演练
+            首 A 气球与过题棒棒糖实时跟踪 · 机房值守志愿者自动 @ 派单 · QQ 群回复核销（👌=配送中 · 👍=已送达）
           </p>
         </div>
       </div>
@@ -1015,7 +1138,7 @@ function onSessionCreated(s: LiveTrackerSession) {
               已急停 · 点击恢复
             </Button>
 
-            <!-- 回放模式专属：一键开启/关闭消息发送开关（首 A 自动推测试群 + 棒棒糖静默入库供「领」） -->
+            <!-- 回放模式专属：一键开启/静音向测试发送群推送（默认开启，严格隔离正式群） -->
             <Button
               v-if="isReplayMode"
               :variant="isReplaySendEnabled ? 'default' : 'outline'"
@@ -1030,7 +1153,7 @@ function onSessionCreated(s: LiveTrackerSession) {
               @click="toggleReplaySendMode"
             >
               <Send class="mr-1.5 size-3.5" />
-              {{ isReplaySendEnabled ? '回放发送：已开启（发测试群）' : '回放发送：已关闭（点击开启）' }}
+              {{ isReplaySendEnabled ? '回放测试发送：已开启（仅发测试群）' : '回放测试发送：已静音（点击开启）' }}
             </Button>
           </div>
 
@@ -1077,6 +1200,14 @@ function onSessionCreated(s: LiveTrackerSession) {
             </select>
             <span v-else class="font-mono text-xs font-medium">
               {{ (isReplayMode ? activeSession.bot_config?.test_group_id : activeSession.bot_config?.default_group_id) || '未选择群聊' }}
+            </span>
+
+            <span
+              v-if="isReplayTestGroupMissing"
+              class="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              <AlertTriangle class="size-3" />
+              请先选择「测试发送群」再推送回放消息
             </span>
 
             <span
@@ -1154,8 +1285,8 @@ function onSessionCreated(s: LiveTrackerSession) {
               >
                 {{
                   isReplaySendEnabled
-                    ? '消息发送已开启：首 A 自动推测试群 · 棒棒糖入库供「领」'
-                    : '消息发送已关闭（静音演练，点击开启）'
+                    ? '回放测试发送：已开启（仅发测试群）'
+                    : '回放测试发送：已静音（点击开启）'
                 }}
               </button>
               <span class="font-mono text-sm font-bold text-primary">
@@ -1185,6 +1316,8 @@ function onSessionCreated(s: LiveTrackerSession) {
                 :min="0"
                 :max="maxDurationSec"
                 class="absolute inset-0 h-full w-full cursor-pointer appearance-none bg-transparent opacity-0 [&::-moz-range-thumb]:size-4 [&::-webkit-slider-thumb]:size-4 [&::-webkit-slider-thumb]:appearance-none"
+                @pointerdown="startTimelineScrub"
+                @change="finishTimelineScrub"
               />
             </div>
             <!-- 下方事件刻度条：与上方轨道严格共享同一 mx-[8px] 左右内缩，每个黄条居中于其时间点 -->
@@ -1277,6 +1410,14 @@ function onSessionCreated(s: LiveTrackerSession) {
           </div>
         </div>
       </div>
+
+      <!-- 机房值守志愿者面板 -->
+      <RoomVolunteersPanel
+        :session-id="activeSession.id"
+        :known-rooms="knownRooms"
+        :volunteers="roomVolunteers"
+        @updated="handleRoomVolunteersUpdated"
+      />
 
       <!-- 主工作区 4 标签页 -->
       <div class="flex min-h-0 flex-1 flex-col gap-3">
@@ -1485,7 +1626,6 @@ function onSessionCreated(s: LiveTrackerSession) {
                   </Button>
                 </template>
                 <Button
-                  v-if="!isReplayMode || t.rule_type === 'first_blood'"
                   variant="outline"
                   size="sm"
                   class="h-7 text-xs"
@@ -1494,7 +1634,7 @@ function onSessionCreated(s: LiveTrackerSession) {
                 >
                   <Loader2 v-if="pushingTaskKey === `${t.id}-${t.dedupe_key}`" class="mr-1 size-3 animate-spin" />
                   <Send v-else class="mr-1 size-3" />
-                  {{ isReplayMode ? (t.notified ? '重发首 A' : '补发首 A') : t.notified ? '重推群' : '推群' }}
+                  {{ isReplayMode ? (t.notified ? '重发测试群' : '试发测试群') : t.notified ? '重推群' : '推群' }}
                 </Button>
               </div>
             </div>
@@ -1526,7 +1666,7 @@ function onSessionCreated(s: LiveTrackerSession) {
               <span class="text-sm font-semibold">模拟 QQ 群志愿者回复指令</span>
             </div>
             <p class="text-xs text-muted-foreground">
-              无需先开 QQ，可直接模拟志愿者在群里发送「领」「领 242」「已送」「待发」「接 1」「已送 1」「退 1」，测试同机房批量领单、全量核销清单与防撞单回执（实时模式或开启回放发送后存在持久化任务）。
+              无需先开 QQ，可直接模拟志愿者在群里发送机房绑定指令（「242」「我在 242」「141 142」「值班」「解绑」）或任务核销指令（「接 1」「已送 1」「退 1」「已送」「待发」），测试自动 @ 当房志愿者、防撞单回执与表态状态（👌=配送中 · 👍=已送达）。
             </p>
             <div class="space-y-2">
               <div class="grid grid-cols-2 gap-2">
@@ -1541,11 +1681,11 @@ function onSessionCreated(s: LiveTrackerSession) {
               </div>
               <div class="space-y-1">
                 <label class="text-[11px] text-muted-foreground">群消息内容</label>
-                <Input v-model="simMessage" placeholder="例如：领 / 领 242 / 已送 / 待发 / 接 1 / 退 1" class="h-8 text-xs" @keyup.enter="handleSimulateReply" />
+                <Input v-model="simMessage" placeholder="例如：242 / 我在 242 / 接 1 / 已送 1 / 值班 / 解绑" class="h-8 text-xs" @keyup.enter="handleSimulateReply" />
               </div>
               <div class="flex flex-wrap gap-1.5">
                 <button
-                  v-for="preset in ['领', '领 242', '已送', '待发', '接 1', '退 1']"
+                  v-for="preset in ['242', '我在 242', '141 142', '接 1', '已送 1', '值班', '解绑']"
                   :key="preset"
                   type="button"
                   class="rounded border px-2 py-0.5 text-[11px] hover:bg-accent"

@@ -2,6 +2,7 @@ import { request } from './http'
 import type {
   CatchupMode,
   LiveTrackerBotConfig,
+  LiveTrackerRoomVolunteer,
   LiveTrackerRule,
   LiveTrackerSession,
   LiveTrackerStateResponse,
@@ -234,6 +235,59 @@ export function clearTrackerSeatMap(sessionId: number) {
   })
 }
 
+export interface UpsertRoomVolunteerPayload {
+  room_key?: string
+  room_keys?: string[]
+  volunteer_qq: string
+  volunteer_name?: string
+  replace_existing?: boolean
+}
+
+export interface UpsertRoomVolunteerResponse {
+  ok: boolean
+  bound_rooms: string[]
+  items: LiveTrackerRoomVolunteer[]
+  room_volunteers: LiveTrackerRoomVolunteer[]
+  data_revision: number
+}
+
+export interface DeleteRoomVolunteerResponse {
+  ok: boolean
+  deleted_id: number
+  room_volunteers: LiveTrackerRoomVolunteer[]
+  data_revision: number
+}
+
+export interface ClearRoomVolunteersResponse {
+  ok: boolean
+  room_volunteers: LiveTrackerRoomVolunteer[]
+  data_revision: number
+}
+
+export function listRoomVolunteers(sessionId: number) {
+  return request<LiveTrackerRoomVolunteer[]>(`/api/live-tracker/sessions/${sessionId}/room-volunteers`)
+}
+
+export function upsertRoomVolunteers(sessionId: number, payload: UpsertRoomVolunteerPayload) {
+  return request<UpsertRoomVolunteerResponse>(`/api/live-tracker/sessions/${sessionId}/room-volunteers`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function deleteRoomVolunteer(sessionId: number, volunteerId: number) {
+  return request<DeleteRoomVolunteerResponse>(
+    `/api/live-tracker/sessions/${sessionId}/room-volunteers/${volunteerId}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function clearRoomVolunteers(sessionId: number) {
+  return request<ClearRoomVolunteersResponse>(`/api/live-tracker/sessions/${sessionId}/room-volunteers`, {
+    method: 'DELETE',
+  })
+}
+
 export function simulateGroupReply(
   sessionId: number,
   payload: {
@@ -251,6 +305,8 @@ export function simulateGroupReply(
     ack_message?: string
     reason?: string
     task?: LiveTrackerTask
+    bound_rooms?: string[]
+    room_volunteers?: LiveTrackerRoomVolunteer[]
   }>(`/api/live-tracker/sessions/${sessionId}/simulate-reply`, {
     method: 'POST',
     body: JSON.stringify(payload),

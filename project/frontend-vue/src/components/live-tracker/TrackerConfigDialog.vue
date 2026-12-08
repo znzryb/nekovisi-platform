@@ -40,14 +40,12 @@ const draftBot = ref<LiveTrackerBotConfig>({
   default_group_id: '',
   test_group_id: '',
   room_group_routes: [],
-  replay_send_mode: 'silent',
+  replay_send_mode: 'test_group_throttled',
   replay_throttle_ms: 1500,
   reply_ack_enabled: true,
-  pull_batch_size: 4,
-  pull_max_per_volunteer: 8,
   emoji_react_enabled: true,
   emoji_claimed_id: '124',
-  emoji_delivered_id: '9989',
+  emoji_delivered_id: '76',
   backlog_remind_enabled: true,
   backlog_remind_minutes: 3,
   backlog_remind_count: 5,
@@ -62,6 +60,7 @@ const draftBot = ref<LiveTrackerBotConfig>({
   sound_enabled: true,
 })
 
+const migratedLegacyEmoji = ref(false)
 const saving = ref(false)
 const testing = ref(false)
 
@@ -75,6 +74,8 @@ function initDraft() {
   draftInterval.value = String(props.session.auto_refresh_interval_sec ?? 10)
   draftCatchup.value = props.session.catchup_mode ?? 'all'
   draftRules.value = JSON.parse(JSON.stringify(props.session.rules_config ?? []))
+  const rawBot = JSON.parse(JSON.stringify(props.session.bot_config ?? {})) as Partial<LiveTrackerBotConfig>
+  migratedLegacyEmoji.value = String(rawBot.emoji_delivered_id ?? '').trim() === '9989'
   draftBot.value = {
     onebot_enabled: false,
     onebot_http_url: 'http://127.0.0.1:3000',
@@ -83,14 +84,12 @@ function initDraft() {
     default_group_id: '',
     test_group_id: '',
     room_group_routes: [],
-    replay_send_mode: 'silent',
+    replay_send_mode: 'test_group_throttled',
     replay_throttle_ms: 1500,
     reply_ack_enabled: true,
-    pull_batch_size: 4,
-    pull_max_per_volunteer: 8,
     emoji_react_enabled: true,
     emoji_claimed_id: '124',
-    emoji_delivered_id: '9989',
+    emoji_delivered_id: '76',
     backlog_remind_enabled: true,
     backlog_remind_minutes: 3,
     backlog_remind_count: 5,
@@ -103,7 +102,16 @@ function initDraft() {
     webhook_secret: '',
     location_regex: '(\\d{3})[-#_\\s]+(\\d{1,3})',
     sound_enabled: true,
-    ...JSON.parse(JSON.stringify(props.session.bot_config ?? {})),
+    ...rawBot,
+  }
+  if (draftBot.value.replay_send_mode !== 'silent') {
+    draftBot.value.replay_send_mode = 'test_group_throttled'
+  }
+  if (!draftBot.value.emoji_claimed_id?.trim()) {
+    draftBot.value.emoji_claimed_id = '124'
+  }
+  if (!draftBot.value.emoji_delivered_id?.trim() || draftBot.value.emoji_delivered_id.trim() === '9989') {
+    draftBot.value.emoji_delivered_id = '76'
   }
   if (!Array.isArray(draftBot.value.room_group_routes)) {
     draftBot.value.room_group_routes = []
@@ -137,7 +145,7 @@ async function applyFreshmenPreset() {
   try {
     const presets = await getTrackerPresets()
     draftRules.value = JSON.parse(JSON.stringify(presets.freshmen_2026_rules))
-    toast.success('已套用「2026 东华萌新赛」默认规则（首 A 气球含打星 + 每 3 题棒棒糖含打星）')
+    toast.success('已套用「2026 东华萌新赛」默认规则（首 A 气球含打星 + 每 3 题棒棒糖含打星，均自动推群并 @ 当房志愿者）')
   } catch (err) {
     toast.error(`加载预设失败：${(err as Error).message}`)
   }
@@ -301,17 +309,10 @@ async function handleTestSend() {
                       <input v-model="rule.include_starred" type="checkbox" class="size-3.5 accent-primary" />
                       <span>包含打星队</span>
                     </label>
-                    <label v-if="rule.type === 'first_blood'" class="flex cursor-pointer items-center gap-1.5">
+                    <label class="flex cursor-pointer items-center gap-1.5">
                       <input v-model="rule.notify_enabled" type="checkbox" class="size-3.5 accent-primary" />
                       <span>自动秒推到群</span>
                     </label>
-                    <span
-                      v-else
-                      class="rounded bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
-                      title="棒棒糖等常规物资永不逐条推群，统一走群内「领」单排队与积压轻提醒"
-                    >
-                      静默排队 · 走「领」单（不刷群）
-                    </span>
                   </div>
                 </div>
 
@@ -485,47 +486,34 @@ async function handleTestSend() {
                 </div>
               </div>
 
-              <!-- 按需领单（Pull）、表态状态图标与防积压提醒 -->
+              <!-- 消息状态表情表态与防积压/超时提醒 -->
               <div class="space-y-3 rounded-md border bg-muted/20 p-3">
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                  <span class="text-xs font-semibold">防刷屏按需领单（「领」/「已送」/「待发」）与状态表态</span>
+                  <span class="text-xs font-semibold">消息状态表情表态（👌 配送中 / 👍 已送达）与超时提醒</span>
                   <label class="flex cursor-pointer items-center gap-1.5 text-xs">
                     <input v-model="draftBot.emoji_react_enabled" type="checkbox" class="size-3.5 accent-primary" />
-                    <span>自动给原消息贴 👌(配送中) / ✅(已送达) 表态图标</span>
+                    <span>自动给原消息贴 👌(配送中) / 👍(已送达) 表态图标</span>
                   </label>
                 </div>
-                <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div class="space-y-1">
-                    <label class="text-[11px] text-muted-foreground">单次「领」默认单数</label>
-                    <Input
-                      :model-value="String(draftBot.pull_batch_size ?? 4)"
-                      type="number"
-                      min="1"
-                      max="6"
-                      class="h-8 text-xs"
-                      @update:model-value="(v) => (draftBot.pull_batch_size = Math.max(1, Math.min(6, parseInt(String(v), 10) || 4)))"
-                    />
-                  </div>
-                  <div class="space-y-1">
-                    <label class="text-[11px] text-muted-foreground">单人同时在途上限</label>
-                    <Input
-                      :model-value="String(draftBot.pull_max_per_volunteer ?? 8)"
-                      type="number"
-                      min="1"
-                      max="20"
-                      class="h-8 text-xs"
-                      @update:model-value="(v) => (draftBot.pull_max_per_volunteer = Math.max(1, Math.min(20, parseInt(String(v), 10) || 8)))"
-                    />
-                  </div>
-                  <div class="space-y-1">
-                    <label class="text-[11px] text-muted-foreground">配送中表态 ID</label>
+                    <label class="text-[11px] text-muted-foreground">配送中表态 ID（推荐 124 = 👌 OK）</label>
                     <Input v-model="draftBot.emoji_claimed_id" placeholder="124" class="h-8 font-mono text-xs" />
                   </div>
                   <div class="space-y-1">
-                    <label class="text-[11px] text-muted-foreground">已送达表态 ID</label>
-                    <Input v-model="draftBot.emoji_delivered_id" placeholder="9989" class="h-8 font-mono text-xs" />
+                    <label class="text-[11px] text-muted-foreground">已送达表态 ID（推荐 76 = 👍 赞）</label>
+                    <Input v-model="draftBot.emoji_delivered_id" placeholder="76" class="h-8 font-mono text-xs" />
                   </div>
                 </div>
+                <p class="text-[11px] text-muted-foreground">
+                  推荐使用 QQ 原生系统表情 ID：<code class="rounded bg-muted px-1 font-mono">124</code>（👌 OK=配送中）、<code class="rounded bg-muted px-1 font-mono">76</code>（👍 赞=已送达）；避免填写 Unicode <code class="rounded bg-muted px-1 font-mono">9989</code> 导致 QQ 客户端无法渲染。
+                </p>
+                <p
+                  v-if="migratedLegacyEmoji"
+                  class="rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300"
+                >
+                  检测到旧配置使用了不兼容的已送达表态 ID 9989，已自动修正为 QQ 原生表情 76（👍），点击保存即可持久化。
+                </p>
                 <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div class="flex flex-wrap items-center gap-2 text-xs">
                     <label class="flex cursor-pointer items-center gap-1.5">
@@ -605,8 +593,8 @@ async function handleTestSend() {
                 <div class="space-y-1">
                   <label class="text-[11px] text-muted-foreground">历史时间轴回放推送策略</label>
                   <select v-model="draftBot.replay_send_mode" class="h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
-                    <option value="silent">静音演练（推荐，仅写模拟日志，绝不炸群）</option>
-                    <option value="test_group_throttled">允许推到测试群（带限速保护）</option>
+                    <option value="test_group_throttled">发送到测试群（推荐，带【历史演练】标识，严格隔离正式群）</option>
+                    <option value="silent">静音演练（仅本地预览，绝不向 QQ 群发消息）</option>
                   </select>
                 </div>
                 <div class="space-y-1">

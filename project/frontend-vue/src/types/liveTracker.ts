@@ -36,8 +36,6 @@ export interface LiveTrackerBotConfig {
   replay_send_mode: 'silent' | 'test_group_throttled'
   replay_throttle_ms: number
   reply_ack_enabled: boolean
-  pull_batch_size?: number
-  pull_max_per_volunteer?: number
   emoji_react_enabled?: boolean
   emoji_claimed_id?: string
   emoji_delivered_id?: string
@@ -213,6 +211,8 @@ export interface LiveTrackerPushLog {
     | 'backlog_remind'
     | 'overdue_remind'
     | 'status_query'
+    | 'room_bind'
+    | (string & {})
   target: string | null
   message: string
   status: 'sent' | 'simulated' | 'failed'
@@ -221,9 +221,22 @@ export interface LiveTrackerPushLog {
   created_at: string
 }
 
+export interface LiveTrackerRoomVolunteer {
+  id: number
+  session_id: number
+  room_key: string
+  volunteer_qq: string
+  volunteer_name: string
+  created_at: string
+  updated_at: string
+}
+
 export interface LiveTrackerStateResponse {
   session: LiveTrackerSession
   dataset: LiveTrackerDataset | null
   tasks: LiveTrackerTask[]
   push_logs: LiveTrackerPushLog[]
+  room_volunteers?: LiveTrackerRoomVolunteer[]
 }
+
+export type LiveTrackerSessionState = LiveTrackerStateResponse

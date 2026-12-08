@@ -3,12 +3,134 @@
  * 支持 60fps 时间轴拖拽、倍速回放、跳到下一任务触发点以及动态榜单实时重算。
  */
 import type {
+  LiveTrackerBotConfig,
   LiveTrackerDataset,
+  LiveTrackerRoomVolunteer,
   LiveTrackerRule,
   LiveTrackerTask,
   TrackerSubmissionItem,
   TrackerTeamItem,
 } from '@/types/liveTracker'
+
+/** 回放模式单次推进待推送任务数超过此阈值时，弹出二次确认防 QQ 群频控。 */
+export const REPLAY_BULK_CONFIRM_THRESHOLD = 10
+
+/** 历史时间轴回放是否开启向测试发送群推送（默认开启，仅显式为 'silent' 时静音）。 */
+export function isReplaySendModeEnabled(botConfig?: Partial<LiveTrackerBotConfig> | null): boolean {
+  return botConfig?.replay_send_mode !== 'silent'
+}
+
+/**
+ * 计算本次新触发任务中实际待推送的新任务数量：
+ * 仅统计对应规则开启了群推送（notify_enabled !== false）且尚未在 persistedByDedupeKey 中落库/推送过的任务。
+ */
+export function countPendingReplayPushTasks(
+  newlyTriggered: readonly LiveTrackerTask[],
+  rules: readonly LiveTrackerRule[],
+  persistedDedupeKeys: { has(key: string): boolean },
+): number {
+  if (newlyTriggered.length === 0) return 0
+  const ruleMap = new Map<string, LiveTrackerRule>()
+  for (const r of rules) {
+    ruleMap.set(r.id, r)
+  }
+  let count = 0
+  for (const task of newlyTriggered) {
+    if (persistedDedupeKeys.has(task.dedupe_key)) continue
+    const rule = ruleMap.get(task.rule_id)
+    if (rule && rule.notify_enabled === false) continue
+    count++
+  }
+  return count
+}
+
+/** 判断本次回放推进新增待推送任务数是否超过批量防风控确认阈值（严格大于阈值）。 */
+export function shouldConfirmReplayBulkPush(
+  pendingPushCount: number,
+  threshold = REPLAY_BULK_CONFIRM_THRESHOLD,
+): boolean {
+  return pendingPushCount > threshold
+}
+
+export type ReplayAdvanceDecisionAction = 'skip' | 'advance' | 'confirm'
+
+export interface ReplayAdvanceDecision {
+  action: ReplayAdvanceDecisionAction
+  pendingPushCount: number
+}
+
+/**
+ * 基于当前游标区间 [0, cursorSec] 内全量任务（而非仅相对前端历史游标的增量）对账已落库任务，
+ * 决策本次回放推进是否应跳过、直接推进或弹出防风控二次确认。
+ */
+export function evaluateReplayAdvanceDecision(
+  currentTasks: readonly LiveTrackerTask[],
+  rules: readonly LiveTrackerRule[],
+  persistedDedupeKeys: { has(key: string): boolean },
+  threshold = REPLAY_BULK_CONFIRM_THRESHOLD,
+): ReplayAdvanceDecision {
+  const pendingPushCount = countPendingReplayPushTasks(currentTasks, rules, persistedDedupeKeys)
+  if (pendingPushCount <= 0) {
+    return { action: 'skip', pendingPushCount: 0 }
+  }
+  if (shouldConfirmReplayBulkPush(pendingPushCount, threshold)) {
+    return { action: 'confirm', pendingPushCount }
+  }
+  return { action: 'advance', pendingPushCount }
+}
+
+export interface RoomVolunteerGroup {
+  room_key: string
+  known: boolean
+  volunteers: LiveTrackerRoomVolunteer[]
+}
+
+/** 从比赛数据集中提取已知机房列表（去重并按自然序排序）。 */
+export function extractKnownRooms(dataset: LiveTrackerDataset | null): string[] {
+  if (!dataset) return []
+  const set = new Set<string>()
+  for (const room of dataset.rooms ?? []) {
+    const name = room.room_name?.trim()
+    if (name) set.add(name)
+  }
+  for (const team of dataset.teams ?? []) {
+    const name = team.room_name?.trim()
+    if (name) set.add(name)
+  }
+  return [...set].sort((a, b) => a.localeCompare(b, 'zh-CN', { numeric: true }))
+}
+
+/** 合并已知机房与已绑定志愿者记录，生成按机房分组的展示列表。 */
+export function buildRoomVolunteerGroups(
+  knownRooms: readonly string[],
+  volunteers: readonly LiveTrackerRoomVolunteer[],
+): RoomVolunteerGroup[] {
+  const knownSet = new Set<string>()
+  const byRoom = new Map<string, LiveTrackerRoomVolunteer[]>()
+
+  for (const r of knownRooms) {
+    const key = r.trim()
+    if (!key) continue
+    knownSet.add(key)
+    if (!byRoom.has(key)) byRoom.set(key, [])
+  }
+
+  for (const v of volunteers) {
+    const key = v.room_key.trim()
+    if (!key) continue
+    const list = byRoom.get(key)
+    if (list) list.push(v)
+    else byRoom.set(key, [v])
+  }
+
+  return [...byRoom.entries()]
+    .sort(([a], [b]) => a.localeCompare(b, 'zh-CN', { numeric: true }))
+    .map(([room_key, list]) => ({
+      room_key,
+      known: knownSet.has(room_key),
+      volunteers: list,
+    }))
+}
 
 export interface ComputedProblemCell {
   problem_id: string
