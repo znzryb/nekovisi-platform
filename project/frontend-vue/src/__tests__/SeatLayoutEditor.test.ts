@@ -20,6 +20,7 @@ vi.mock('@/api/rooms', () => ({
   assignNumberRange: vi.fn(),
   clearRoomSeats: vi.fn(),
   clearSeatNumber: vi.fn(),
+  setSeatsDisabled: vi.fn(),
   deleteSeat: vi.fn().mockResolvedValue({ ok: true }),
   patchSeat: vi.fn(),
 }))
@@ -27,10 +28,30 @@ vi.mock('@/api/rooms', () => ({
 import * as api from '@/api/rooms'
 const mockApi = api as unknown as {
   batchUpsertSeats: ReturnType<typeof vi.fn>
+  setSeatsDisabled: ReturnType<typeof vi.fn>
+  deleteSeat: ReturnType<typeof vi.fn>
 }
 
-function makeSeat(id: number, roomId: number, x: number, y: number, seatNo: number | null): Seat {
-  return { id, room_id: roomId, label: '', sort_order: 0, x, y, seat_no: seatNo } as Seat
+function makeSeat(
+  id: number,
+  roomId: number,
+  x: number,
+  y: number,
+  seatNo: number | null,
+  disabled = false,
+  disabledReason: string | null = null,
+): Seat {
+  return {
+    id,
+    room_id: roomId,
+    label: '',
+    sort_order: 0,
+    x,
+    y,
+    seat_no: seatNo,
+    disabled,
+    disabled_reason: disabledReason,
+  } as Seat
 }
 
 const initialSeats: Seat[] = [
@@ -212,6 +233,114 @@ describe('SeatLayoutEditor (最小可用版)', () => {
     await new Promise((r) => setTimeout(r, 20))
     const cells = vm.cellsToRender as Array<{ x: number; y: number }>
     expect(cells.length).toBeLessThan(2000)
+    w.unmount()
+  })
+
+  it('批量故障禁用与恢复可用：调用 setSeatsDisabled 更新本地状态与计数', { timeout: 15000 }, async () => {
+    mockApi.setSeatsDisabled.mockReset()
+    const w = factory()
+    await new Promise((r) => setTimeout(r, 20))
+    const vm = w.vm as unknown as any
+    setCanvasSize(vm)
+    await new Promise((r) => setTimeout(r, 20))
+
+    vm.selected = new Set(['0,0', '1,0'])
+    vm.faultReasonInput = '  黑屏未亮  '
+    mockApi.setSeatsDisabled.mockResolvedValueOnce({
+      count: 2,
+      updated: [
+        makeSeat(1, 1, 0, 0, 1, true, '黑屏未亮'),
+        makeSeat(2, 1, 1, 0, 2, true, '黑屏未亮'),
+      ],
+    })
+    await vm.toggleSelectedDisabled(true)
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect(mockApi.setSeatsDisabled).toHaveBeenCalledWith([1, 2], true, '黑屏未亮')
+    expect(vm.disabledCount).toBe(2)
+    expect(vm.faultReasonInput).toBe('')
+    expect(w.text()).toContain('故障禁用 2')
+
+    // 恢复其中一个座位
+    vm.selected = new Set(['0,0'])
+    mockApi.setSeatsDisabled.mockResolvedValueOnce({
+      count: 1,
+      updated: [makeSeat(1, 1, 0, 0, 1, false, null)],
+    })
+    await vm.toggleSelectedDisabled(false)
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect(mockApi.setSeatsDisabled).toHaveBeenLastCalledWith([1], false, null)
+    expect(vm.disabledCount).toBe(1)
+    expect(vm.seats.get('0,0').disabled).toBe(false)
+    expect(vm.seats.get('0,0').disabled_reason).toBeNull()
+    w.unmount()
+  })
+
+  it('双击单座编辑弹窗：支持勾选故障禁用与原因，取消勾选清空原因，超 200 字拒绝提交', { timeout: 15000 }, async () => {
+    mockApi.batchUpsertSeats.mockReset()
+    const w = factory()
+    await new Promise((r) => setTimeout(r, 20))
+    const vm = w.vm as unknown as any
+    setCanvasSize(vm)
+    await new Promise((r) => setTimeout(r, 20))
+
+    vm.startEditCell(0, 0)
+    expect(vm.editDisabled).toBe(false)
+    vm.editDisabled = true
+    vm.editDisabledReason = '屏幕竖线坏条'
+    mockApi.batchUpsertSeats.mockResolvedValueOnce({
+      created: [],
+      updated: [makeSeat(1, 1, 0, 0, 1, true, '屏幕竖线坏条')],
+      skipped: [],
+    })
+    await vm.saveEditCell()
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect(mockApi.batchUpsertSeats).toHaveBeenCalledWith(1, {
+      items: [{ x: 0, y: 0, seat_no: 1, disabled: true, disabled_reason: '屏幕竖线坏条' }],
+    })
+    expect(vm.seats.get('0,0').disabled).toBe(true)
+    expect(vm.seats.get('0,0').disabled_reason).toBe('屏幕竖线坏条')
+
+    // 保持禁用状态但清空原因：应显式传空串 "" 以便后端清空原故障原因（而非传 null 导致后端误判为省略字段）
+    vm.startEditCell(0, 0)
+    expect(vm.editDisabled).toBe(true)
+    expect(vm.editDisabledReason).toBe('屏幕竖线坏条')
+    vm.editDisabledReason = '   '
+    mockApi.batchUpsertSeats.mockResolvedValueOnce({
+      created: [],
+      updated: [makeSeat(1, 1, 0, 0, 1, true, null)],
+      skipped: [],
+    })
+    await vm.saveEditCell()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mockApi.batchUpsertSeats).toHaveBeenLastCalledWith(1, {
+      items: [{ x: 0, y: 0, seat_no: 1, disabled: true, disabled_reason: '' }],
+    })
+    expect(vm.seats.get('0,0').disabled).toBe(true)
+    expect(vm.seats.get('0,0').disabled_reason).toBeNull()
+
+    // 超 200 字拦截（不发请求，不关弹窗）
+    vm.startEditCell(0, 0)
+    expect(vm.editDisabled).toBe(true)
+    vm.editDisabledReason = '坏'.repeat(201)
+    await vm.saveEditCell()
+    expect(mockApi.batchUpsertSeats).toHaveBeenCalledTimes(2)
+    expect(vm.editingCell).not.toBeNull()
+
+    // 取消勾选恢复正常，清空 disabled_reason
+    vm.editDisabled = false
+    mockApi.batchUpsertSeats.mockResolvedValueOnce({
+      created: [],
+      updated: [makeSeat(1, 1, 0, 0, 1, false, null)],
+      skipped: [],
+    })
+    await vm.saveEditCell()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mockApi.batchUpsertSeats).toHaveBeenLastCalledWith(1, {
+      items: [{ x: 0, y: 0, seat_no: 1, disabled: false, disabled_reason: null }],
+    })
     w.unmount()
   })
 })

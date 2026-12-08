@@ -23,4 +23,8 @@ public class SeatResponse {
     private Integer y;
     /** 用户编号（NULL=未编号）。*/
     private Integer seatNo;
+    /** 是否故障禁用（排座时自动跳过）。*/
+    private boolean disabled;
+    /** 故障禁用原因（可选）。*/
+    private String disabledReason;
 }

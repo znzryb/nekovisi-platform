@@ -14,6 +14,10 @@ export interface Seat {
   y: number
   /** 用户拖拽编号（NULL=未编号） */
   seat_no: number | null
+  /** 是否故障禁用（true 时保留坐标与编号，但排座与手动调座均跳过） */
+  disabled?: boolean
+  /** 故障禁用原因（可选） */
+  disabled_reason?: string | null
 }
 
 export interface Room {
@@ -25,11 +29,15 @@ export interface Room {
   updated_at: string
   /** 已编号座位数（seat_no != null） — 后端 fromSeatSelections 计算 */
   numbered_count?: number
+  /** 故障禁用座位数（disabled = true） */
+  disabled_count?: number
+  /** 可用于排座的座位数（已编号且未故障禁用） */
+  usable_count?: number
   /** 机房内是否存在重复编号 */
   has_duplicate_numbers?: boolean
   /** 是否可用于比赛座位分配 */
   assignable?: boolean
-  /** assignable=false 时的具体原因：empty / no_numbers / duplicate_numbers */
+  /** assignable=false 时的具体原因：empty / no_numbers / duplicate_numbers / all_disabled */
   assignable_issue?: string | null
 }
 
@@ -67,6 +75,9 @@ export interface SeatPatchRequest {
   y?: number
   seat_no?: number
   clearSeatNo?: boolean
+  clear_seat_no?: boolean
+  disabled?: boolean
+  disabled_reason?: string | null
 }
 
 /** POST /api/seats/assign-number-range — 拖拽编号
@@ -103,6 +114,8 @@ export interface SeatBatchUpsertItem {
   y: number
   seat_no?: number | null
   clear_seat_no?: boolean
+  disabled?: boolean
+  disabled_reason?: string | null
 }
 
 export interface SeatBatchUpsertRequest {
@@ -128,6 +141,8 @@ export interface ExportedRoomSeat {
   y: number
   seat_no: number | null
   label?: string
+  disabled?: boolean
+  disabled_reason?: string | null
 }
 
 export interface ExportedRoomConfig {

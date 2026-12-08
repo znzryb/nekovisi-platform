@@ -238,7 +238,7 @@ async function handleSubmit() {
                   @update:model-value="toggleRoom(room.id)"
                 />
                 <label :for="`room-${room.id}`" class="cursor-pointer text-sm">
-                  {{ room.name }}（{{ room.numbered_count ?? room.seat_count }} 座）
+                  {{ room.name }}（{{ room.usable_count ?? room.numbered_count ?? room.seat_count }} 可用座<template v-if="(room.disabled_count ?? 0) > 0">，含 {{ room.disabled_count }} 故障</template>）
                   <span v-if="room.assignable === false && room.assignable_issue" class="ml-1 text-xs text-amber-600 dark:text-amber-400">
                     · {{ assignableIssueLabel(room.assignable_issue) }}
                   </span>

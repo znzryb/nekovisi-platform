@@ -146,6 +146,7 @@ const selectedSeatInfo = computed(() => {
           <span class="flex items-center gap-1"><span class="size-2.5 rounded-sm bg-amber-500" />待认领</span>
           <span class="flex items-center gap-1"><span class="size-2.5 rounded-sm bg-blue-500" />配送中</span>
           <span class="flex items-center gap-1"><span class="size-2.5 rounded-sm bg-emerald-500" />已送达</span>
+          <span class="flex items-center gap-1"><span class="size-2.5 rounded-sm border border-rose-400/70 bg-rose-500/15" />故障禁用</span>
           <span class="flex items-center gap-1"><span class="size-2.5 rounded-sm border bg-muted" />常规座位</span>
         </div>
       </div>
@@ -171,17 +172,19 @@ const selectedSeatInfo = computed(() => {
                       ? 'border-blue-500 bg-blue-500/20 font-semibold text-blue-800 dark:text-blue-200'
                       : seatVisualState(cellSeat(col, row)!.id) === 'delivered'
                         ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
-                        : cellSeat(col, row)!.seat_no == null
-                          ? 'border-dashed bg-muted/40 text-muted-foreground/50'
-                          : 'border-border bg-background text-muted-foreground hover:border-primary/40',
+                        : cellSeat(col, row)!.disabled
+                          ? 'border-rose-400/70 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                          : cellSeat(col, row)!.seat_no == null
+                            ? 'border-dashed bg-muted/40 text-muted-foreground/50'
+                            : 'border-border bg-background text-muted-foreground hover:border-primary/40',
                 ]"
                 @click="selectedSeatId = cellSeat(col, row)!.id"
               >
-                <span class="font-mono text-[10px]">
+                <span class="font-mono text-[10px]" :class="cellSeat(col, row)!.disabled ? 'line-through' : ''">
                   {{ cellSeat(col, row)!.seat_no != null ? `#${cellSeat(col, row)!.seat_no}` : '空位' }}
                 </span>
                 <span class="max-w-full truncate px-1 text-[10px]">
-                  {{ roomGrid.assignBySeatId.get(cellSeat(col, row)!.id)?.team_name || '—' }}
+                  {{ cellSeat(col, row)!.disabled ? '故障' : (roomGrid.assignBySeatId.get(cellSeat(col, row)!.id)?.team_name || '—') }}
                 </span>
                 <span
                   v-if="(tasksBySeatId.get(cellSeat(col, row)!.id)?.length ?? 0) > 0"
@@ -211,9 +214,12 @@ const selectedSeatInfo = computed(() => {
 
       <template v-else>
         <div class="rounded-lg bg-muted/40 p-3 text-xs">
-          <div class="font-semibold">{{ selectedSeatInfo.assign?.team_name || '未分配选手' }}</div>
+          <div class="font-semibold">{{ selectedSeatInfo.assign?.team_name || (selectedSeatInfo.seat.disabled ? '故障禁用座位' : '未分配选手') }}</div>
           <div class="mt-0.5 text-muted-foreground">
-            位置：{{ selectedSeatInfo.assign?.location_text || `${activeRoom?.room_name} #${selectedSeatInfo.seat.seat_no}` }}
+            位置：{{ selectedSeatInfo.assign?.location_text || `${activeRoom?.room_name} ${selectedSeatInfo.seat.seat_no != null ? '#' + selectedSeatInfo.seat.seat_no : '未编号'}` }}
+          </div>
+          <div v-if="selectedSeatInfo.seat.disabled" class="mt-1 text-rose-600 dark:text-rose-400">
+            状态：故障禁用{{ selectedSeatInfo.seat.disabled_reason ? `（${selectedSeatInfo.seat.disabled_reason}）` : '' }}
           </div>
         </div>
 

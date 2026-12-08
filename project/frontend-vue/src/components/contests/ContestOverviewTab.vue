@@ -105,7 +105,7 @@ onMounted(async () => {
     ojName.value = ojConfigsRaw.find((c) => c.id === props.contest.oj_config_id)?.name ?? ''
     contestRooms.value = rooms
       .filter((r) => props.contest.room_ids.includes(r.id))
-      .map((r) => ({ id: r.id, name: r.name, seat_count: r.numbered_count ?? r.seat_count }))
+      .map((r) => ({ id: r.id, name: r.name, seat_count: r.usable_count ?? r.numbered_count ?? r.seat_count }))
     ojConfigId.value = props.contest.oj_config_id ? String(props.contest.oj_config_id) : ''
     void loadOjStatus()
   } catch {

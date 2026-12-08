@@ -250,4 +250,176 @@ class SeatAssignmentServiceTest {
             }
         }
     }
+
+    // ==================== 故障禁用避障（getAvailableSeats & 4 种排座模式） ====================
+
+    @Test
+    void getAvailableSeatsSkipsDisabledAndOccupiedSeats() {
+        SeatRepository seatsRepo = mock(SeatRepository.class);
+        SeatAssignmentRepository saRepo = mock(SeatAssignmentRepository.class);
+        SeatAssignmentService svc = new SeatAssignmentService(
+                mock(ContestRepository.class), mock(RegistrationRepository.class),
+                mock(RegistrationFormRepository.class), mock(GroupRoomMappingRepository.class),
+                mock(ContestRoomRepository.class), mock(RoomRepository.class),
+                seatsRepo, saRepo, mock(ContestAccountRepository.class));
+
+        com.contesthelper.model.Seat s1 = seat(1L, 1, 1, 1);
+        com.contesthelper.model.Seat s2Disabled = com.contesthelper.model.Seat.builder()
+                .id(2L).roomId(1L).x(2).y(1).seatNo(2).label("S2").disabled(true).disabledReason("黑屏未亮").build();
+        com.contesthelper.model.Seat s3Occupied = seat(3L, 3, 1, 3);
+        com.contesthelper.model.Seat s4Unnumbered = com.contesthelper.model.Seat.builder()
+                .id(4L).roomId(1L).x(4).y(1).seatNo(null).label("S4").build();
+
+        org.mockito.Mockito.when(saRepo.findSeatIdsByContestId(10L)).thenReturn(List.of(3L));
+        org.mockito.Mockito.when(seatsRepo.findByRoomIdOrderBySortOrder(1L))
+                .thenReturn(List.of(s1, s2Disabled, s3Occupied, s4Unnumbered));
+
+        List<com.contesthelper.model.Seat> avail = svc.getAvailableSeats(10L, 1L);
+        assertEquals(List.of(1L), avail.stream().map(com.contesthelper.model.Seat::getId).toList());
+    }
+
+    @Test
+    void assignSeatsForContestSkipsDisabledInAllFourModesAndUsesDisabledAsSpacerGap() {
+        // 3 连座 (1,1)#1 正常、(2,1)#2 故障禁用、(3,1)#3 正常；2 名选手
+        // 全部 4 种模式都必须跳过 #2，且在 row_spaced / grid_spaced 下 #2 作为空缺间隔，#1 与 #3 均可同时入选！
+        for (String mode : List.of("random", "sequential", "row_spaced", "grid_spaced")) {
+            ContestRepository contests = mock(ContestRepository.class);
+            RegistrationRepository regs = mock(RegistrationRepository.class);
+            RegistrationFormRepository forms = mock(RegistrationFormRepository.class);
+            GroupRoomMappingRepository groupMappings = mock(GroupRoomMappingRepository.class);
+            ContestRoomRepository contestRooms = mock(ContestRoomRepository.class);
+            RoomRepository rooms = mock(RoomRepository.class);
+            SeatRepository seatsRepo = mock(SeatRepository.class);
+            SeatAssignmentRepository saRepo = mock(SeatAssignmentRepository.class);
+            ContestAccountRepository accRepo = mock(ContestAccountRepository.class);
+
+            com.contesthelper.model.Contest contest = new com.contesthelper.model.Contest();
+            contest.setId(1L);
+            contest.setFormId(2L);
+            contest.setStatus("preparing");
+            org.mockito.Mockito.when(contests.findLockedById(1L)).thenReturn(java.util.Optional.of(contest));
+
+            com.contesthelper.model.RegistrationForm form = new com.contesthelper.model.RegistrationForm();
+            form.setId(2L);
+            form.setSourceGroups(Map.of());
+            org.mockito.Mockito.when(forms.findById(2L)).thenReturn(java.util.Optional.of(form));
+
+            com.contesthelper.model.Registration r1 = reg(101L);
+            com.contesthelper.model.Registration r2 = reg(102L);
+            org.mockito.Mockito.when(regs.findByFormIdOrderByIdAsc(2L)).thenReturn(List.of(r1, r2));
+            org.mockito.Mockito.when(saRepo.findRegistrationIdsByContestId(1L)).thenReturn(List.of());
+            org.mockito.Mockito.when(saRepo.findSeatIdsByContestId(1L)).thenReturn(List.of());
+            org.mockito.Mockito.when(saRepo.findByContestId(1L)).thenReturn(List.of());
+            org.mockito.Mockito.when(groupMappings.findByContestId(1L)).thenReturn(List.of());
+
+            com.contesthelper.model.ContestRoom cr = new com.contesthelper.model.ContestRoom();
+            cr.setContestId(1L);
+            cr.setRoomId(10L);
+            org.mockito.Mockito.when(contestRooms.findByContestId(1L)).thenReturn(List.of(cr));
+
+            com.contesthelper.model.Room room = new com.contesthelper.model.Room();
+            room.setId(10L);
+            room.setName("实验楼 201");
+            org.mockito.Mockito.when(rooms.findById(10L)).thenReturn(java.util.Optional.of(room));
+
+            com.contesthelper.model.Seat s1 = seat(11L, 1, 1, 1);
+            com.contesthelper.model.Seat s2Disabled = com.contesthelper.model.Seat.builder()
+                    .id(12L).roomId(10L).x(2).y(1).seatNo(2).label("B1")
+                    .disabled(true).disabledReason("黑屏未亮").build();
+            com.contesthelper.model.Seat s3 = seat(13L, 3, 1, 3);
+            org.mockito.Mockito.when(seatsRepo.findByRoomIdOrderBySortOrder(10L))
+                    .thenReturn(List.of(s1, s2Disabled, s3));
+
+            List<com.contesthelper.model.SeatAssignment> saved = new java.util.ArrayList<>();
+            org.mockito.Mockito.when(saRepo.save(org.mockito.ArgumentMatchers.any()))
+                    .thenAnswer(inv -> {
+                        com.contesthelper.model.SeatAssignment sa = inv.getArgument(0);
+                        saved.add(sa);
+                        return sa;
+                    });
+            org.mockito.Mockito.when(accRepo.findByContestId(1L)).thenReturn(List.of());
+
+            SeatAssignmentService svc = new SeatAssignmentService(
+                    contests, regs, forms, groupMappings, contestRooms, rooms, seatsRepo, saRepo, accRepo);
+
+            Map<String, Object> res = svc.assignSeatsForContest(1L, false, mode);
+            assertEquals(2, res.get("assigned_count"), "模式 " + mode + " 应成功为 2 名选手分配两侧座位");
+            assertEquals(List.of(), res.get("errors"), "模式 " + mode + " 不应有报错");
+            List<Long> assignedSeatIds = saved.stream().map(com.contesthelper.model.SeatAssignment::getSeatId).sorted().toList();
+            assertEquals(List.of(11L, 13L), assignedSeatIds, "模式 " + mode + " 绝不能分配故障座 #12");
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void assignSeatsForContestRejectsAllDisabledRoomAndReportsDisabledShortage() {
+        ContestRepository contests = mock(ContestRepository.class);
+        RegistrationRepository regs = mock(RegistrationRepository.class);
+        RegistrationFormRepository forms = mock(RegistrationFormRepository.class);
+        GroupRoomMappingRepository groupMappings = mock(GroupRoomMappingRepository.class);
+        ContestRoomRepository contestRooms = mock(ContestRoomRepository.class);
+        RoomRepository rooms = mock(RoomRepository.class);
+        SeatRepository seatsRepo = mock(SeatRepository.class);
+        SeatAssignmentRepository saRepo = mock(SeatAssignmentRepository.class);
+        ContestAccountRepository accRepo = mock(ContestAccountRepository.class);
+
+        com.contesthelper.model.Contest contest = new com.contesthelper.model.Contest();
+        contest.setId(1L);
+        contest.setFormId(2L);
+        contest.setStatus("preparing");
+        org.mockito.Mockito.when(contests.findLockedById(1L)).thenReturn(java.util.Optional.of(contest));
+
+        com.contesthelper.model.RegistrationForm form = new com.contesthelper.model.RegistrationForm();
+        form.setId(2L);
+        form.setSourceGroups(Map.of());
+        org.mockito.Mockito.when(forms.findById(2L)).thenReturn(java.util.Optional.of(form));
+        org.mockito.Mockito.when(regs.findByFormIdOrderByIdAsc(2L)).thenReturn(List.of(reg(101L), reg(102L)));
+        org.mockito.Mockito.when(saRepo.findRegistrationIdsByContestId(1L)).thenReturn(List.of());
+        org.mockito.Mockito.when(saRepo.findSeatIdsByContestId(1L)).thenReturn(List.of());
+        org.mockito.Mockito.when(saRepo.findByContestId(1L)).thenReturn(List.of());
+        org.mockito.Mockito.when(groupMappings.findByContestId(1L)).thenReturn(List.of());
+        org.mockito.Mockito.when(accRepo.findByContestId(1L)).thenReturn(List.of());
+
+        com.contesthelper.model.ContestRoom cr = new com.contesthelper.model.ContestRoom();
+        cr.setContestId(1L);
+        cr.setRoomId(20L);
+        org.mockito.Mockito.when(contestRooms.findByContestId(1L)).thenReturn(List.of(cr));
+
+        com.contesthelper.model.Room room = new com.contesthelper.model.Room();
+        room.setId(20L);
+        room.setName("故障机房 404");
+        org.mockito.Mockito.when(rooms.findById(20L)).thenReturn(java.util.Optional.of(room));
+
+        com.contesthelper.model.Seat d1 = com.contesthelper.model.Seat.builder()
+                .id(21L).roomId(20L).x(1).y(1).seatNo(1).disabled(true).disabledReason("黑屏").build();
+        com.contesthelper.model.Seat d2 = com.contesthelper.model.Seat.builder()
+                .id(22L).roomId(20L).x(2).y(1).seatNo(2).disabled(true).disabledReason("花屏").build();
+        org.mockito.Mockito.when(seatsRepo.findByRoomIdOrderBySortOrder(20L)).thenReturn(List.of(d1, d2));
+
+        SeatAssignmentService svc = new SeatAssignmentService(
+                contests, regs, forms, groupMappings, contestRooms, rooms, seatsRepo, saRepo, accRepo);
+
+        Map<String, Object> allDisRes = svc.assignSeatsForContest(1L, false, "sequential");
+        assertEquals(0, allDisRes.get("assigned_count"));
+        List<String> errs = (List<String>) allDisRes.get("errors");
+        assertTrue(errs.stream().anyMatch(e -> e.contains("故障机房 404") && e.contains("故障禁用")),
+                "应报告机房全故障禁用错误，实际=" + errs);
+
+        // 改为 1 正常 + 1 故障，2 名选手 → 只分配 1 名正常座并报缺 1 座
+        d1.setDisabled(false);
+        d1.setDisabledReason(null);
+        List<com.contesthelper.model.SeatAssignment> saved = new java.util.ArrayList<>();
+        org.mockito.Mockito.when(saRepo.save(org.mockito.ArgumentMatchers.any())).thenAnswer(inv -> {
+            com.contesthelper.model.SeatAssignment sa = inv.getArgument(0);
+            saved.add(sa);
+            return sa;
+        });
+
+        Map<String, Object> partialRes = svc.assignSeatsForContest(1L, false, "sequential");
+        assertEquals(1, partialRes.get("assigned_count"));
+        assertEquals(List.of(21L), saved.stream().map(com.contesthelper.model.SeatAssignment::getSeatId).toList());
+        List<String> partialErrs = (List<String>) partialRes.get("errors");
+        assertTrue(partialErrs.stream().anyMatch(e -> e.contains("还需 1 个座位")),
+                "应报告缺 1 座，实际=" + partialErrs);
+    }
 }

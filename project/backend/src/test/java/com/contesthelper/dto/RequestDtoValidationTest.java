@@ -331,4 +331,60 @@ class RequestDtoValidationTest {
         r.setAsc(true);
         return r;
     }
+
+    // ==================== 座位故障禁用 DTO 校验 ====================
+
+    @Test
+    @DisplayName("SetSeatsDisabledRequest: 空/含 null seatIds、缺失 disabled、超 200 字原因均须被拒")
+    void setSeatsDisabledRequest_constraints() {
+        SetSeatsDisabledRequest emptyIds = new SetSeatsDisabledRequest();
+        emptyIds.setSeatIds(new ArrayList<>());
+        emptyIds.setDisabled(true);
+        assertTrue(pathsOf(validator.validate(emptyIds)).contains("seatIds"));
+
+        SetSeatsDisabledRequest nullElem = new SetSeatsDisabledRequest();
+        nullElem.setSeatIds(Arrays.asList(1L, null));
+        nullElem.setDisabled(true);
+        assertTrue(pathsOf(validator.validate(nullElem)).stream().anyMatch(p -> p.startsWith("seatIds[1]")));
+
+        SetSeatsDisabledRequest missingFlag = new SetSeatsDisabledRequest();
+        missingFlag.setSeatIds(List.of(1L));
+        missingFlag.setDisabled(null);
+        assertTrue(pathsOf(validator.validate(missingFlag)).contains("disabled"));
+
+        SetSeatsDisabledRequest overlong = new SetSeatsDisabledRequest();
+        overlong.setSeatIds(List.of(1L));
+        overlong.setDisabled(true);
+        overlong.setDisabledReason("坏".repeat(201));
+        assertTrue(pathsOf(validator.validate(overlong)).contains("disabledReason"));
+
+        SetSeatsDisabledRequest ok = new SetSeatsDisabledRequest();
+        ok.setSeatIds(List.of(1L, 2L));
+        ok.setDisabled(true);
+        ok.setDisabledReason("坏".repeat(200));
+        assertTrue(validator.validate(ok).isEmpty(), "200 字整应通过校验");
+    }
+
+    @Test
+    @DisplayName("SeatPatchRequest & BatchUpsertSeatsRequest.Item: disabledReason 超 200 字被拒，200 字通过")
+    void seatPatchAndBatchUpsert_disabledReasonMax200() {
+        SeatPatchRequest patchTooLong = new SeatPatchRequest();
+        patchTooLong.setDisabled(true);
+        patchTooLong.setDisabledReason("x".repeat(201));
+        assertTrue(pathsOf(validator.validate(patchTooLong)).contains("disabledReason"));
+
+        SeatPatchRequest patchOk = new SeatPatchRequest();
+        patchOk.setDisabled(true);
+        patchOk.setDisabledReason("x".repeat(200));
+        assertTrue(validator.validate(patchOk).isEmpty());
+
+        BatchUpsertSeatsRequest upsertTooLong = new BatchUpsertSeatsRequest();
+        BatchUpsertSeatsRequest.Item item = new BatchUpsertSeatsRequest.Item();
+        item.setX(1);
+        item.setY(1);
+        item.setDisabled(true);
+        item.setDisabledReason("y".repeat(201));
+        upsertTooLong.setItems(List.of(item));
+        assertTrue(pathsOf(validator.validate(upsertTooLong)).contains("items[0].disabledReason"));
+    }
 }

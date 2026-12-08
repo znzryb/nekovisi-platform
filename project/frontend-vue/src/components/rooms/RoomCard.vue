@@ -108,15 +108,36 @@ const dupCoordsSet = computed(() => {
   return set
 })
 
+/* 故障禁用座位坐标集合（缩略图玫红色标记） */
+const disabledCoordsSet = computed(() => {
+  const set = new Set<string>()
+  for (const s of props.room.seats) {
+    if (s.disabled) set.add(`${s.x},${s.y}`)
+  }
+  return set
+})
+
+const disabledCount = computed(() => props.room.disabled_count ?? disabledCoordsSet.value.size)
+
 function thumbSeatClass(lx: number, ly: number): string {
   if (!thumb.value) return 'rounded-[2px] bg-primary/60'
   const key = `${thumb.value.x1 + (lx - 1)},${thumb.value.y1 + (ly - 1)}`
+  if (disabledCoordsSet.value.has(key)) return 'rounded-[2px] bg-rose-500/85'
   if (dupCoordsSet.value.has(key)) return 'rounded-[2px] bg-primary/60 !bg-amber-500'
   if (numberedSet.value.has(key)) return 'rounded-[2px] bg-primary/60'
   return 'rounded-[2px] bg-primary/60 opacity-30 border border-dashed border-muted-foreground/70'
 }
 
 const numberedCount = computed(() => numberedSet.value.size)
+
+const usableCount = computed(() => {
+  if (props.room.usable_count != null) return props.room.usable_count
+  let n = 0
+  for (const s of props.room.seats) {
+    if (s.seat_no != null && s.seat_no > 0 && !s.disabled) n++
+  }
+  return n
+})
 
 /* 机房是否可用于比赛座位分配：后端 assignable 优先；老版本 API 无该字段时按本地规则降级计算 */
 const assignableIssue = computed<string | null>(() => {
@@ -126,6 +147,7 @@ const assignableIssue = computed<string | null>(() => {
   if (r.assignable === false) {
     if (r.seat_count === 0) return 'empty'
     if (numberedCount.value === 0) return 'no_numbers'
+    if (usableCount.value === 0) return 'all_disabled'
     return null
   }
   // 完全没字段时本地兜底
@@ -139,6 +161,7 @@ const assignableIssue = computed<string | null>(() => {
     if (seen.has(k)) return 'duplicate_numbers'
     seen.add(k)
   }
+  if (usableCount.value === 0) return 'all_disabled'
   return null
 })
 
@@ -249,7 +272,7 @@ async function handleDelete() {
         <div class="flex items-center justify-between text-[11px] text-muted-foreground">
           <span class="font-mono">{{ thumb.cols }} × {{ thumb.rows }}</span>
           <span>
-            {{ numberedCount }} 个已编号<template v-if="room.seat_count > numberedCount"> · {{ room.seat_count - numberedCount }} 占位</template>
+            {{ numberedCount }} 个已编号<template v-if="disabledCount > 0"> · <span class="font-medium text-rose-600 dark:text-rose-400">{{ disabledCount }} 故障禁用</span></template><template v-if="room.seat_count > numberedCount"> · {{ room.seat_count - numberedCount }} 占位</template>
           </span>
         </div>
       </div>

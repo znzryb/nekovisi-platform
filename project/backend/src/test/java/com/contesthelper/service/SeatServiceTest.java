@@ -372,4 +372,109 @@ class SeatServiceTest {
         assertEquals(2, oldB3.getY());
         assertEquals(20003, oldB3.getSeatNo());
     }
+
+    // ───────── S20+: 座位故障禁用（patch / setDisabledBatch / 活跃比赛保护 / 原因校验） ─────────
+
+    @Test
+    void patch_disableSeatPreservesCoordAndNumberAndReenableClearsReason() {
+        Seat seat = newSeat(10L, 1L, 3, 4, 18);
+        when(seats.findById(10L)).thenReturn(Optional.of(seat));
+        when(seatAssignments.countActiveBySeatIds(List.of(10L))).thenReturn(0L);
+        when(seats.save(any(Seat.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        Seat disabled = service.patch(10L, null, null, null, null, true, "  黑屏未亮  ");
+        assertTrue(disabled.isDisabled());
+        assertEquals("黑屏未亮", disabled.getDisabledReason());
+        assertEquals(3, disabled.getX());
+        assertEquals(4, disabled.getY());
+        assertEquals(18, disabled.getSeatNo());
+
+        // 恢复可用时自动清空故障原因（即便入参带有 disabledReason）
+        Seat restored = service.patch(10L, null, null, null, null, false, "不应保留");
+        assertFalse(restored.isDisabled());
+        assertNull(restored.getDisabledReason());
+        assertEquals(18, restored.getSeatNo());
+    }
+
+    @Test
+    void patch_disableActiveAssignedSeatThrows409() {
+        Seat seat = newSeat(11L, 1L, 1, 1, 1);
+        when(seats.findById(11L)).thenReturn(Optional.of(seat));
+        when(seatAssignments.countActiveBySeatIds(List.of(11L))).thenReturn(1L);
+
+        ApiException ex = assertThrows(ApiException.class,
+                () -> service.patch(11L, null, null, null, null, true, "屏幕竖线坏条"));
+        assertEquals(409, ex.getStatusCode());
+        assertTrue(ex.getMessage().contains("移座"));
+        verify(seats, never()).save(any(Seat.class));
+    }
+
+    @Test
+    void patch_disabledReasonOver200CharsThrows400() {
+        Seat seat = newSeat(12L, 1L, 1, 2, 2);
+        when(seats.findById(12L)).thenReturn(Optional.of(seat));
+        when(seatAssignments.countActiveBySeatIds(List.of(12L))).thenReturn(0L);
+
+        String tooLong = "故".repeat(201);
+        ApiException ex = assertThrows(ApiException.class,
+                () -> service.patch(12L, null, null, null, null, true, tooLong));
+        assertEquals(400, ex.getStatusCode());
+        assertTrue(ex.getMessage().contains("200"));
+        verify(seats, never()).save(any(Seat.class));
+    }
+
+    @Test
+    void setDisabledBatch_disablesAndRestoresSeatsPreservingSeatNo() {
+        Seat s1 = newSeat(21L, 1L, 1, 1, 1);
+        Seat s2 = newSeat(22L, 1L, 2, 1, 2);
+        when(seats.findByIdIn(List.of(21L, 22L))).thenReturn(List.of(s1, s2));
+        when(seatAssignments.countActiveBySeatIds(List.of(21L, 22L))).thenReturn(0L);
+        when(seats.saveAll(anyCollection())).thenAnswer(inv -> new ArrayList<>(inv.getArgument(0)));
+
+        List<Seat> disabled = service.setDisabledBatch(List.of(21L, 22L), true, " 屏幕竖线坏条 ");
+        assertEquals(2, disabled.size());
+        assertTrue(s1.isDisabled());
+        assertTrue(s2.isDisabled());
+        assertEquals("屏幕竖线坏条", s1.getDisabledReason());
+        assertEquals("屏幕竖线坏条", s2.getDisabledReason());
+        assertEquals(1, s1.getSeatNo());
+        assertEquals(2, s2.getSeatNo());
+
+        List<Seat> restored = service.setDisabledBatch(List.of(21L, 22L), false, "恢复时忽略");
+        assertEquals(2, restored.size());
+        assertFalse(s1.isDisabled());
+        assertFalse(s2.isDisabled());
+        assertNull(s1.getDisabledReason());
+        assertNull(s2.getDisabledReason());
+    }
+
+    @Test
+    void setDisabledBatch_blocksActiveAssignedSeatWith409() {
+        Seat s1 = newSeat(31L, 1L, 1, 1, 1);
+        Seat s2 = newSeat(32L, 1L, 2, 1, 2);
+        when(seats.findByIdIn(List.of(31L, 32L))).thenReturn(List.of(s1, s2));
+        when(seatAssignments.countActiveBySeatIds(List.of(31L, 32L))).thenReturn(1L);
+
+        ApiException ex = assertThrows(ApiException.class,
+                () -> service.setDisabledBatch(List.of(31L, 32L), true, "黑屏"));
+        assertEquals(409, ex.getStatusCode());
+        assertTrue(ex.getMessage().contains("移座"));
+        verify(seats, never()).saveAll(anyCollection());
+    }
+
+    @Test
+    void setDisabledBatch_validatesEmptyOversizedAndReasonLength() {
+        assertTrue(service.setDisabledBatch(List.of(), true, "黑屏").isEmpty());
+
+        List<Long> oversized = new ArrayList<>();
+        for (long i = 1; i <= 501; i++) oversized.add(i);
+        ApiException sizeEx = assertThrows(ApiException.class,
+                () -> service.setDisabledBatch(oversized, true, "黑屏"));
+        assertEquals(400, sizeEx.getStatusCode());
+
+        ApiException reasonEx = assertThrows(ApiException.class,
+                () -> service.setDisabledBatch(List.of(1L), true, "a".repeat(201)));
+        assertEquals(400, reasonEx.getStatusCode());
+        assertTrue(reasonEx.getMessage().contains("200"));
+    }
 }

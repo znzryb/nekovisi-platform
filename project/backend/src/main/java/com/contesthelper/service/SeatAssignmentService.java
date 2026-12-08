@@ -132,7 +132,7 @@ public class SeatAssignmentService {
         List<Seat> allSeats = seats.findByRoomIdOrderBySortOrder(roomId);
         List<Seat> result = new ArrayList<>();
         for (Seat s : allSeats) {
-            if (s.getSeatNo() != null && s.getSeatNo() > 0 && !occupiedIds.contains(s.getId())) {
+            if (s.getSeatNo() != null && s.getSeatNo() > 0 && !s.isDisabled() && !occupiedIds.contains(s.getId())) {
                 result.add(s);
             }
         }
@@ -249,6 +249,7 @@ public class SeatAssignmentService {
                         case "empty" -> String.format("机房「%s」没有座位，无法用于比赛座位分配", room.getName());
                         case "no_numbers" -> String.format("机房「%s」有座位但均未编号，无法用于比赛座位分配", room.getName());
                         case "duplicate_numbers" -> String.format("机房「%s」存在重复座位编号，无法用于比赛座位分配", room.getName());
+                        case "all_disabled" -> String.format("机房「%s」的所有已编号座位均已故障禁用，无法用于比赛座位分配", room.getName());
                         default -> String.format("机房「%s」不可用于比赛座位分配", room.getName());
                     };
                     errors.add(reason);
@@ -271,7 +272,7 @@ public class SeatAssignmentService {
             for (Long roomId : roomIds) {
                 List<Seat> allRoomSeats = seats.findByRoomIdOrderBySortOrder(roomId);
                 List<Seat> available = allRoomSeats.stream()
-                        .filter(s -> s.getSeatNo() != null && s.getSeatNo() > 0)
+                        .filter(s -> s.getSeatNo() != null && s.getSeatNo() > 0 && !s.isDisabled())
                         .filter(s -> !dbOccupiedSeatIds.contains(s.getId()) && !reserved.contains(s.getId()))
                         .sorted(Comparator.comparing(Seat::getSeatNo).thenComparing(Seat::getId))
                         .toList();
@@ -431,6 +432,12 @@ public class SeatAssignmentService {
                 .orElseThrow(() -> com.contesthelper.exception.ApiException.notFound("目标座位不存在"));
         if (targetSeat.getSeatNo() == null || targetSeat.getSeatNo() <= 0) {
             throw com.contesthelper.exception.ApiException.badRequest("目标座位未编号或为故障占位格，无法落座");
+        }
+        if (targetSeat.isDisabled()) {
+            String reasonSuffix = targetSeat.getDisabledReason() != null && !targetSeat.getDisabledReason().isBlank()
+                    ? "（" + targetSeat.getDisabledReason() + "）"
+                    : "";
+            throw com.contesthelper.exception.ApiException.badRequest("目标座位已标记故障禁用" + reasonSuffix + "，无法落座");
         }
         Set<Long> contestRoomIds = contestRooms.findByContestId(contestId).stream()
                 .map(ContestRoom::getRoomId)

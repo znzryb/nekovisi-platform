@@ -77,8 +77,13 @@ public record LiveTrackerDataset(
             Long id,
             int x,
             int y,
-            Integer seatNo
+            Integer seatNo,
+            boolean disabled,
+            String disabledReason
     ) {
+        public RoomSeatItem(Long id, int x, int y, Integer seatNo) {
+            this(id, x, y, seatNo, false, null);
+        }
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

@@ -140,4 +140,115 @@ class SeatAvailabilityCalculatorTest {
         assertEquals("duplicate_numbers", r.assignableIssue);
         assertTrue(r.hasDuplicateNumbers);
     }
+
+    // ─────────── 故障禁用（disabled / usableCount / all_disabled） ───────────
+
+    private Seat disabledSeat(Integer no) {
+        Seat s = new Seat();
+        s.setSeatNo(no);
+        s.setDisabled(true);
+        s.setDisabledReason("黑屏未亮");
+        return s;
+    }
+
+    private SeatResponse disabledDto(Integer no) {
+        SeatResponse r = new SeatResponse();
+        r.setSeatNo(no);
+        r.setDisabled(true);
+        r.setDisabledReason("黑屏未亮");
+        return r;
+    }
+
+    @Test
+    void partialDisabledSeatsExcludedFromUsableButRoomRemainsAssignable() {
+        List<Seat> seats = Arrays.asList(
+            seatWithNo(1),
+            disabledSeat(2),
+            seatWithNo(3),
+            seatWithoutNumber(),
+            disabledSeat(null)
+        );
+        SeatAvailabilityCalculator.AvailabilityResult r = SeatAvailabilityCalculator.compute(seats);
+        assertTrue(r.assignable);
+        assertNull(r.assignableIssue);
+        assertEquals(3, r.numberedCount);
+        assertEquals(2, r.disabledCount);
+        assertEquals(2, r.usableCount);
+        assertFalse(r.hasDuplicateNumbers);
+    }
+
+    @Test
+    void allNumberedSeatsDisabledReturnsAllDisabledIssue() {
+        List<Seat> seats = Arrays.asList(
+            disabledSeat(1),
+            disabledSeat(2),
+            seatWithoutNumber()
+        );
+        SeatAvailabilityCalculator.AvailabilityResult r = SeatAvailabilityCalculator.compute(seats);
+        assertFalse(r.assignable);
+        assertEquals("all_disabled", r.assignableIssue);
+        assertEquals(2, r.numberedCount);
+        assertEquals(2, r.disabledCount);
+        assertEquals(0, r.usableCount);
+        assertFalse(r.hasDuplicateNumbers);
+    }
+
+    @Test
+    void allUnnumberedWithDisabledStillReturnsNoNumbers() {
+        List<Seat> seats = Arrays.asList(disabledSeat(null), seatWithoutNumber());
+        SeatAvailabilityCalculator.AvailabilityResult r = SeatAvailabilityCalculator.compute(seats);
+        assertFalse(r.assignable);
+        assertEquals("no_numbers", r.assignableIssue);
+        assertEquals(0, r.numberedCount);
+        assertEquals(1, r.disabledCount);
+        assertEquals(0, r.usableCount);
+    }
+
+    @Test
+    void duplicateNumbersOutranksAllDisabled() {
+        List<Seat> seats = Arrays.asList(disabledSeat(1), disabledSeat(1));
+        SeatAvailabilityCalculator.AvailabilityResult r = SeatAvailabilityCalculator.compute(seats);
+        assertFalse(r.assignable);
+        assertEquals("duplicate_numbers", r.assignableIssue);
+        assertTrue(r.hasDuplicateNumbers);
+        assertEquals(2, r.disabledCount);
+        assertEquals(0, r.usableCount);
+    }
+
+    @Test
+    void genericFourArgAndRoomResponsePropagateDisabledCountsAndAllDisabled() {
+        List<SeatResponse> partial = Arrays.asList(dtoWithNo(1), disabledDto(2), dtoWithNo(3));
+        SeatAvailabilityCalculator.AvailabilityResult r1 =
+            SeatAvailabilityCalculator.computeGeneric(partial, SeatResponse::getSeatNo, SeatResponse::isDisabled, 3);
+        assertTrue(r1.assignable);
+        assertEquals(3, r1.numberedCount);
+        assertEquals(1, r1.disabledCount);
+        assertEquals(2, r1.usableCount);
+
+        List<SeatResponse> allDisabled = Arrays.asList(disabledDto(1), disabledDto(2));
+        com.contesthelper.dto.RoomResponse roomResp = com.contesthelper.dto.RoomResponse.fromSeatSelections(
+            10L, "全故障机房", 2, allDisabled, null, null);
+        assertFalse(roomResp.isAssignable());
+        assertEquals("all_disabled", roomResp.getAssignableIssue());
+        assertEquals(2, roomResp.getNumberedCount());
+        assertEquals(2, roomResp.getDisabledCount());
+        assertEquals(0, roomResp.getUsableCount());
+
+        // 兼容旧 3 参签名：默认不禁用，usableCount == numberedCount
+        SeatAvailabilityCalculator.AvailabilityResult legacy =
+            SeatAvailabilityCalculator.computeGeneric(allDisabled, SeatResponse::getSeatNo, 2);
+        assertTrue(legacy.assignable);
+        assertEquals(0, legacy.disabledCount);
+        assertEquals(2, legacy.usableCount);
+    }
+
+    @Test
+    void nonPositiveSeatNoWithoutDisabledPositiveSeatsReturnsNoNumbers() {
+        List<Seat> seats = Arrays.asList(seatWithNo(0), disabledSeat(null));
+        SeatAvailabilityCalculator.AvailabilityResult r = SeatAvailabilityCalculator.compute(seats);
+        assertFalse(r.assignable);
+        assertEquals("no_numbers", r.assignableIssue);
+        assertEquals(1, r.disabledCount);
+        assertEquals(0, r.usableCount);
+    }
 }

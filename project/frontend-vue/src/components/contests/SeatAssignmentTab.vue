@@ -25,7 +25,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Select } from '@/components/ui/select'
-import { assignableIssueLabel } from '@/constants/roomAssignability'
+import { assignableIssueLabel, type AssignableIssue } from '@/constants/roomAssignability'
 import type {
   Contest,
   RoomAssignmentGroup,
@@ -88,7 +88,6 @@ const allRoomsAssignable = computed(() => {
   return rooms.every((r) => r.assignable !== false)
 })
 
-type AssignableIssue = 'empty' | 'no_numbers' | 'duplicate_numbers'
 type BlockedRoom = { name: string; issue: AssignableIssue | null }
 const blockedRooms = computed<BlockedRoom[]>(() =>
   (data.value?.rooms ?? [])

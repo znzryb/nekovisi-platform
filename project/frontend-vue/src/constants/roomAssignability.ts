@@ -11,6 +11,7 @@ export const ROOM_ASSIGNABILITY_LABEL = {
   empty: '尚未创建座位',
   no_numbers: '座位均未编号',
   duplicate_numbers: '存在重复座位编号',
+  all_disabled: '座位均已故障禁用',
 } as const
 
 export type AssignableIssue = keyof typeof ROOM_ASSIGNABILITY_LABEL

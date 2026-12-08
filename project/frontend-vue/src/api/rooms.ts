@@ -98,6 +98,24 @@ export function clearSeatNumber(seatIds: number[]): Promise<{ cleared: number }>
   })
 }
 
+/** POST /api/seats/set-disabled — 批量设置/恢复座位故障禁用状态 */
+export function setSeatsDisabled(
+  seatIds: number[],
+  disabled: boolean,
+  disabledReason?: string | null,
+): Promise<{ updated: import('@/types/rooms').Seat[]; count: number }> {
+  return request('/api/seats/set-disabled', {
+    method: 'POST',
+    body: JSON.stringify({
+      seat_ids: seatIds,
+      disabled,
+      ...(disabled && disabledReason && disabledReason.trim()
+        ? { disabled_reason: disabledReason.trim() }
+        : {}),
+    }),
+  })
+}
+
 
 /** POST /api/rooms/{roomId}/seats/batch-upsert — 批量 upsert 座位（方案 A：画布即落库）*/
 export function batchUpsertSeats(

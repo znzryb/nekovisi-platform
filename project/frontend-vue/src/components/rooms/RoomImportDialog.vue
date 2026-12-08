@@ -84,6 +84,10 @@ function normalizeRoomsPayload(raw: unknown): ExportedRoomConfig[] {
         y: Number(s.y),
         seat_no: s.seat_no === null || s.seat_no === undefined || s.seat_no === '' ? null : Number(s.seat_no),
         ...(typeof s.label === 'string' && s.label.trim() ? { label: s.label.trim() } : {}),
+        ...(s.disabled === true ? { disabled: true } : {}),
+        ...(s.disabled === true && typeof s.disabled_reason === 'string' && s.disabled_reason.trim()
+          ? { disabled_reason: s.disabled_reason.trim() }
+          : {}),
       }))
     if (name) {
       out.push({ name, seats })
@@ -137,6 +141,10 @@ function toggleAll(checked: boolean) {
 
 function numberedOf(r: ExportedRoomConfig): number {
   return r.seats.filter((s) => s.seat_no != null && Number.isFinite(s.seat_no)).length
+}
+
+function disabledOf(r: ExportedRoomConfig): number {
+  return r.seats.filter((s) => s.disabled === true).length
 }
 
 async function submitImport() {
@@ -244,7 +252,7 @@ async function submitImport() {
                   </Badge>
                 </div>
                 <span class="shrink-0 font-mono text-xs text-muted-foreground">
-                  {{ numberedOf(room) }} 编号 / {{ room.seats.length }} 座
+                  {{ numberedOf(room) }} 编号 / {{ room.seats.length }} 座<template v-if="disabledOf(room) > 0"> · <span class="text-rose-600 dark:text-rose-400">{{ disabledOf(room) }} 故障</span></template>
                 </span>
               </label>
             </div>

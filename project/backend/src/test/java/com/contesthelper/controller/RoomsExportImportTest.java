@@ -126,6 +126,93 @@ class RoomsExportImportTest {
         assertEquals(404, ex.getStatusCode());
     }
 
+    @Test
+    @DisplayName("导出故障禁用座位：故障座保留 disabled/disabled_reason，正常座不输出多余字段")
+    @SuppressWarnings("unchecked")
+    void exportIncludesDisabledOnlyForFaultySeats() {
+        var ctx = fixture();
+        Room r = room(1L, "信息楼 301");
+        when(ctx.rooms.findAllById(List.of(1L))).thenReturn(List.of(r));
+        Seat normal = seat(10L, 1L, 1, 1, 1, "A1");
+        Seat faultyWithReason = Seat.builder().id(11L).roomId(1L).x(2).y(1).seatNo(2).label("B1")
+                .disabled(true).disabledReason("黑屏未亮").sortOrder(2).createdAt(LocalDateTime.now()).build();
+        Seat faultyNoReason = Seat.builder().id(12L).roomId(1L).x(3).y(1).seatNo(3).label("C1")
+                .disabled(true).disabledReason("   ").sortOrder(3).createdAt(LocalDateTime.now()).build();
+        when(ctx.seats.findByRoomIdOrderBySortOrder(1L)).thenReturn(List.of(normal, faultyWithReason, faultyNoReason));
+
+        Map<String, Object> exported = ctx.controller.exportRooms("1");
+        List<Map<String, Object>> roomsList = (List<Map<String, Object>>) exported.get("rooms");
+        List<Map<String, Object>> exportedSeats = (List<Map<String, Object>>) roomsList.get(0).get("seats");
+        assertEquals(3, exportedSeats.size());
+
+        // 正常座位不输出 disabled 与 disabled_reason
+        assertFalse(exportedSeats.get(0).containsKey("disabled"));
+        assertFalse(exportedSeats.get(0).containsKey("disabled_reason"));
+
+        // 带原因的故障座位
+        assertEquals(true, exportedSeats.get(1).get("disabled"));
+        assertEquals("黑屏未亮", exportedSeats.get(1).get("disabled_reason"));
+        assertEquals(2, exportedSeats.get(1).get("seat_no"));
+
+        // 无原因（或空白原因）的故障座位只输出 disabled=true
+        assertEquals(true, exportedSeats.get(2).get("disabled"));
+        assertFalse(exportedSeats.get(2).containsKey("disabled_reason"));
+    }
+
+    @Test
+    @DisplayName("导入机房：兼容老 JSON 无 disabled 字段，支持新字段，disabled=false 忽略原因，原因超 200 字拦截")
+    @SuppressWarnings("unchecked")
+    void importHandlesLegacyAndDisabledSeatsAndRejectsOverlongReason() {
+        var ctx = fixture();
+        when(ctx.rooms.findByName(anyString())).thenReturn(Optional.empty());
+        when(ctx.rooms.saveAndFlush(any(Room.class))).thenAnswer(inv -> {
+            Room r = inv.getArgument(0);
+            if (r.getId() == null) r.setId(55L);
+            return r;
+        });
+        List<Seat> savedSeats = new ArrayList<>();
+        when(ctx.seats.saveAll(anyCollection())).thenAnswer(inv -> {
+            savedSeats.clear();
+            for (Object o : (Collection<?>) inv.getArgument(0)) {
+                savedSeats.add((Seat) o);
+            }
+            return savedSeats;
+        });
+        when(ctx.seats.findByRoomIdOrderBySortOrder(55L)).thenAnswer(inv -> savedSeats);
+
+        Map<String, Object> seatLegacy = Map.of("x", 1, "y", 1, "seat_no", 1);
+        Map<String, Object> seatDisabled = Map.of("x", 2, "y", 1, "seat_no", 2, "disabled", true, "disabled_reason", "  屏幕竖线坏条  ");
+        Map<String, Object> seatFalseWithReason = Map.of("x", 3, "y", 1, "seat_no", 3, "disabled", false, "disabled_reason", "应被忽略");
+        Map<String, Object> seatOverlong = Map.of("x", 1, "y", 1, "seat_no", 1, "disabled", true, "disabled_reason", "坏".repeat(201));
+
+        Map<String, Object> res = ctx.controller.importRooms(Map.of(
+                "conflict_strategy", "rename",
+                "rooms", List.of(
+                        Map.of("name", "新老混合机房", "seats", List.of(seatLegacy, seatDisabled, seatFalseWithReason)),
+                        Map.of("name", "超长原因机房", "seats", List.of(seatOverlong))
+                )));
+
+        assertEquals(1, res.get("created_count"));
+        List<String> errors = (List<String>) res.get("errors");
+        assertEquals(1, errors.size());
+        assertTrue(errors.get(0).contains("超过 200 字"));
+
+        assertEquals(3, savedSeats.size());
+        assertFalse(savedSeats.get(0).isDisabled());
+        assertNull(savedSeats.get(0).getDisabledReason());
+        assertTrue(savedSeats.get(1).isDisabled());
+        assertEquals("屏幕竖线坏条", savedSeats.get(1).getDisabledReason());
+        assertEquals(2, savedSeats.get(1).getSeatNo());
+        assertFalse(savedSeats.get(2).isDisabled());
+        assertNull(savedSeats.get(2).getDisabledReason());
+
+        // 返回的 RoomResponse 含 disabledCount / usableCount
+        List<com.contesthelper.dto.RoomResponse> created = (List<com.contesthelper.dto.RoomResponse>) res.get("created");
+        assertEquals(1, created.get(0).getDisabledCount());
+        assertEquals(2, created.get(0).getUsableCount());
+        assertTrue(created.get(0).isAssignable());
+    }
+
     private record Fixture(RoomsController controller, RoomRepository rooms, SeatRepository seats,
                            SeatAssignmentRepository seatAssignments) {}
 

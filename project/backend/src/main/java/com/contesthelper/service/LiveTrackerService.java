@@ -2116,7 +2116,7 @@ public class LiveTrackerService {
             for (Room r : linkedRoomMap.values()) {
                 List<LiveTrackerDataset.RoomSeatItem> seatItems = new ArrayList<>();
                 for (Seat st : seatsByRoom.getOrDefault(r.getId(), List.of())) {
-                    seatItems.add(new LiveTrackerDataset.RoomSeatItem(st.getId(), st.getX(), st.getY(), st.getSeatNo()));
+                    seatItems.add(new LiveTrackerDataset.RoomSeatItem(st.getId(), st.getX(), st.getY(), st.getSeatNo(), st.isDisabled(), st.getDisabledReason()));
                 }
                 roomLayouts.add(new LiveTrackerDataset.RoomLayoutItem(
                         r.getId(), r.getName(), seatItems, assignsByRoomId.getOrDefault(r.getId(), List.of())));
@@ -2691,7 +2691,7 @@ public class LiveTrackerService {
             List<LiveTrackerDataset.RoomSeatItem> seatItems = new ArrayList<>();
             List<LiveTrackerDataset.RoomSeatAssignItem> assignItems = new ArrayList<>();
             for (Seat st : e.getValue()) {
-                seatItems.add(new LiveTrackerDataset.RoomSeatItem(st.getId(), st.getX(), st.getY(), st.getSeatNo()));
+                seatItems.add(new LiveTrackerDataset.RoomSeatItem(st.getId(), st.getX(), st.getY(), st.getSeatNo(), st.isDisabled(), st.getDisabledReason()));
                 LiveTrackerDataset.TeamItem occupying = teamBySeatId.get(st.getId());
                 if (occupying != null) {
                     assignItems.add(new LiveTrackerDataset.RoomSeatAssignItem(

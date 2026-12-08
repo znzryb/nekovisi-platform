@@ -95,13 +95,32 @@ public class SeatService {
         return seats.save(seat);
     }
 
-    /** 单座位 PATCH（改 x/y 或 seatNo）。*/
+    /** 单座位 PATCH（改 x/y 或 seatNo，兼容旧 5 参签名）。*/
     @Transactional
     public Seat patch(Long seatId, Integer newX, Integer newY, Integer newSeatNo, Boolean clearSeatNo) {
+        return patch(seatId, newX, newY, newSeatNo, clearSeatNo, null, null);
+    }
+
+    /** 单座位 PATCH（改 x/y、seatNo 或故障禁用状态/原因）。*/
+    @Transactional
+    public Seat patch(Long seatId,
+                      Integer newX,
+                      Integer newY,
+                      Integer newSeatNo,
+                      Boolean clearSeatNo,
+                      Boolean disabled,
+                      String disabledReason) {
         Seat seat = seats.findById(seatId)
                 .orElseThrow(() -> ApiException.notFound("座位不存在"));
 
-        assertUnassigned(List.of(seatId));
+        boolean mutatesIdentityOrCoord = newX != null || newY != null || newSeatNo != null || Boolean.TRUE.equals(clearSeatNo);
+        boolean enablingFault = Boolean.TRUE.equals(disabled) && !seat.isDisabled();
+        if (mutatesIdentityOrCoord || enablingFault) {
+            assertUnassigned(List.of(seatId),
+                    enablingFault && !mutatesIdentityOrCoord
+                            ? "该座位已被未归档比赛分配给选手，请先将选手移座后再标记故障禁用"
+                            : "座位已被未归档比赛分配，不能改变坐标或编号，请先清除分配");
+        }
         if (Boolean.TRUE.equals(clearSeatNo)) {
             seat.setSeatNo(null);
         }
@@ -127,8 +146,48 @@ public class SeatService {
             seat.setY(targetY);
             seat.setLabel(autoLabel(targetX, targetY));
         }
+        if (disabled != null) {
+            seat.setDisabled(disabled);
+            if (!disabled) {
+                seat.setDisabledReason(null);
+            } else if (disabledReason != null) {
+                seat.setDisabledReason(normalizeDisabledReason(disabledReason));
+            }
+        } else if (disabledReason != null) {
+            seat.setDisabledReason(seat.isDisabled() ? normalizeDisabledReason(disabledReason) : null);
+        }
 
         return seats.save(seat);
+    }
+
+    /** 批量设置/取消座位故障禁用状态。禁用已被活跃比赛分配的座位时抛 409。*/
+    @Transactional
+    public List<Seat> setDisabledBatch(List<Long> seatIds, boolean disabled, String disabledReason) {
+        if (seatIds == null || seatIds.isEmpty()) {
+            return List.of();
+        }
+        if (seatIds.size() > MAX_GRID_CELLS) {
+            throw ApiException.badRequest(String.format("单次最多批量操作 %d 个座位（当前 %d 个）", MAX_GRID_CELLS, seatIds.size()));
+        }
+        String normalizedReason = disabled ? normalizeDisabledReason(disabledReason) : null;
+        List<Seat> found = seats.findByIdIn(seatIds);
+        if (found.isEmpty()) {
+            return List.of();
+        }
+        if (disabled) {
+            List<Long> newlyDisabledIds = found.stream()
+                    .filter(s -> !s.isDisabled())
+                    .map(Seat::getId)
+                    .toList();
+            if (!newlyDisabledIds.isEmpty()) {
+                assertUnassigned(newlyDisabledIds, "存在已被未归档比赛分配给选手的座位，请先将选手移座后再标记故障禁用");
+            }
+        }
+        for (Seat s : found) {
+            s.setDisabled(disabled);
+            s.setDisabledReason(normalizedReason);
+        }
+        return seats.saveAll(found);
     }
 
     /** 删除单座位。active 比赛引用时抛 409。*/
@@ -231,9 +290,23 @@ public class SeatService {
     // ───────── 内部工具 ─────────
 
     private void assertUnassigned(List<Long> ids) {
+        assertUnassigned(ids, "座位已被未归档比赛分配，不能改变坐标或编号，请先清除分配");
+    }
+
+    private void assertUnassigned(List<Long> ids, String message) {
         if (!ids.isEmpty() && seatAssignments.countActiveBySeatIds(ids) > 0) {
-            throw ApiException.conflict("座位已被未归档比赛分配，不能改变坐标或编号，请先清除分配");
+            throw ApiException.conflict(message);
         }
+    }
+
+    private String normalizeDisabledReason(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        if (trimmed.length() > 200) {
+            throw ApiException.badRequest("故障原因不能超过 200 字");
+        }
+        return trimmed;
     }
 
     private void validateCoord(int x, int y) {
@@ -337,16 +410,39 @@ public class SeatService {
                 Seat seat = existing.get();
                 Integer newNo = item.seatNo();  // null 表示清空
                 Integer oldNo = seat.getSeatNo();
-                if (java.util.Objects.equals(oldNo, newNo)) {
+                boolean seatNoChanged = !java.util.Objects.equals(oldNo, newNo);
+                boolean targetDisabled = item.disabled() != null ? item.disabled() : seat.isDisabled();
+                boolean disabledChanged = targetDisabled != seat.isDisabled();
+                String targetReason = seat.getDisabledReason();
+                if (item.disabled() != null) {
+                    if (!targetDisabled) {
+                        targetReason = null;
+                    } else if (item.disabledReason() != null) {
+                        targetReason = normalizeDisabledReason(item.disabledReason());
+                    }
+                } else if (item.disabledReason() != null) {
+                    targetReason = targetDisabled ? normalizeDisabledReason(item.disabledReason()) : null;
+                }
+                boolean reasonChanged = !java.util.Objects.equals(seat.getDisabledReason(), targetReason);
+                if (!seatNoChanged && !disabledChanged && !reasonChanged) {
                     // 无变化
                     continue;
                 }
-                assertUnassigned(List.of(seat.getId()));
+                if (seatNoChanged || (disabledChanged && targetDisabled)) {
+                    assertUnassigned(List.of(seat.getId()),
+                            !seatNoChanged
+                                    ? "该座位已被未归档比赛分配给选手，请先将选手移座后再标记故障禁用"
+                                    : "座位已被未归档比赛分配，不能改变坐标或编号，请先清除分配");
+                }
                 // Canvas may contain duplicate numbers; assignment validates the entire layout.
                 seat.setSeatNo(newNo);
+                seat.setDisabled(targetDisabled);
+                seat.setDisabledReason(targetReason);
                 updated.add(seat);
             } else {
                 // 创建（重号允许：不做冲突检查，前端高亮提醒）
+                boolean targetDisabled = Boolean.TRUE.equals(item.disabled());
+                String targetReason = targetDisabled ? normalizeDisabledReason(item.disabledReason()) : null;
                 Seat seat = new Seat();
                 seat.setRoomId(roomId);
                 seat.setX(x);
@@ -354,6 +450,8 @@ public class SeatService {
                 seat.setLabel(autoLabel(x, y));
                 seat.setSortOrder((y - 1) * 100 + x);  // 简单 row-major 序号
                 seat.setSeatNo(item.seatNo());
+                seat.setDisabled(targetDisabled);
+                seat.setDisabledReason(targetReason);
                 java.time.LocalDateTime now = java.time.LocalDateTime.now();
                 seat.setCreatedAt(now);
                 
@@ -369,6 +467,10 @@ public class SeatService {
     public record GridCreateResult(List<Seat> created, List<int[]> skipped) {}
     public record AssignNumberResult(List<Seat> assigned, List<SkippedSeat> skipped) {}
     public record BatchUpsertResult(List<Seat> created, List<Seat> updated, List<SkippedSeat> skipped) {}
-    public record SeatUpsertItem(int x, int y, Integer seatNo) {}
+    public record SeatUpsertItem(int x, int y, Integer seatNo, Boolean disabled, String disabledReason) {
+        public SeatUpsertItem(int x, int y, Integer seatNo) {
+            this(x, y, seatNo, null, null);
+        }
+    }
     public record SkippedSeat(Long id, Integer x, Integer y, String reason) {}
 }

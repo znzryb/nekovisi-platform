@@ -104,6 +104,45 @@ class ManualSeatAssignmentTest {
     }
 
     @Test
+    @DisplayName("手动落座/移座/互换到故障禁用座位：一律拦截 400 且提示包含故障原因")
+    void manualAssignMoveAndSwapRejectsDisabledSeatWithReason() {
+        var ctx = fixture("running");
+        Seat disabledWithReason = Seat.builder()
+                .id(250L).roomId(100L).x(3).y(1).seatNo(5).label("C1")
+                .disabled(true).disabledReason("黑屏未亮").build();
+        Seat disabledWithoutReason = Seat.builder()
+                .id(251L).roomId(100L).x(4).y(1).seatNo(6).label("D1")
+                .disabled(true).disabledReason(null).build();
+        when(ctx.seats.findById(250L)).thenReturn(Optional.of(disabledWithReason));
+        when(ctx.seats.findById(251L)).thenReturn(Optional.of(disabledWithoutReason));
+
+        // 1. 未分配选手试图指定到带原因的故障座
+        ApiException exWithReason = assertThrows(ApiException.class,
+                () -> ctx.service.manualAssignOrSwap(1L, 10L, 250L, true));
+        assertEquals(400, exWithReason.getStatusCode());
+        assertTrue(exWithReason.getMessage().contains("故障禁用"));
+        assertTrue(exWithReason.getMessage().contains("黑屏未亮"));
+
+        // 2. 未分配选手试图指定到无原因的故障座（不应出现空括号）
+        ApiException exWithoutReason = assertThrows(ApiException.class,
+                () -> ctx.service.manualAssignOrSwap(1L, 10L, 251L, true));
+        assertEquals(400, exWithoutReason.getStatusCode());
+        assertTrue(exWithoutReason.getMessage().contains("故障禁用"));
+        assertFalse(exWithoutReason.getMessage().contains("（）"));
+
+        // 3. 已落座选手试图移座到故障座
+        SeatAssignment existing = SeatAssignment.builder()
+                .id(501L).contestId(1L).registrationId(10L).seatId(201L).createdAt(LocalDateTime.now()).build();
+        when(ctx.seatAssignments.findByContestIdAndRegistrationId(1L, 10L)).thenReturn(Optional.of(existing));
+        ApiException moveEx = assertThrows(ApiException.class,
+                () -> ctx.service.manualAssignOrSwap(1L, 10L, 250L, true));
+        assertEquals(400, moveEx.getStatusCode());
+        assertTrue(moveEx.getMessage().contains("黑屏未亮"));
+        assertEquals(201L, existing.getSeatId());
+        verify(ctx.seatAssignments, never()).saveAndFlush(any(SeatAssignment.class));
+    }
+
+    @Test
     @DisplayName("撤座守卫：赛中已推送选手禁止撤空，赛中未推或赛前允许撤座并解绑账号")
     void unassignRespectsRunningPushedGuard() {
         var runningCtx = fixture("running");

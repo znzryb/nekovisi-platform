@@ -56,8 +56,12 @@ public class SeatsController {
     public java.util.Map<String, Object> batchUpsert(@PathVariable Long roomId,
                                                      @Valid @RequestBody BatchUpsertSeatsRequest data) {
         List<SeatService.SeatUpsertItem> items = data.getItems().stream()
-                .map(it -> new SeatService.SeatUpsertItem(it.getX(), it.getY(),
-                        it.getClearSeatNo() != null && it.getClearSeatNo() ? null : it.getSeatNo()))
+                .map(it -> new SeatService.SeatUpsertItem(
+                        it.getX(),
+                        it.getY(),
+                        it.getClearSeatNo() != null && it.getClearSeatNo() ? null : it.getSeatNo(),
+                        it.getDisabled(),
+                        it.getDisabledReason()))
                 .toList();
         SeatService.BatchUpsertResult r = seatService.batchUpsert(roomId, items);
         java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
@@ -115,7 +119,14 @@ public class SeatsController {
     @PatchMapping("/seats/{seatId}")
     public java.util.Map<String, Object> patch(@PathVariable Long seatId,
                                               @Valid @RequestBody SeatPatchRequest data) {
-        Seat updated = seatService.patch(seatId, data.getX(), data.getY(), data.getSeatNo(), data.getClearSeatNo());
+        Seat updated = seatService.patch(
+                seatId,
+                data.getX(),
+                data.getY(),
+                data.getSeatNo(),
+                data.getClearSeatNo(),
+                data.getDisabled(),
+                data.getDisabledReason());
         return java.util.Map.of("seat", toSeatResponse(updated));
     }
 
@@ -175,6 +186,21 @@ public class SeatsController {
         return java.util.Map.of("cleared", cleared);
     }
 
+    /**
+     * POST /api/seats/set-disabled — 批量设置/取消座位故障禁用状态
+     */
+    @PostMapping("/seats/set-disabled")
+    public java.util.Map<String, Object> setDisabled(@Valid @RequestBody SetSeatsDisabledRequest data) {
+        List<Seat> updated = seatService.setDisabledBatch(
+                data.getSeatIds(),
+                Boolean.TRUE.equals(data.getDisabled()),
+                data.getDisabledReason());
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("updated", toSeatResponseList(updated));
+        out.put("count", updated.size());
+        return out;
+    }
+
     // ───────── 内部：Seat → SeatResponse ─────────
 
     private SeatResponse toSeatResponse(Seat s) {
@@ -186,6 +212,8 @@ public class SeatsController {
         r.setX(s.getX());
         r.setY(s.getY());
         r.setSeatNo(s.getSeatNo());
+        r.setDisabled(s.isDisabled());
+        r.setDisabledReason(s.getDisabledReason());
         return r;
     }
 

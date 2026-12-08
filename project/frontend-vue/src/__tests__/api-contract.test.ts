@@ -215,3 +215,41 @@ describe('API 契约 — export-fields 的 body 是 wrapper 而非裸数组', ()
     expect(bodyOf()).toEqual({ fields: ['姓名'] })
   })
 })
+
+describe('API 契约 — 座位故障禁用（setSeatsDisabled / patchSeat / batchUpsertSeats）', () => {
+  it('setSeatsDisabled: 禁用带原因时发 snake_case (seat_ids, disabled, disabled_reason) 且路由/方法正确', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ updated: [], count: 2 }), { status: 200 }))
+    await roomsApi.setSeatsDisabled([10, 11], true, '  黑屏未亮  ')
+    expect(lastCall().url).toBe('/api/seats/set-disabled')
+    expect(lastCall().init.method).toBe('POST')
+    const b = bodyOf()
+    expect(b).toEqual({ seat_ids: [10, 11], disabled: true, disabled_reason: '黑屏未亮' })
+    expect(b).not.toHaveProperty('seatIds')
+    expect(b).not.toHaveProperty('disabledReason')
+  })
+
+  it('setSeatsDisabled: 恢复可用或空原因时不附带 disabled_reason', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ updated: [], count: 1 }), { status: 200 }))
+    await roomsApi.setSeatsDisabled([10], false, '应被忽略')
+    expect(bodyOf()).toEqual({ seat_ids: [10], disabled: false })
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ updated: [], count: 1 }), { status: 200 }))
+    await roomsApi.setSeatsDisabled([10], true, '   ')
+    expect(bodyOf()).toEqual({ seat_ids: [10], disabled: true })
+  })
+
+  it('patchSeat & batchUpsertSeats: 透传 disabled 与 disabled_reason (snake_case)', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ seat: {} }), { status: 200 }))
+    await roomsApi.patchSeat(5, { disabled: true, disabled_reason: '屏幕竖线坏条' })
+    expect(bodyOf()).toEqual({ disabled: true, disabled_reason: '屏幕竖线坏条' })
+
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ created: [], updated: [], skipped: [] }), { status: 200 }))
+    await roomsApi.batchUpsertSeats(3, {
+      items: [{ x: 1, y: 1, seat_no: 1, disabled: true, disabled_reason: '黑屏未亮' }],
+    })
+    expect(lastCall().url).toBe('/api/rooms/3/seats/batch-upsert')
+    expect(bodyOf()).toEqual({
+      items: [{ x: 1, y: 1, seat_no: 1, disabled: true, disabled_reason: '黑屏未亮' }],
+    })
+  })
+})

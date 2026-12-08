@@ -165,6 +165,62 @@ class BatchUpsertIntegrationTest {
         }
     }
 
+    @Test
+    void disabledFields_createUpdatePreserveAndClearReason() {
+        // 1. 新建：disabled=true 保留 trimmed 原因；disabled=false 忽略原因
+        var createItems = List.of(
+            new SeatService.SeatUpsertItem(1, 1, 10, true, "  黑屏未亮  "),
+            new SeatService.SeatUpsertItem(2, 1, 11, false, "应被忽略")
+        );
+        var r1 = seatService.batchUpsert(roomId, createItems);
+        assertThat(r1.created()).hasSize(2);
+        seats.flush();
+
+        var s1 = seats.findByRoomIdAndXAndY(roomId, 1, 1).orElseThrow();
+        var s2 = seats.findByRoomIdAndXAndY(roomId, 2, 1).orElseThrow();
+        assertThat(s1.isDisabled()).isTrue();
+        assertThat(s1.getDisabledReason()).isEqualTo("黑屏未亮");
+        assertThat(s1.getSeatNo()).isEqualTo(10);
+        assertThat(s2.isDisabled()).isFalse();
+        assertThat(s2.getDisabledReason()).isNull();
+
+        // 2. 兼容旧 3 参（disabled=null, disabledReason=null）：改编号时保留原 disabled 状态与原因
+        var r2 = seatService.batchUpsert(roomId, List.of(new SeatService.SeatUpsertItem(1, 1, 20)));
+        assertThat(r2.updated()).hasSize(1);
+        seats.flush();
+        var s1AfterNoChange = seats.findByRoomIdAndXAndY(roomId, 1, 1).orElseThrow();
+        assertThat(s1AfterNoChange.getSeatNo()).isEqualTo(20);
+        assertThat(s1AfterNoChange.isDisabled()).isTrue();
+        assertThat(s1AfterNoChange.getDisabledReason()).isEqualTo("黑屏未亮");
+
+        // 3. 保持 disabled=true 并传空串 "" 清空故障原因
+        var r3 = seatService.batchUpsert(roomId, List.of(new SeatService.SeatUpsertItem(1, 1, 20, true, "   ")));
+        assertThat(r3.updated()).hasSize(1);
+        seats.flush();
+        var s1AfterClearReason = seats.findByRoomIdAndXAndY(roomId, 1, 1).orElseThrow();
+        assertThat(s1AfterClearReason.isDisabled()).isTrue();
+        assertThat(s1AfterClearReason.getDisabledReason()).isNull();
+
+        // 4. 恢复可用（disabled=false）自动清空原因
+        seatService.batchUpsert(roomId, List.of(new SeatService.SeatUpsertItem(1, 1, 20, true, "花屏")));
+        seats.flush();
+        var r4 = seatService.batchUpsert(roomId, List.of(new SeatService.SeatUpsertItem(1, 1, 20, false, "恢复时忽略")));
+        assertThat(r4.updated()).hasSize(1);
+        seats.flush();
+        var s1Restored = seats.findByRoomIdAndXAndY(roomId, 1, 1).orElseThrow();
+        assertThat(s1Restored.isDisabled()).isFalse();
+        assertThat(s1Restored.getDisabledReason()).isNull();
+
+        // 5. 故障原因超过 200 字拒绝 400
+        try {
+            seatService.batchUpsert(roomId, List.of(new SeatService.SeatUpsertItem(2, 1, 11, true, "坏".repeat(201))));
+            assertThat(false).as("超 200 字原因应抛 400").isTrue();
+        } catch (com.contesthelper.exception.ApiException e) {
+            assertThat(e.getStatusCode()).isEqualTo(400);
+            assertThat(e.getMessage()).contains("200");
+        }
+    }
+
     private com.contesthelper.model.Seat makeSeat(int x, int y, Integer seatNo) {
         var s = new com.contesthelper.model.Seat();
         s.setRoomId(roomId);

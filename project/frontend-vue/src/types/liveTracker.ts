@@ -121,6 +121,8 @@ export interface TrackerRoomSeat {
   x: number
   y: number
   seat_no: number | null
+  disabled?: boolean
+  disabled_reason?: string | null
 }
 
 export interface TrackerRoomAssign {

@@ -53,7 +53,20 @@ public class Seat {
     @Column(name = "seat_no")
     private Integer seatNo;
 
+    /** 是否故障禁用（true 时保留物理坐标与编号，但自动排座与手动调座均禁止落座）。*/
+    @Builder.Default
+    @Column(name = "disabled", nullable = false)
+    private Boolean disabled = false;
+
+    /** 故障禁用原因（可选，如「黑屏未亮」「屏幕竖线坏条」）。*/
+    @Column(name = "disabled_reason", length = 200)
+    private String disabledReason;
+
     @Column(name = "created_at", nullable = false)
     private LocalDateTime createdAt;
+
+    public boolean isDisabled() {
+        return Boolean.TRUE.equals(disabled);
+    }
 
 }

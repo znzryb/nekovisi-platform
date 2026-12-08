@@ -74,6 +74,8 @@ public class RoomsController {
             x.setX(s.getX());
             x.setY(s.getY());
             x.setSeatNo(s.getSeatNo());
+            x.setDisabled(s.isDisabled());
+            x.setDisabledReason(s.getDisabledReason());
             sr.add(x);
         }
         return RoomResponse.fromSeatSelections(room.getId(), room.getName(), sr.size(),
@@ -179,6 +181,12 @@ public class RoomsController {
                 sm.put("seat_no", s.getSeatNo());
                 if (s.getLabel() != null && !s.getLabel().isBlank()) {
                     sm.put("label", s.getLabel());
+                }
+                if (s.isDisabled()) {
+                    sm.put("disabled", true);
+                    if (s.getDisabledReason() != null && !s.getDisabledReason().isBlank()) {
+                        sm.put("disabled_reason", s.getDisabledReason());
+                    }
                 }
                 exportedSeats.add(sm);
             }
@@ -291,10 +299,24 @@ public class RoomsController {
                 if (label.isEmpty()) {
                     label = colLetter(x) + y;
                 }
+                boolean disabled = parseBooleanFlag(sm.get("disabled"));
+                String disabledReason = null;
+                if (disabled && sm.get("disabled_reason") != null) {
+                    String dr = String.valueOf(sm.get("disabled_reason")).trim();
+                    if (dr.length() > 200) {
+                        seatErr = "机房「" + rawName + "」坐标 (" + x + "," + y + ") 的故障原因超过 200 字";
+                        break;
+                    }
+                    if (!dr.isEmpty()) {
+                        disabledReason = dr;
+                    }
+                }
                 Seat s = new Seat();
                 s.setX(x);
                 s.setY(y);
                 s.setSeatNo(seatNo);
+                s.setDisabled(disabled);
+                s.setDisabledReason(disabledReason);
                 s.setLabel(label);
                 s.setSortOrder(si + 1);
                 s.setCreatedAt(LocalDateTime.now());
@@ -381,6 +403,14 @@ public class RoomsController {
         } catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    private static boolean parseBooleanFlag(Object val) {
+        if (val == null) return false;
+        if (val instanceof Boolean b) return b;
+        if (val instanceof Number n) return n.intValue() != 0;
+        String s = String.valueOf(val).trim().toLowerCase(java.util.Locale.ROOT);
+        return "true".equals(s) || "1".equals(s);
     }
 
     private static String colLetter(int x) {
@@ -568,6 +598,8 @@ public class RoomsController {
             x.setX(s.getX());
             x.setY(s.getY());
             x.setSeatNo(s.getSeatNo());
+            x.setDisabled(s.isDisabled());
+            x.setDisabledReason(s.getDisabledReason());
             out.add(x);
         }
         return out;

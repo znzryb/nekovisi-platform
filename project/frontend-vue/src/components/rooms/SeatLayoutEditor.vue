@@ -17,6 +17,8 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowRight,
+  Ban,
+  CheckCircle2,
   Crosshair,
   Eraser,
   LayoutGrid,
@@ -27,7 +29,7 @@ import {
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 
-import { batchUpsertSeats, deleteSeat } from '@/api/rooms'
+import { batchUpsertSeats, deleteSeat, setSeatsDisabled } from '@/api/rooms'
 import { Button } from '@/components/ui/button'
 import type { Seat } from '@/types/rooms'
 import {
@@ -63,9 +65,13 @@ const viewY = ref(0)
 const CELL = 32
 
 /** 单点编辑：正在编辑的座位 */
-const editingCell = ref<{ x: number; y: number; seatNo: number | null } | null>(null)
+const editingCell = ref<{ x: number; y: number; seatNo: number | null; disabled: boolean; disabledReason: string } | null>(null)
 const editInput = ref('')
+const editDisabled = ref(false)
+const editDisabledReason = ref('')
 const editInputEl = ref<HTMLInputElement | null>(null)
+/** 批量故障禁用原因输入（留空则不写原因） */
+const faultReasonInput = ref('')
 /** 按下位置（区分单击/拖拽） */
 const mouseDownPos = ref<{ px: number; py: number } | null>(null)
 /** 鼠标悬停的网格坐标（状态提示用） */
@@ -196,6 +202,14 @@ const numberedCount = computed(() => {
 })
 
 const placeholderCount = computed(() => seats.size - numberedCount.value)
+
+const disabledCount = computed(() => {
+  let n = 0
+  for (const s of seats.values()) {
+    if (s.disabled) n++
+  }
+  return n
+})
 
 const hoverSeat = computed(() => {
   if (!hoverCell.value) return null
@@ -366,6 +380,8 @@ const selectedSeatsList = computed(() => {
 const selectedEmptyCount = computed(() => selected.value.size - selectedSeatsList.value.length)
 const selectedUnnumberedCount = computed(() => selectedSeatsList.value.filter((s) => s.seat_no == null).length)
 const selectedNumberedCount = computed(() => selectedSeatsList.value.filter((s) => s.seat_no != null).length)
+const selectedEnabledCount = computed(() => selectedSeatsList.value.filter((s) => !s.disabled).length)
+const selectedDisabledCount = computed(() => selectedSeatsList.value.filter((s) => !!s.disabled).length)
 
 const nextAvailableSeatNo = computed(() => {
   let maxNo = 0
@@ -428,19 +444,54 @@ async function clearSelectedNumbers() {
   }
 }
 
-/** 双击座位：弹出编号输入框 */
+/** 批量标记/取消选中座位的故障禁用状态（保留编号与物理坐标，排座自动跳过） */
+async function toggleSelectedDisabled(disabled: boolean) {
+  const targets = selectedSeatsList.value.filter((s) => (disabled ? !s.disabled : !!s.disabled))
+  if (targets.length === 0) {
+    toast.info(disabled ? '选中区域没有可禁用的正常座位' : '选中区域没有已禁用的故障座位')
+    return
+  }
+  const ids = targets.map((s) => s.id).filter((id): id is number => typeof id === 'number' && id > 0)
+  if (ids.length === 0) return
+  const reason = disabled ? faultReasonInput.value.trim() || null : null
+  if (reason && reason.length > 200) {
+    toast.error('故障原因不能超过 200 字')
+    return
+  }
+  saving.value = true
+  try {
+    const res = await setSeatsDisabled(ids, disabled, reason)
+    for (const s of res.updated) seats.set(keyOf(s.x, s.y), s)
+    if (disabled) faultReasonInput.value = ''
+    toast.success(
+      disabled
+        ? `已标记 ${res.count} 个座位为故障禁用（排座自动跳过）`
+        : `已恢复 ${res.count} 个座位为正常可用`,
+    )
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : (disabled ? '标记故障失败' : '恢复可用失败'))
+  } finally {
+    saving.value = false
+  }
+}
+
+/** 双击座位：弹出编号与故障状态编辑框 */
 function startEditCell(x: number, y: number) {
   const seat = seats.get(keyOf(x, y))
   if (!seat) return
-  editingCell.value = { x, y, seatNo: seat.seat_no }
+  const isDis = Boolean(seat.disabled)
+  const reason = seat.disabled_reason ?? ''
+  editingCell.value = { x, y, seatNo: seat.seat_no, disabled: isDis, disabledReason: reason }
   editInput.value = seat.seat_no == null ? '' : String(seat.seat_no)
+  editDisabled.value = isDis
+  editDisabledReason.value = reason
   void nextTick(() => {
     editInputEl.value?.focus()
     editInputEl.value?.select()
   })
 }
 
-/** 保存单点编号（回车 / 确认按钮） */
+/** 保存单点编号与故障状态（回车 / 确认按钮） */
 async function saveEditCell() {
   if (!editingCell.value) return
   const { x, y } = editingCell.value
@@ -454,10 +505,16 @@ async function saveEditCell() {
     }
     seatNo = n
   }
+  const disabled = editDisabled.value
+  const disabledReason = disabled ? editDisabledReason.value.trim() : null
+  if (disabledReason && disabledReason.length > 200) {
+    toast.error('故障原因不能超过 200 字')
+    return
+  }
   editingCell.value = null
   saving.value = true
   try {
-    const items = [{ x, y, seat_no: seatNo }]
+    const items = [{ x, y, seat_no: seatNo, disabled, disabled_reason: disabledReason }]
     const res = await batchUpsertSeats(props.roomId, { items })
     for (const s of res.updated) seats.set(keyOf(s.x, s.y), s)
     for (const s of res.created) seats.set(keyOf(s.x, s.y), s)
@@ -479,8 +536,8 @@ function cancelEditCell() {
 const editPopoverStyle = computed(() => {
   if (!editingCell.value) return {}
   const p = gridToScreen(editingCell.value.x, editingCell.value.y)
-  const popW = 264
-  const popH = 128
+  const popW = 280
+  const popH = 204
   const maxLeft = Math.max(8, canvasSize.value.width - popW - 8)
   const left = Math.min(Math.max(p.px, 8), maxLeft)
   const top = p.py - popH - 8 >= 8 ? p.py - popH - 8 : Math.min(p.py + CELL + 8, Math.max(8, canvasSize.value.height - popH - 8))
@@ -787,7 +844,7 @@ const fillPreviewRect = computed(() => {
   }
 })
 
-defineExpose({ seats, selected, viewX, viewY, canvasSize, cellsToRender, boxStart, boxEnd, createSelected, deleteSelected, numberSelectedSeats, clearSelectedNumbers, selectionRect, allSelectedAreSeats, selectionIsRect, handlePos, fillNumbers, fillDragging, fillStart, fillEnd, fillPreviewRect, onHandleMouseDown, editingCell, editInput, startEditCell, saveEditCell, cancelEditCell, centerView })
+defineExpose({ seats, selected, viewX, viewY, canvasSize, cellsToRender, boxStart, boxEnd, createSelected, deleteSelected, numberSelectedSeats, clearSelectedNumbers, toggleSelectedDisabled, disabledCount, faultReasonInput, selectionRect, allSelectedAreSeats, selectionIsRect, handlePos, fillNumbers, fillDragging, fillStart, fillEnd, fillPreviewRect, onHandleMouseDown, editingCell, editInput, editDisabled, editDisabledReason, startEditCell, saveEditCell, cancelEditCell, centerView })
 </script>
 
 <template>
@@ -848,6 +905,13 @@ defineExpose({ seats, selected, viewX, viewY, canvasSize, cellsToRender, boxStar
               class="inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-1 font-medium text-muted-foreground"
             >
               占位 {{ placeholderCount }}
+            </span>
+            <span
+              v-if="disabledCount > 0"
+              class="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 font-medium text-rose-700 dark:text-rose-300"
+            >
+              <Ban class="size-3" aria-hidden="true" />
+              故障禁用 {{ disabledCount }}
             </span>
             <span
               v-if="dupSeatNos.size > 0"
@@ -952,11 +1016,50 @@ defineExpose({ seats, selected, viewX, viewY, canvasSize, cellsToRender, boxStar
               variant="ghost"
               class="h-8 gap-1 border border-border bg-background px-2.5 text-xs text-foreground hover:bg-amber-500/10 hover:text-amber-700 hover:border-amber-500/40 dark:hover:text-amber-300"
               :disabled="saving || selectedNumberedCount === 0"
-              title="清除所选座位的编号，保留为故障/备用占位座（排座时自动跳过）"
+              title="清除所选座位的编号，保留为占位座（排座时自动跳过）"
               @click="clearSelectedNumbers"
             >
               <Eraser class="size-3.5" aria-hidden="true" />
               清编号/占位
+            </Button>
+          </div>
+
+          <span class="hidden h-5 w-px bg-border sm:inline-block" aria-hidden="true" />
+
+          <!-- 分组 2.5：故障禁用 / 恢复可用 -->
+          <div class="flex flex-wrap items-center gap-1.5">
+            <input
+              v-model="faultReasonInput"
+              type="text"
+              maxlength="200"
+              aria-label="故障原因（可选）"
+              class="h-8 w-28 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring placeholder:text-muted-foreground/70"
+              placeholder="故障原因(可选)"
+              title="标记故障禁用时附带的原因说明（如：黑屏未亮、屏幕竖线坏条）"
+            />
+            <Button
+              size="sm"
+              variant="ghost"
+              class="h-8 gap-1 border border-rose-500/40 bg-rose-500/10 px-2.5 text-xs text-rose-700 hover:bg-rose-500/20 hover:text-rose-800 disabled:border-border disabled:bg-background disabled:text-muted-foreground dark:text-rose-300"
+              :disabled="saving || selectedEnabledCount === 0"
+              title="将选中座位标记为故障禁用（保留编号与物理坐标，排座与调座自动跳过）"
+              @click="toggleSelectedDisabled(true)"
+            >
+              <Ban class="size-3.5" aria-hidden="true" />
+              <span>故障禁用</span>
+              <span v-if="selectedEnabledCount > 0" class="font-mono text-[11px] tabular-nums opacity-80">({{ selectedEnabledCount }})</span>
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              class="h-8 gap-1 border border-emerald-500/40 bg-emerald-500/10 px-2.5 text-xs text-emerald-700 hover:bg-emerald-500/20 hover:text-emerald-800 disabled:border-border disabled:bg-background disabled:text-muted-foreground dark:text-emerald-300"
+              :disabled="saving || selectedDisabledCount === 0"
+              title="恢复选中的故障座位为正常可用"
+              @click="toggleSelectedDisabled(false)"
+            >
+              <CheckCircle2 class="size-3.5" aria-hidden="true" />
+              <span>恢复可用</span>
+              <span v-if="selectedDisabledCount > 0" class="font-mono text-[11px] tabular-nums opacity-80">({{ selectedDisabledCount }})</span>
             </Button>
           </div>
         </div>
@@ -1021,22 +1124,26 @@ defineExpose({ seats, selected, viewX, viewY, canvasSize, cellsToRender, boxStar
           }"
           @dblclick.stop="cell.seat && startEditCell(cell.x, cell.y)"
         >
-          <!-- 已编号座位（正常 / 重号） -->
+          <!-- 已编号座位（故障禁用 / 重号 / 正常） -->
           <div
             v-if="cell.seat && cell.seat.seat_no != null"
             class="absolute inset-[2px] flex items-center justify-center rounded-md font-mono text-[11px] font-semibold tracking-tight tabular-nums transition-shadow"
             :class="[
-              dupSeatNos.has(cell.seat.seat_no)
-                ? 'bg-amber-500 text-white shadow-xs dark:bg-amber-400 dark:text-amber-950'
-                : 'bg-primary text-primary-foreground shadow-xs hover:brightness-105',
+              cell.seat.disabled
+                ? 'border border-rose-500/80 bg-rose-500/15 text-rose-700 line-through dark:bg-rose-500/25 dark:text-rose-200'
+                : dupSeatNos.has(cell.seat.seat_no)
+                  ? 'bg-amber-500 text-white shadow-xs dark:bg-amber-400 dark:text-amber-950'
+                  : 'bg-primary text-primary-foreground shadow-xs hover:brightness-105',
               selected.has(cell.key)
                 ? 'ring-2 ring-foreground/85 ring-offset-1 ring-offset-background dark:ring-white'
                 : '',
             ]"
             :title="
-              dupSeatNos.has(cell.seat.seat_no)
-                ? `座位 #${cell.seat.seat_no}（编号重复）· 坐标 (${cell.x}, ${cell.y}) · 双击修改`
-                : `座位 #${cell.seat.seat_no} · 坐标 (${cell.x}, ${cell.y}) · 双击修改`
+              cell.seat.disabled
+                ? `座位 #${cell.seat.seat_no}（故障禁用${cell.seat.disabled_reason ? '：' + cell.seat.disabled_reason : ''}）· 坐标 (${cell.x}, ${cell.y}) · 双击修改`
+                : dupSeatNos.has(cell.seat.seat_no)
+                  ? `座位 #${cell.seat.seat_no}（编号重复）· 坐标 (${cell.x}, ${cell.y}) · 双击修改`
+                  : `座位 #${cell.seat.seat_no} · 坐标 (${cell.x}, ${cell.y}) · 双击修改`
             "
           >
             {{ cell.seat.seat_no }}
@@ -1046,12 +1153,21 @@ defineExpose({ seats, selected, viewX, viewY, canvasSize, cellsToRender, boxStar
           <div
             v-else-if="cell.seat"
             class="absolute inset-[2px] flex items-center justify-center rounded-md border font-mono text-[9px] tabular-nums transition-colors"
-            :class="
-              selected.has(cell.key)
-                ? 'border-solid border-primary bg-primary/15 text-primary ring-1 ring-primary/40'
-                : 'border-dashed border-muted-foreground/45 bg-muted/75 text-muted-foreground hover:border-primary/60 dark:bg-muted/50'
+            :class="[
+              cell.seat.disabled
+                ? 'border-rose-500/70 bg-rose-500/15 text-rose-700 line-through dark:text-rose-300'
+                : selected.has(cell.key)
+                  ? 'border-solid border-primary bg-primary/15 text-primary ring-1 ring-primary/40'
+                  : 'border-dashed border-muted-foreground/45 bg-muted/75 text-muted-foreground hover:border-primary/60 dark:bg-muted/50',
+              cell.seat.disabled && selected.has(cell.key)
+                ? 'ring-2 ring-foreground/85 ring-offset-1 ring-offset-background dark:ring-white'
+                : '',
+            ]"
+            :title="
+              cell.seat.disabled
+                ? `占位座（故障禁用${cell.seat.disabled_reason ? '：' + cell.seat.disabled_reason : ''}）· 坐标 (${cell.x}, ${cell.y}) · 双击修改`
+                : `占位座（未编号）· 坐标 (${cell.x}, ${cell.y}) · 双击输入编号`
             "
-            :title="`占位座（未编号）· 坐标 (${cell.x}, ${cell.y}) · 双击输入编号`"
           >
             {{ cell.x }},{{ cell.y }}
           </div>
@@ -1120,23 +1236,25 @@ defineExpose({ seats, selected, viewX, viewY, canvasSize, cellsToRender, boxStar
           <template v-if="panning">平移画布中…</template>
           <template v-else-if="hoverCell">
             ({{ hoverCell.x }}, {{ hoverCell.y }})
-            <span v-if="hoverSeat && hoverSeat.seat_no != null" class="ml-1.5 font-semibold text-primary">
-              #{{ hoverSeat.seat_no }}
+            <span v-if="hoverSeat && hoverSeat.seat_no != null" class="ml-1.5 font-semibold" :class="hoverSeat.disabled ? 'text-rose-600 dark:text-rose-400' : 'text-primary'">
+              #{{ hoverSeat.seat_no }}<template v-if="hoverSeat.disabled"> · 故障禁用<template v-if="hoverSeat.disabled_reason">（{{ hoverSeat.disabled_reason }}）</template></template>
             </span>
-            <span v-else-if="hoverSeat" class="ml-1.5 text-muted-foreground">占位座</span>
+            <span v-else-if="hoverSeat" class="ml-1.5 text-muted-foreground">
+              {{ hoverSeat.disabled ? '故障禁用占位' : '占位座' }}
+            </span>
           </template>
         </div>
 
-        <!-- 单点编号编辑弹框 -->
+        <!-- 单点编号与故障状态编辑弹框 -->
         <div
           v-if="editingCell"
-          class="absolute z-30 w-66 rounded-xl border bg-popover p-3 text-popover-foreground shadow-lg"
+          class="absolute z-30 w-70 rounded-xl border bg-popover p-3 text-popover-foreground shadow-lg"
           :style="editPopoverStyle"
           @mousedown.stop
           @click.stop
         >
           <div class="mb-2 flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-foreground">编辑座位编号</span>
+            <span class="text-xs font-medium text-foreground">编辑座位</span>
             <span class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
               ({{ editingCell.x }}, {{ editingCell.y }})
             </span>
@@ -1160,6 +1278,23 @@ defineExpose({ seats, selected, viewX, viewY, canvasSize, cellsToRender, boxStar
               取消
             </Button>
           </div>
+          <div class="mt-2.5 space-y-1.5 border-t pt-2">
+            <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+              <input v-model="editDisabled" type="checkbox" class="accent-rose-600" />
+              <span :class="editDisabled ? 'text-rose-600 dark:text-rose-400' : ''">标记为故障禁用（排座自动跳过）</span>
+            </label>
+            <input
+              v-if="editDisabled"
+              v-model="editDisabledReason"
+              type="text"
+              maxlength="200"
+              aria-label="故障原因"
+              class="h-7 w-full rounded-md border border-rose-500/40 bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/40"
+              placeholder="故障原因（如：黑屏未亮、屏幕竖线坏条）"
+              @keydown.enter="saveEditCell"
+              @keydown.esc.stop="cancelEditCell"
+            />
+          </div>
           <p class="mt-1.5 text-[11px] text-muted-foreground">
             留空清除编号 · Enter 保存 · Esc 取消
           </p>
@@ -1177,6 +1312,10 @@ defineExpose({ seats, selected, viewX, viewY, canvasSize, cellsToRender, boxStar
           <span class="inline-flex items-center gap-1.5">
             <span class="size-3 rounded-[3px] border border-dashed border-muted-foreground/60 bg-muted" aria-hidden="true" />
             占位座（排座跳过）
+          </span>
+          <span class="inline-flex items-center gap-1.5">
+            <span class="size-3 rounded-[3px] border border-rose-500/80 bg-rose-500/20" aria-hidden="true" />
+            故障禁用（排座跳过）
           </span>
           <span class="inline-flex items-center gap-1.5">
             <span class="size-3 rounded-[3px] bg-amber-500" aria-hidden="true" />

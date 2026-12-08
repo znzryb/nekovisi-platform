@@ -95,7 +95,7 @@ function isSelfSeat(assignment: SeatAssignment | undefined): boolean {
 }
 
 function canClickSeat(seat: RoomLayoutSeat, assignment: SeatAssignment | undefined): boolean {
-  if (props.disabled || seat.seat_no == null || seat.seat_no <= 0) return false
+  if (props.disabled || seat.disabled || seat.seat_no == null || seat.seat_no <= 0) return false
   if (!assignment) return true
   if (isSelfSeat(assignment)) return false
   return props.allowSwap
@@ -107,7 +107,12 @@ function onSeatClick(seat: RoomLayoutSeat, assignment: SeatAssignment | undefine
 }
 
 function seatTitle(seat: RoomLayoutSeat, assignment: SeatAssignment | undefined): string {
-  if (seat.seat_no == null) return `坐标 (${seat.x},${seat.y}) · 故障/未编号占位（不可选）`
+  if (seat.disabled) {
+    const label = seat.seat_no != null ? `座位 #${seat.seat_no}` : `坐标 (${seat.x},${seat.y})`
+    const reason = seat.disabled_reason ? `：${seat.disabled_reason}` : ''
+    return `${label} · 故障禁用${reason}（不可选）`
+  }
+  if (seat.seat_no == null) return `坐标 (${seat.x},${seat.y}) · 未编号占位（不可选）`
   if (!assignment) return `座位 #${seat.seat_no} · 空座（点击选中）`
   const who = displayName(assignment.registration_data)
   if (isSelfSeat(assignment)) return `座位 #${seat.seat_no} · 当前所在位置（${who}）`
@@ -175,8 +180,12 @@ const selectedInfo = computed(() => {
           {{ allowSwap ? '已占（可互换）' : '已占用' }}
         </span>
         <span class="inline-flex items-center gap-1">
+          <span class="inline-block size-2.5 rounded-sm border border-rose-500/70 bg-rose-500/15" />
+          故障禁用
+        </span>
+        <span class="inline-flex items-center gap-1">
           <span class="inline-block size-2.5 rounded-sm border border-dashed border-muted-foreground/60 bg-muted" />
-          故障/占位
+          未编号占位
         </span>
       </div>
       <span v-if="selectedInfo" class="font-medium text-primary">
@@ -208,24 +217,30 @@ const selectedInfo = computed(() => {
               :style="{ gridColumn: lx, gridRow: ly }"
               :class="cn(
                 'relative flex flex-col items-center justify-center rounded-md border font-mono text-[10px] leading-none transition-all',
-                cellSeat(lx, ly)!.seat_no == null
-                  ? 'cursor-not-allowed border-dashed border-muted-foreground/40 bg-muted/70 text-muted-foreground/60'
-                  : modelValue === cellSeat(lx, ly)!.id
-                    ? 'scale-105 cursor-pointer border-primary bg-primary text-primary-foreground shadow-sm ring-2 ring-primary/40 ring-offset-1 ring-offset-background'
-                    : isSelfSeat(roomMap.assignBySeatId.get(cellSeat(lx, ly)!.id))
-                      ? 'cursor-not-allowed border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200'
-                      : roomMap.assignBySeatId.has(cellSeat(lx, ly)!.id)
-                        ? allowSwap
-                          ? 'cursor-pointer border-sky-600/80 bg-sky-500/85 text-white hover:scale-105 hover:bg-sky-500'
-                          : 'cursor-not-allowed border-sky-600/40 bg-sky-500/25 text-sky-900/75 dark:text-sky-200/75'
-                        : 'cursor-pointer border-primary/45 bg-background text-foreground hover:scale-105 hover:border-primary hover:bg-primary/10',
+                cellSeat(lx, ly)!.disabled
+                  ? 'cursor-not-allowed border-rose-400/70 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                  : cellSeat(lx, ly)!.seat_no == null
+                    ? 'cursor-not-allowed border-dashed border-muted-foreground/40 bg-muted/70 text-muted-foreground/60'
+                    : modelValue === cellSeat(lx, ly)!.id
+                      ? 'scale-105 cursor-pointer border-primary bg-primary text-primary-foreground shadow-sm ring-2 ring-primary/40 ring-offset-1 ring-offset-background'
+                      : isSelfSeat(roomMap.assignBySeatId.get(cellSeat(lx, ly)!.id))
+                        ? 'cursor-not-allowed border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                        : roomMap.assignBySeatId.has(cellSeat(lx, ly)!.id)
+                          ? allowSwap
+                            ? 'cursor-pointer border-sky-600/80 bg-sky-500/85 text-white hover:scale-105 hover:bg-sky-500'
+                            : 'cursor-not-allowed border-sky-600/40 bg-sky-500/25 text-sky-900/75 dark:text-sky-200/75'
+                          : 'cursor-pointer border-primary/45 bg-background text-foreground hover:scale-105 hover:border-primary hover:bg-primary/10',
               )"
               @click="onSeatClick(cellSeat(lx, ly)!, roomMap.assignBySeatId.get(cellSeat(lx, ly)!.id))"
             >
               <Check v-if="modelValue === cellSeat(lx, ly)!.id" class="absolute right-0.5 top-0.5 size-2.5" />
-              <span class="font-bold">{{ cellSeat(lx, ly)!.seat_no ?? '×' }}</span>
+              <span :class="cn('font-bold', cellSeat(lx, ly)!.disabled && 'line-through')">{{ cellSeat(lx, ly)!.seat_no ?? '×' }}</span>
               <span
-                v-if="roomMap.assignBySeatId.has(cellSeat(lx, ly)!.id)"
+                v-if="cellSeat(lx, ly)!.disabled"
+                class="mt-0.5 text-[8px] font-sans font-medium text-rose-600 dark:text-rose-300"
+              >故</span>
+              <span
+                v-else-if="roomMap.assignBySeatId.has(cellSeat(lx, ly)!.id)"
                 class="mt-0.5 max-w-[34px] truncate text-[8px] font-sans opacity-90"
               >{{ displayName(roomMap.assignBySeatId.get(cellSeat(lx, ly)!.id)!.registration_data) }}</span>
               <span v-else-if="cellSeat(lx, ly)!.seat_no != null" class="mt-0.5 text-[8px] font-sans opacity-60">空</span>

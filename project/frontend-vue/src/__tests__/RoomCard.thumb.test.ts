@@ -191,4 +191,64 @@ describe('RoomCard 缩略图布局：cellSize 正方形算法', () => {
     expect(w.text()).not.toContain('不可用于分配')
     w.unmount()
   })
+
+  it('故障禁用座位：缩略图用玫红色 bg-rose-500/85 标记并展示故障禁用数量', async () => {
+    const room = {
+      id: 10,
+      name: '信息楼 301',
+      seat_count: 3,
+      numbered_count: 3,
+      disabled_count: 1,
+      usable_count: 2,
+      assignable: true,
+      assignable_issue: null,
+      seats: [
+        { id: 1, room_id: 10, x: 1, y: 1, seat_no: 1, disabled: false },
+        { id: 2, room_id: 10, x: 2, y: 1, seat_no: 2, disabled: true, disabled_reason: '黑屏未亮' },
+        { id: 3, room_id: 10, x: 3, y: 1, seat_no: 3, disabled: false },
+      ],
+    } as unknown as Room
+    const w = mount(RoomCard, { props: { room } })
+    await w.vm.$nextTick()
+    expect(w.findAll('div.bg-rose-500\\/85')).toHaveLength(1)
+    expect(w.findAll('div.bg-primary\\/60')).toHaveLength(2)
+    expect(w.text()).toContain('1 故障禁用')
+    expect(w.text()).not.toContain('不可用于分配')
+    w.unmount()
+  })
+
+  it('全部已编号座位均故障禁用：展示 all_disabled 警告（含后端字段与本地兜底）', async () => {
+    const roomFromBackend = {
+      id: 11,
+      name: '全故障机房',
+      seat_count: 2,
+      numbered_count: 2,
+      disabled_count: 2,
+      usable_count: 0,
+      assignable: false,
+      assignable_issue: 'all_disabled',
+      seats: [
+        { id: 1, room_id: 11, x: 1, y: 1, seat_no: 1, disabled: true, disabled_reason: '黑屏' },
+        { id: 2, room_id: 11, x: 2, y: 1, seat_no: 2, disabled: true, disabled_reason: '花屏' },
+      ],
+    } as unknown as Room
+    const w1 = mount(RoomCard, { props: { room: roomFromBackend } })
+    await w1.vm.$nextTick()
+    expect(w1.findAll('div.bg-rose-500\\/85')).toHaveLength(2)
+    expect(w1.text()).toContain('2 故障禁用')
+    expect(w1.text()).toContain('座位均已故障禁用')
+    w1.unmount()
+
+    // 本地降级兜底（不传 assignable / assignable_issue）
+    const roomLegacy = {
+      id: 12,
+      name: '老接口全故障',
+      seat_count: 1,
+      seats: [{ id: 1, room_id: 12, x: 1, y: 1, seat_no: 1, disabled: true }],
+    } as unknown as Room
+    const w2 = mount(RoomCard, { props: { room: roomLegacy } })
+    await w2.vm.$nextTick()
+    expect(w2.text()).toContain('座位均已故障禁用')
+    w2.unmount()
+  })
 })

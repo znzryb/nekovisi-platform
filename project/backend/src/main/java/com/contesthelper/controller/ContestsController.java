@@ -676,7 +676,10 @@ public class ContestsController {
             Room room = roomMap.get(roomId);
             if (room == null) continue;
             List<Seat> roomSeats = seats.findByRoomIdOrderBySortOrder(roomId);
-            long totalSeats = roomSeats.stream().filter(s -> s.getSeatNo() != null && s.getSeatNo() > 0).count();
+            long totalSeats = roomSeats.stream()
+                    .filter(s -> s.getSeatNo() != null && s.getSeatNo() > 0 && !s.isDisabled())
+                    .count();
+            long disabledSeatsCount = roomSeats.stream().filter(Seat::isDisabled).count();
             List<Map<String, Object>> groupAssignments = new ArrayList<>(roomGroups.getOrDefault(roomId, List.of()));
             // 按座位编号递增排序（未编号的置后，同号按 seat_id 稳定排序），避免随机排座后列表乱序
             groupAssignments.sort(Comparator
@@ -689,12 +692,15 @@ public class ContestsController {
                 sm.put("x", s.getX());
                 sm.put("y", s.getY());
                 sm.put("seat_no", s.getSeatNo());
+                sm.put("disabled", s.isDisabled());
+                sm.put("disabled_reason", s.getDisabledReason());
                 seatLayout.add(sm);
             }
             Map<String, Object> rg = new LinkedHashMap<>();
             rg.put("room_id", roomId);
             rg.put("room_name", room.getName());
             rg.put("total_seats", totalSeats);
+            rg.put("disabled_count", disabledSeatsCount);
             rg.put("assigned_count", groupAssignments.size());
             rg.put("assignments", groupAssignments);
             rg.put("seats", seatLayout);
@@ -1412,7 +1418,7 @@ public class ContestsController {
             long numberedSeats = 0;
             for (Seat s : roomSeats) {
                 seatIds.add(s.getId());
-                if (s.getSeatNo() != null && s.getSeatNo() > 0) {
+                if (s.getSeatNo() != null && s.getSeatNo() > 0 && !s.isDisabled()) {
                     numberedSeats++;
                 }
             }

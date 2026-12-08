@@ -192,7 +192,12 @@ function cellSeat(map: NonNullable<ReturnType<typeof buildRoomMap>>, lx: number,
 }
 
 function cellTitle(seat: RoomLayoutSeat, assignment: SeatAssignment | undefined): string {
-  if (seat.seat_no == null) return `坐标 (${seat.x},${seat.y}) · 未编号/故障占位座（不可落座）`
+  if (seat.disabled) {
+    const label = seat.seat_no != null ? `座位 #${seat.seat_no}` : `坐标 (${seat.x},${seat.y})`
+    const reason = seat.disabled_reason ? `：${seat.disabled_reason}` : ''
+    return `${label} · 故障禁用${reason}（不可落座）`
+  }
+  if (seat.seat_no == null) return `坐标 (${seat.x},${seat.y}) · 未编号占位座（不可落座）`
   if (!assignment) {
     if (props.editable && props.selectedTarget) {
       const targetName = props.selectedTarget.type === 'assigned'
@@ -213,7 +218,7 @@ function cellTitle(seat: RoomLayoutSeat, assignment: SeatAssignment | undefined)
 }
 
 function onCellClick(room: RoomAssignmentGroup, seat: RoomLayoutSeat, assignment: SeatAssignment | undefined) {
-  if (seat.seat_no == null || props.busy) return
+  if (seat.seat_no == null || seat.disabled || props.busy) return
   highlightedSeatId.value = highlightedSeatId.value === seat.id ? null : seat.id
   if (!props.editable) return
   if (assignment) {
@@ -244,6 +249,9 @@ function onCellClick(room: RoomAssignmentGroup, seat: RoomLayoutSeat, assignment
             已分配 {{ room.assigned_count }} / {{ room.total_seats }} 座
             <span v-if="room.total_seats - room.assigned_count > 0" class="ml-1 text-emerald-600 dark:text-emerald-400">
               （余 {{ room.total_seats - room.assigned_count }} 空座）
+            </span>
+            <span v-if="(room.disabled_count ?? 0) > 0" class="ml-1 text-rose-600 dark:text-rose-400">
+              · {{ room.disabled_count }} 故障禁用
             </span>
           </span>
           <span
@@ -279,8 +287,12 @@ function onCellClick(room: RoomAssignmentGroup, seat: RoomLayoutSeat, assignment
               空座
             </span>
             <span class="inline-flex items-center gap-1">
+              <span class="inline-block size-2.5 rounded-sm border border-rose-500/70 bg-rose-500/15" />
+              故障禁用
+            </span>
+            <span class="inline-flex items-center gap-1">
               <span class="inline-block size-2.5 rounded-sm border border-dashed border-muted-foreground/60 bg-muted" />
-              故障/占位
+              未编号占位
             </span>
             <span v-if="editable" class="text-[11px] text-primary">
               · 点击座位可选中移座或互换
@@ -325,21 +337,23 @@ function onCellClick(room: RoomAssignmentGroup, seat: RoomLayoutSeat, assignment
                   <button
                     v-if="cellSeat(rmap, lx, ly)"
                     type="button"
-                    :disabled="busy || cellSeat(rmap, lx, ly)!.seat_no == null"
+                    :disabled="busy || cellSeat(rmap, lx, ly)!.seat_no == null || !!cellSeat(rmap, lx, ly)!.disabled"
                     :title="cellTitle(cellSeat(rmap, lx, ly)!, rmap.assignBySeatId.get(cellSeat(rmap, lx, ly)!.id))"
                     :style="{ gridColumn: lx, gridRow: ly }"
                     :class="cn(
                       'flex flex-col items-center justify-center rounded-md border font-mono text-[10px] leading-none transition-all',
-                      cellSeat(rmap, lx, ly)!.seat_no == null
-                        ? 'cursor-not-allowed border-dashed border-muted-foreground/40 bg-muted/70 text-muted-foreground/60'
-                        : rmap.assignBySeatId.has(cellSeat(rmap, lx, ly)!.id)
-                          ? [
-                              rmap.groupColors.get(displayGroup(rmap.assignBySeatId.get(cellSeat(rmap, lx, ly)!.id)!.registration_data))?.bg ?? 'bg-primary text-primary-foreground border-primary',
-                              editable ? 'cursor-pointer shadow-xs hover:scale-105' : 'shadow-xs',
-                            ]
-                          : editable && selectedTarget
-                            ? 'cursor-pointer border-dashed border-primary/80 bg-primary/10 text-primary hover:scale-105 hover:bg-primary/20'
-                            : 'border-border bg-background text-muted-foreground hover:border-primary/40',
+                      cellSeat(rmap, lx, ly)!.disabled
+                        ? 'cursor-not-allowed border-rose-400/70 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                        : cellSeat(rmap, lx, ly)!.seat_no == null
+                          ? 'cursor-not-allowed border-dashed border-muted-foreground/40 bg-muted/70 text-muted-foreground/60'
+                          : rmap.assignBySeatId.has(cellSeat(rmap, lx, ly)!.id)
+                            ? [
+                                rmap.groupColors.get(displayGroup(rmap.assignBySeatId.get(cellSeat(rmap, lx, ly)!.id)!.registration_data))?.bg ?? 'bg-primary text-primary-foreground border-primary',
+                                editable ? 'cursor-pointer shadow-xs hover:scale-105' : 'shadow-xs',
+                              ]
+                            : editable && selectedTarget
+                              ? 'cursor-pointer border-dashed border-primary/80 bg-primary/10 text-primary hover:scale-105 hover:bg-primary/20'
+                              : 'border-border bg-background text-muted-foreground hover:border-primary/40',
                       isSelectedSeat(cellSeat(rmap, lx, ly)!.id) && 'scale-105 ring-2 ring-amber-400 ring-offset-2 ring-offset-background',
                       !isSelectedSeat(cellSeat(rmap, lx, ly)!.id) && highlightedSeatId === cellSeat(rmap, lx, ly)!.id && 'ring-2 ring-foreground ring-offset-1',
                       normalizedQuery && rmap.assignBySeatId.has(cellSeat(rmap, lx, ly)!.id) && matchesAssignment(rmap.assignBySeatId.get(cellSeat(rmap, lx, ly)!.id)!, normalizedQuery)
@@ -349,9 +363,13 @@ function onCellClick(room: RoomAssignmentGroup, seat: RoomLayoutSeat, assignment
                     )"
                     @click="onCellClick(room, cellSeat(rmap, lx, ly)!, rmap.assignBySeatId.get(cellSeat(rmap, lx, ly)!.id))"
                   >
-                    <span class="font-bold">{{ cellSeat(rmap, lx, ly)!.seat_no ?? '×' }}</span>
+                    <span :class="cn('font-bold', cellSeat(rmap, lx, ly)!.disabled && 'line-through')">{{ cellSeat(rmap, lx, ly)!.seat_no ?? '×' }}</span>
                     <span
-                      v-if="rmap.assignBySeatId.has(cellSeat(rmap, lx, ly)!.id)"
+                      v-if="cellSeat(rmap, lx, ly)!.disabled"
+                      class="mt-0.5 text-[8px] font-sans font-medium text-rose-600 dark:text-rose-300"
+                    >故</span>
+                    <span
+                      v-else-if="rmap.assignBySeatId.has(cellSeat(rmap, lx, ly)!.id)"
                       class="mt-0.5 max-w-[34px] truncate text-[8px] font-sans opacity-95"
                     >{{ displayName(rmap.assignBySeatId.get(cellSeat(rmap, lx, ly)!.id)!.registration_data) }}</span>
                   </button>
