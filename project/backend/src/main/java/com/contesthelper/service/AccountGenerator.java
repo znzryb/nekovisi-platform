@@ -19,11 +19,15 @@ import java.util.List;
 @Service
 public class AccountGenerator {
 
-    // 安全字符集 — 排除易混淆字符 (0O1lIB)
-    private static final String SAFE_LOWERCASE = "abcdefghjkmnpqrstuvwxyz";
-    private static final String SAFE_UPPERCASE = "ACDEFGHJKLMNPQRSTUVWXYZ";
-    private static final String SAFE_DIGITS = "23456789";
-    private static final String SAFE_CHARSET = SAFE_LOWERCASE + SAFE_UPPERCASE + SAFE_DIGITS;
+    // 严格防误读安全字符集（面向线下纸条/屏幕人工抄录）：
+    // - 排除数字与字母易混组：0/O/o/Q、1/I/i/l/L/j/J、2/Z/z、5/S/s、6/b/G、8/B、9/g/q
+    // - 排除形似字母组：u/U/v/V/w/W，以及易形成 "rn" 酷似 "m" 的 r/R
+    // - 排除大小写字形一致/相近字母：c/C、k/K、p/P、s/S、u/U、v/V、w/W、x/X、y/Y、z/Z
+    // 保留 8 小写 + 8 大写 + 8 数字 = 24 字符，每组大小写字形差异显著，10 位密码熵 ≈ 45.8 bits
+    static final String SAFE_LOWERCASE = "adefhmnt";
+    static final String SAFE_UPPERCASE = "ADEFHMNT";
+    static final String SAFE_DIGITS = "23456789";
+    static final String SAFE_CHARSET = SAFE_LOWERCASE + SAFE_UPPERCASE + SAFE_DIGITS;
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final AccountRepository accounts;
