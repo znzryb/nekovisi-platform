@@ -23,9 +23,9 @@ const emit = defineEmits<{
   created: [session: LiveTrackerSession]
 }>()
 
-const sourceType = ref<TrackerSourceType>('rollcall_slot')
+const sourceType = ref<TrackerSourceType>('contest')
 const title = ref('')
-const mode = ref<TrackerMode>('replay')
+const mode = ref<TrackerMode>('live')
 const catchupMode = ref<CatchupMode>('new_only')
 const autoRefreshEnabled = ref(true)
 const autoRefreshIntervalSec = ref('10')
@@ -47,6 +47,15 @@ const submitting = ref(false)
 
 const occupiedSlots = computed(() => slots.value.filter((s) => s.occupied))
 
+function resetFormOnOpen() {
+  title.value = ''
+  sourceType.value = 'contest'
+  mode.value = 'live'
+  autoRefreshEnabled.value = true
+  autoRefreshIntervalSec.value = '10'
+  catchupMode.value = 'new_only'
+}
+
 async function loadOptions() {
   loadingOptions.value = true
   try {
@@ -63,12 +72,15 @@ async function loadOptions() {
       sourceType.value = 'contest'
       selectedContestId.value = props.initialContestId
       mode.value = 'live'
-    } else if (occupiedSlots.value.length > 0 && selectedSlot.value == null) {
-      selectedSlot.value = occupiedSlots.value[0].slot
+    } else if (contestList.length > 0) {
+      const preferred = contestList.find((c) => c.has_oj) ?? contestList[0]
+      selectedContestId.value = preferred.id
+    } else {
+      selectedContestId.value = null
     }
 
-    if (contestList.length > 0 && selectedContestId.value == null) {
-      selectedContestId.value = contestList[0].id
+    if (occupiedSlots.value.length > 0 && selectedSlot.value == null) {
+      selectedSlot.value = occupiedSlots.value[0].slot
     }
     const activeOj = ojList.find((o) => o.is_active) ?? ojList[0]
     if (activeOj && selectedOjConfigId.value == null) {
@@ -83,7 +95,7 @@ watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
-      title.value = ''
+      resetFormOnOpen()
       void loadOptions()
     }
   },
@@ -124,7 +136,10 @@ async function loadOjContests(configId: number) {
 }
 
 onMounted(() => {
-  if (props.open) void loadOptions()
+  if (props.open) {
+    resetFormOnOpen()
+    void loadOptions()
+  }
 })
 
 async function handleCreate() {
@@ -199,23 +214,6 @@ async function handleCreate() {
               type="button"
               class="flex flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors"
               :class="
-                sourceType === 'rollcall_slot'
-                  ? 'border-primary bg-primary/5 ring-1 ring-primary'
-                  : 'hover:bg-accent/50'
-              "
-              @click="sourceType = 'rollcall_slot'"
-            >
-              <div class="flex items-center gap-1.5 text-sm font-medium">
-                <Disc3 class="size-4 text-primary" />
-                复用滚榜槽位
-              </div>
-              <span class="text-xs text-muted-foreground">直接载入历史赛（如金马槽位 1）拖动时间轴测试</span>
-            </button>
-
-            <button
-              type="button"
-              class="flex flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors"
-              :class="
                 sourceType === 'contest'
                   ? 'border-primary bg-primary/5 ring-1 ring-primary'
                   : 'hover:bg-accent/50'
@@ -227,6 +225,23 @@ async function handleCreate() {
                 平台比赛（带 2D 排座）
               </div>
               <span class="text-xs text-muted-foreground">自动关联机房、座号、2D 平面图高亮与组别</span>
+            </button>
+
+            <button
+              type="button"
+              class="flex flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors"
+              :class="
+                sourceType === 'rollcall_slot'
+                  ? 'border-primary bg-primary/5 ring-1 ring-primary'
+                  : 'hover:bg-accent/50'
+              "
+              @click="sourceType = 'rollcall_slot'"
+            >
+              <div class="flex items-center gap-1.5 text-sm font-medium">
+                <Disc3 class="size-4 text-primary" />
+                复用滚榜槽位
+              </div>
+              <span class="text-xs text-muted-foreground">直接载入历史赛（如金马槽位 1）拖动时间轴测试</span>
             </button>
 
             <button
@@ -252,6 +267,26 @@ async function handleCreate() {
             正在读取可用槽位与比赛列表...
           </div>
 
+          <!-- 平台比赛选择 -->
+          <div v-else-if="sourceType === 'contest'" class="space-y-2">
+            <label class="text-xs font-medium text-muted-foreground">选择平台比赛</label>
+            <div
+              v-if="contests.length === 0"
+              class="rounded-lg border border-dashed bg-muted/20 p-4 text-xs text-muted-foreground"
+            >
+              当前还没有平台比赛，请先前往「比赛管理」创建比赛，或切换其他数据源（复用滚榜槽位 / OJ 直连 DOMjudge）。
+            </div>
+            <select
+              v-else
+              v-model="selectedContestId"
+              class="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+            >
+              <option v-for="c in contests" :key="c.id" :value="c.id">
+                {{ c.name }}（{{ c.form_name || '报名表' }} · {{ c.registration_count }} 人{{ c.has_oj ? ' · 已绑定 OJ' : ' · 未绑定 OJ' }}）
+              </option>
+            </select>
+          </div>
+
           <!-- 滚榜槽位选择 -->
           <div v-else-if="sourceType === 'rollcall_slot'" class="space-y-2">
             <label class="text-xs font-medium text-muted-foreground">选择已有滚榜离线槽位</label>
@@ -274,19 +309,6 @@ async function handleCreate() {
                 <div class="line-clamp-1 text-sm font-medium">{{ s.contest_name || `槽位 ${s.slot}` }}</div>
               </button>
             </div>
-          </div>
-
-          <!-- 平台比赛选择 -->
-          <div v-else-if="sourceType === 'contest'" class="space-y-2">
-            <label class="text-xs font-medium text-muted-foreground">选择平台比赛</label>
-            <select
-              v-model="selectedContestId"
-              class="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-            >
-              <option v-for="c in contests" :key="c.id" :value="c.id">
-                {{ c.name }}（{{ c.form_name || '报名表' }} · {{ c.registration_count }} 人）
-              </option>
-            </select>
           </div>
 
           <!-- OJ 直连 -->

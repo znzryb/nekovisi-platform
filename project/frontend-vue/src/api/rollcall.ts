@@ -123,6 +123,68 @@ export interface SlotRuleUpdatePayload {
   medal_config?: MedalConfig | null
 }
 
+export interface PlatformRollcallRuleOverride {
+  title?: string | null
+  freeze_minutes?: number | null
+  group_rules?: OjGroupRule[]
+  medal_config?: MedalConfig | null
+  raw_groups?: OjRawGroupInfo[]
+}
+
+export interface PlatformRollcallDefaultGroupSummary {
+  id: string
+  name: string
+  role: GroupRole
+  team_count: number
+  starred?: boolean
+  hidden?: boolean
+}
+
+export interface PlatformRollcallDefaultRuleSummary {
+  freeze_minutes: number
+  medal_config?: MedalConfig | null
+  groups?: PlatformRollcallDefaultGroupSummary[]
+}
+
+export interface PlatformRollcallMeta {
+  contest_id: number
+  contest_name: string
+  contest_status: string
+  has_oj: boolean
+  oj_config_id: number | null
+  oj_config_name: string | null
+  oj_contest_id: string | null
+  has_snapshot: boolean
+  source: 'platform_oj' | 'oj_sync' | 'auto_refresh' | 'archive' | 'archive_override' | 'resolver_cache' | 'offline_recalc' | null
+  saved_at: string | null
+  team_count: number
+  problem_count: number
+  pending_count: number
+  pending_judgements: number
+  freeze_enabled: boolean
+  freeze_minutes: number | null
+  default_freeze_minutes: number
+  auto_refresh_enabled: boolean
+  auto_refresh_interval_sec: number
+  auto_stopped_reason: string | null
+  last_success_at: string | null
+  last_attempt_at: string | null
+  last_attempt_ok: boolean | null
+  last_error: string | null
+  data_revision: number
+  has_raw_feed: boolean
+  has_rule_override: boolean
+  rule_override: PlatformRollcallRuleOverride | null
+  default_rule_summary: PlatformRollcallDefaultRuleSummary | null
+}
+
+export interface PlatformRollcallRuleUpdatePayload {
+  title?: string
+  freeze_minutes: number
+  group_rules: OjGroupRule[]
+  medal_config?: MedalConfig | null
+}
+
 function qs(params: Record<string, string | number | boolean | undefined>) {
   const p = new URLSearchParams()
   for (const [k, v] of Object.entries(params)) {
@@ -276,4 +338,73 @@ export async function importRollcallSlotJson(
 /** 单槽导出 .rboard.json 下载链接。 */
 export function exportRollcallSlotJsonUrl(slot: number): string {
   return `/api/rollcall/slots/${slot}/export-json`
+}
+
+// ==================== 平台比赛滚榜 ====================
+
+/** 列出全部平台比赛的滚榜快照与自动更新状态。 */
+export async function listPlatformRollcallContests(): Promise<PlatformRollcallMeta[]> {
+  return unwrap<PlatformRollcallMeta[]>(await fetch('/api/rollcall/contests', { credentials: 'include' }))
+}
+
+/** 读取指定平台比赛的离线滚榜快照。 */
+export async function readPlatformRollcallContest(contestId: number): Promise<{
+  meta: PlatformRollcallMeta
+  data: AnyRollcallData
+}> {
+  return unwrap(await fetch(`/api/rollcall/contests/${contestId}`, { credentials: 'include' }))
+}
+
+/** 立即同步指定平台比赛的最新赛果到滚榜离线快照。 */
+export async function syncPlatformRollcallContest(contestId: number): Promise<{
+  meta: PlatformRollcallMeta
+  pending_count: number
+  pending_judgements: number
+}> {
+  return unwrap(await fetch(`/api/rollcall/contests/${contestId}/sync`, {
+    method: 'POST',
+    credentials: 'include',
+  }))
+}
+
+/** 更新平台比赛滚榜快照的后台静默自动更新开关与周期。 */
+export async function updatePlatformRollcallAutoRefresh(
+  contestId: number,
+  enabled: boolean,
+  intervalSec?: number,
+): Promise<{ meta: PlatformRollcallMeta }> {
+  return unwrap(await fetch(`/api/rollcall/contests/${contestId}/auto-refresh`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled, interval_sec: intervalSec }),
+  }))
+}
+
+/** 离线应用临时滚榜规则重算平台比赛快照（不修改「比赛管理」原配置）。 */
+export async function updatePlatformRollcallRules(
+  contestId: number,
+  payload: PlatformRollcallRuleUpdatePayload,
+): Promise<{ meta: PlatformRollcallMeta; pending_count: number }> {
+  return unwrap(await fetch(`/api/rollcall/contests/${contestId}/rules`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }))
+}
+
+/** 清除临时滚榜规则并恢复平台默认配置重算快照。 */
+export async function resetPlatformRollcallRules(
+  contestId: number,
+): Promise<{ meta: PlatformRollcallMeta; pending_count: number }> {
+  return unwrap(await fetch(`/api/rollcall/contests/${contestId}/rules`, {
+    method: 'DELETE',
+    credentials: 'include',
+  }))
+}
+
+/** 平台比赛滚榜快照导出 .rboard.json 下载链接。 */
+export function exportPlatformRollcallJsonUrl(contestId: number): string {
+  return `/api/rollcall/contests/${contestId}/export-json`
 }

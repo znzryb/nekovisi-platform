@@ -1154,9 +1154,9 @@ function onSessionCreated(s: LiveTrackerSession) {
       </div>
       <h2 class="text-base font-semibold">还没有实时追踪或演练会话</h2>
       <p class="max-w-lg text-xs text-muted-foreground">
-        点击下方按钮可直接复用「滚榜控制台」槽位 1（例如金马五校联赛 167 队历史数据）马上拖动时间轴演练首 A 气球与棒棒糖任务，或绑定正式比赛开启实时自动更新与 QQ 群双向派单。
+        点击下方按钮即可优先选择「平台比赛」自动联动 2D 机房排座与实时榜单推群，也可复用「滚榜槽位」历史数据拖动时间轴演练，或通过「OJ 直连」快速接入任意 DOMjudge 比赛。
       </p>
-      <Button size="sm" @click="createOpen = true">
+      <Button size="sm" @click="createInitialContestId = null; createOpen = true">
         <Plus class="mr-1.5 size-4" />
         立即创建追踪会话
       </Button>

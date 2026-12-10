@@ -128,6 +128,9 @@ public class OjDirectRollcallService {
                     "/contests/" + enc(cid) + "/scoreboard?public=false", TIMEOUT_SECONDS);
 
             Map<String, Object> state = asMap(scoreboard.get("state"));
+            if (state.isEmpty()) {
+                state = safeMap(baseUrl, user, pass, "/contests/" + enc(cid) + "/state", TIMEOUT_SECONDS);
+            }
             long durationSec = resolveDurationSec(contest, state);
             long ojFreezeSec = resolveOjFreezeDurationSec(contest, state, durationSec);
             boolean freezeFromOj = ojFreezeSec > 0;
@@ -409,15 +412,22 @@ public class OjDirectRollcallService {
         // 计算每个原始 group_id 的有效角色与最终显示/算奖组名
         Map<String, String> groupRoleById = new LinkedHashMap<>();
         Map<String, String> effectiveGroupNameById = new LinkedHashMap<>();
+        Set<String> explicitRuleGroupIds = new LinkedHashSet<>();
         for (Map.Entry<String, Map<String, Object>> entry : rawGroupMap.entrySet()) {
             String gid = entry.getKey();
             Map<String, Object> gd = entry.getValue();
             String gname = firstNonBlank(str(gd.get("name")), gid);
             boolean hidden = boolVal(gd.get("hidden"));
             int sortorder = toInt(gd.get("sortorder"), 0);
+            boolean groupStarred = boolVal(gd.get("starred"));
 
             GroupRule matched = ruleById.getOrDefault(gid, ruleByName.get(gname));
-            String role = matched != null ? matched.normalizedRole() : defaultRoleFor(hidden, sortorder);
+            if (matched != null) {
+                explicitRuleGroupIds.add(gid);
+            }
+            String role = matched != null
+                    ? matched.normalizedRole()
+                    : (groupStarred && !hidden ? "starred" : defaultRoleFor(hidden, sortorder));
             String effName = (matched != null && !matched.normalizedMergeInto().isBlank())
                     ? matched.normalizedMergeInto() : gname;
             groupRoleById.put(gid, role);
@@ -477,7 +487,10 @@ public class OjDirectRollcallService {
                 chosenRole = "official";
             }
 
-            boolean isStarred = "starred".equals(chosenRole) || boolVal(td.get("starred"));
+            boolean explicitGroupRule = chosenGid != null && explicitRuleGroupIds.contains(chosenGid);
+            boolean isStarred = explicitGroupRule
+                    ? "starred".equals(chosenRole)
+                    : ("starred".equals(chosenRole) || boolVal(td.get("starred")));
             String effGroupName = chosenGid != null ? effectiveGroupNameById.getOrDefault(chosenGid, chosenGid) : "";
             td.put("starred", isStarred);
             td.put("hidden", false);
@@ -614,17 +627,18 @@ public class OjDirectRollcallService {
 
     // ==================== 内部拉取 DOMjudge 原始数据 ====================
 
-    private record FetchedRawFeed(
+    record FetchedRawFeed(
             String ndjson,
             String contestName,
             long durationSec,
             long ojFreezeDurationSec,
             int pendingJudgements,
-            List<RawGroupInfo> rawGroups
+            List<RawGroupInfo> rawGroups,
+            Map<String, Object> ojState
     ) {
     }
 
-    private FetchedRawFeed fetchRawFeedFromDomjudge(OjConfig oj, String cid) {
+    FetchedRawFeed fetchRawFeedFromDomjudge(OjConfig oj, String cid) {
         String baseUrl = oj.getBaseUrl();
         String user = oj.getUsername();
         String pass = oj.getPassword();
@@ -650,6 +664,9 @@ public class OjDirectRollcallService {
                     "/contests/" + enc(cid) + "/judgements", HEAVY_TIMEOUT_SECONDS);
 
             Map<String, Object> state = asMap(scoreboard.get("state"));
+            if (state.isEmpty()) {
+                state = safeMap(baseUrl, user, pass, "/contests/" + enc(cid) + "/state", TIMEOUT_SECONDS);
+            }
             long durationSec = resolveDurationSec(contest, state);
             long ojFreezeSec = resolveOjFreezeDurationSec(contest, state, durationSec);
             String contestName = firstNonBlank(str(contest.get("name")), str(contest.get("formal_name")), cid);
@@ -770,7 +787,7 @@ public class OjDirectRollcallService {
                 events.add(eventObj("judgements", jid, j));
             }
 
-            return new FetchedRawFeed(serializeNdjson(events), contestName, durationSec, ojFreezeSec, pendingJudgements, rawGroups);
+            return new FetchedRawFeed(serializeNdjson(events), contestName, durationSec, ojFreezeSec, pendingJudgements, rawGroups, state);
         } catch (ApiException e) {
             throw e;
         } catch (DomjudgeClient.HttpStatusException e) {
@@ -1028,7 +1045,7 @@ public class OjDirectRollcallService {
         return out;
     }
 
-    private List<Map<String, Object>> parseNdjson(String ndjson) {
+    List<Map<String, Object>> parseNdjson(String ndjson) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (String line : ndjson.split("\n")) {
             String s = line.strip();
@@ -1041,7 +1058,7 @@ public class OjDirectRollcallService {
         return out;
     }
 
-    private String serializeNdjson(List<Map<String, Object>> events) {
+    String serializeNdjson(List<Map<String, Object>> events) {
         StringBuilder sb = new StringBuilder();
         for (Map<String, Object> ev : events) {
             try {
@@ -1052,7 +1069,7 @@ public class OjDirectRollcallService {
         return sb.toString();
     }
 
-    private static Map<String, Object> eventObj(String type, String id, Map<String, Object> data) {
+    static Map<String, Object> eventObj(String type, String id, Map<String, Object> data) {
         Map<String, Object> ev = new LinkedHashMap<>();
         ev.put("type", type);
         if (id != null) ev.put("id", id);
@@ -1123,7 +1140,7 @@ public class OjDirectRollcallService {
         return OffsetDateTime.of(2026, 1, 1, 9, 0, 0, 0, CN_OFFSET);
     }
 
-    private static String shortErrorMessage(Exception e) {
+    static String shortErrorMessage(Exception e) {
         if (e instanceof ApiException ae && ae.getMessage() != null) return ae.getMessage();
         if (e instanceof DomjudgeClient.HttpStatusException he) return "DOMjudge HTTP " + he.statusCode;
         return e.getClass().getSimpleName();

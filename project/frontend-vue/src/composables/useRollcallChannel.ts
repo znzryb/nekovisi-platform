@@ -10,7 +10,9 @@ const CHANNEL = 'nekovisi.rollcall.v2'
 const PROTOCOL = 2
 
 export interface RollcallState extends RollboardPlaybackState {
+  sourceKind?: 'slot' | 'contest' | 'demo'
   slot?: number | null
+  contestId?: number | null
   dataRevision?: number | null
 }
 
