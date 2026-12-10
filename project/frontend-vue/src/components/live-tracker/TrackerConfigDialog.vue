@@ -598,7 +598,7 @@ async function handleTestSend() {
                   </select>
                 </div>
                 <div class="space-y-1">
-                  <label class="text-[11px] text-muted-foreground">非本地比赛位置提取正则（捕获组1=机房, 组2=座号）</label>
+                  <label class="text-[11px] text-muted-foreground">非平台比赛位置提取正则（捕获组1=机房, 组2=座号）</label>
                   <Input v-model="draftBot.location_regex" class="h-8 font-mono text-xs" />
                 </div>
               </div>

@@ -17,6 +17,8 @@ import com.contesthelper.repository.RegistrationFormRepository;
 import com.contesthelper.repository.RegistrationRepository;
 import com.contesthelper.repository.SeatAssignmentRepository;
 import com.contesthelper.repository.SeatRepository;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.poi.ss.usermodel.BorderStyle;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellStyle;
@@ -28,6 +30,8 @@ import org.apache.poi.xssf.usermodel.DefaultIndexedColorMap;
 import org.apache.poi.xssf.usermodel.XSSFColor;
 import org.apache.poi.xssf.usermodel.XSSFSheet;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.awt.Color;
@@ -51,6 +55,9 @@ import java.util.Set;
  */
 @Service
 public class ScoreboardService {
+
+    private static final Logger log = LoggerFactory.getLogger(ScoreboardService.class);
+    private static final ObjectMapper NDJSON_MAPPER = new ObjectMapper();
 
     private final ContestRepository contests;
     private final OjConfigRepository ojConfigs;
@@ -159,37 +166,7 @@ public class ScoreboardService {
         Contest contest = contests.findById(contestId).orElse(null);
 
         // 建立 username → registration_data 映射
-        Map<String, Map<String, Object>> regMap = new LinkedHashMap<>();
-        if (contest != null) {
-            List<ContestAccount> accounts = contestAccounts.findByContestId(contestId);
-            RegistrationForm form = contest.getFormId() != null
-                    ? registrationForms.findById(contest.getFormId()).orElse(null)
-                    : null;
-            for (ContestAccount acc : accounts) {
-                if (acc.getRegistrationId() != null) {
-                    Registration reg = registrations.findById(acc.getRegistrationId()).orElse(null);
-                    if (reg != null) {
-                        Map<String, Object> labeledData = new LinkedHashMap<>();
-                        if (form != null && form.getFields() != null && !form.getFields().isEmpty()) {
-                            for (Object fieldObj : form.getFields()) {
-                                if (!(fieldObj instanceof Map<?, ?> fieldDef)) {
-                                    continue;
-                                }
-                                String fk = strOrEmpty(fieldDef.get("key"));
-                                String fl = fieldDef.get("label") != null ? String.valueOf(fieldDef.get("label")) : fk;
-                                Map<String, Object> regData = reg.getData() == null ? Map.of() : reg.getData();
-                                labeledData.put(fl, regData.getOrDefault(fk, ""));
-                            }
-                        } else {
-                            if (reg.getData() != null) {
-                                labeledData.putAll(reg.getData());
-                            }
-                        }
-                        regMap.put(acc.getUsername(), labeledData);
-                    }
-                }
-            }
-        }
+        Map<String, Map<String, Object>> regMap = buildRegistrationDataMap(contest);
 
         // 问题列表
         List<Map<String, Object>> problemList = new ArrayList<>();
@@ -239,6 +216,481 @@ public class ScoreboardService {
         result.put("contest_time", raw.contestTime());
         result.put("state", stateToMap(raw.state()));
         return result;
+    }
+
+    /**
+     * 组装完整榜单数据并附加分组、奖牌与真实提交追踪（has_submitted / submission_count）。
+     *
+     * <p>会尝试拉取 OJ 全量提交列表（含 AC / WA / pending / 仅 CE），
+     * 若提交列表接口不可用则自动降级为按 problems 中 num_judged + num_pending 统计，不中断主流程。
+     */
+    public Map<String, Object> buildScoreboardDataWithSubmissionTracking(Long contestId) {
+        return buildScoreboardDataWithSubmissionTracking(contestId, false, null);
+    }
+
+    /** 支持传入已拉取的 RawScoreboardData 重载，避免重复打 OJ。 */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> buildScoreboardDataWithSubmissionTracking(Long contestId,
+                                                                         boolean publicBoard,
+                                                                         OjScoreboardBase.RawScoreboardData raw) {
+        Map<String, Object> data = buildScoreboardData(contestId, publicBoard, raw);
+        Contest contest = contests.findById(contestId).orElse(null);
+        if (contest != null) {
+            attachGroupsAndMedals(contest, data, null);
+        }
+
+        Map<String, Integer> subCountByTeam = null;
+        boolean hasPendingFromRuns = false;
+        try {
+            List<OjScoreboardBase.SubmissionRun> runs = fetchSubmissionsFromOj(contestId);
+            if (runs != null) {
+                subCountByTeam = new HashMap<>();
+                for (OjScoreboardBase.SubmissionRun run : runs) {
+                    if (run == null || run.teamId() == null || run.teamId().isBlank()) {
+                        continue;
+                    }
+                    subCountByTeam.merge(run.teamId(), 1, Integer::sum);
+                    if ("pending".equalsIgnoreCase(run.status())
+                            || (run.judgementTypeId() == null || run.judgementTypeId().isBlank())) {
+                        hasPendingFromRuns = true;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.debug("拉取比赛 {} 提交列表用于有提交队伍统计失败，回退按榜单题目计数判定: {}", contestId, e.getMessage());
+        }
+
+        if (data.get("rows") instanceof List<?> rawRows) {
+            for (Object rowObj : rawRows) {
+                if (!(rowObj instanceof Map<?, ?> rawRow)) {
+                    continue;
+                }
+                Map<String, Object> row = (Map<String, Object>) rawRow;
+                int attemptSum = sumProblemsAttemptCount(row);
+                int subCount;
+                if (subCountByTeam != null) {
+                    String tid = strOrEmpty(row.get("team_id"));
+                    subCount = Math.max(subCountByTeam.getOrDefault(tid, 0), attemptSum);
+                } else {
+                    subCount = attemptSum;
+                }
+                row.put("submission_count", subCount);
+                row.put("has_submitted", subCount > 0);
+            }
+        }
+        if (hasPendingFromRuns && !ContestScoreboardStoreService.computeHasPending(data)) {
+            data.put("has_pending", true);
+        }
+        return data;
+    }
+
+    /**
+     * 将「平台比赛」实时追踪已拉取的 LiveTrackerDataset 直接转换为标准榜单 Map，
+     * 供 LiveTrackerService 同步成功后被动回写 ContestScoreboardStoreService（避免重复请求 OJ）。
+     */
+    public Map<String, Object> buildScoreboardFromLiveTrackerDataset(Contest contest, LiveTrackerDataset ds) {
+        return buildScoreboardFromLiveTrackerDataset(contest, ds, null);
+    }
+
+    /** 支持透传 DOMjudge 原始 state（started/frozen/ended/thawed/finalized）的重载。 */
+    public Map<String, Object> buildScoreboardFromLiveTrackerDataset(Contest contest,
+                                                                     LiveTrackerDataset ds,
+                                                                     Map<String, Object> ojState) {
+        if (ds == null) {
+            throw new IllegalArgumentException("LiveTrackerDataset 不能为空");
+        }
+        int penaltyTime = ds.penaltyTime() > 0
+                ? ds.penaltyTime()
+                : (contest != null && contest.getPenaltyTime() != null ? contest.getPenaltyTime() : 20);
+        Map<String, Map<String, Object>> regMap = buildRegistrationDataMap(contest);
+
+        List<LiveTrackerDataset.ProblemItem> dsProblems = ds.problems() == null ? List.of() : ds.problems();
+        List<Map<String, Object>> problemList = new ArrayList<>();
+        for (LiveTrackerDataset.ProblemItem p : dsProblems) {
+            Map<String, Object> pm = new LinkedHashMap<>();
+            pm.put("id", p.id());
+            pm.put("label", p.label());
+            pm.put("name", p.name());
+            if (p.color() != null && !p.color().isBlank()) {
+                pm.put("color", p.color());
+            }
+            problemList.add(pm);
+        }
+
+        // 按 (teamId, problemId) 归组提交并按时间顺序排序，同时统计每队真实总提交数（含 CE / pending）
+        Map<String, Integer> subCountByTeam = new HashMap<>();
+        Map<String, Map<String, List<LiveTrackerDataset.SubmissionItem>>> subsByTeamProb = new HashMap<>();
+        if (ds.submissions() != null) {
+            for (LiveTrackerDataset.SubmissionItem sub : ds.submissions()) {
+                if (sub == null || sub.teamId() == null || sub.teamId().isBlank()) {
+                    continue;
+                }
+                subCountByTeam.merge(sub.teamId(), 1, Integer::sum);
+                if (sub.problemId() != null && !sub.problemId().isBlank()) {
+                    subsByTeamProb
+                            .computeIfAbsent(sub.teamId(), k -> new HashMap<>())
+                            .computeIfAbsent(sub.problemId(), k -> new ArrayList<>())
+                            .add(sub);
+                }
+            }
+        }
+        for (Map<String, List<LiveTrackerDataset.SubmissionItem>> perProb : subsByTeamProb.values()) {
+            for (List<LiveTrackerDataset.SubmissionItem> list : perProb.values()) {
+                list.sort(LiveTrackerRuleEngine::compareSub);
+            }
+        }
+
+        List<Map<String, Object>> rows = new ArrayList<>();
+        Map<String, Integer> earliestAcSecByProb = new HashMap<>();
+        Map<String, List<Map<String, Object>>> solvedCellsByProb = new HashMap<>();
+
+        List<LiveTrackerDataset.TeamItem> dsTeams = ds.teams() == null ? List.of() : ds.teams();
+        // 优先使用平台比赛的 source_groups / group_room_mappings 分组映射，避免 DOMjudge 原始分组名或未映射的 reg.source 覆盖平台分组口径
+        Map<String, String> platformGroupByTeam = Map.of();
+        if (contest != null) {
+            List<String> visibleTeamIds = new ArrayList<>();
+            for (LiveTrackerDataset.TeamItem team : dsTeams) {
+                if (team != null && !team.hidden()) {
+                    String tid = strOrEmpty(team.id());
+                    if (!tid.isEmpty()) {
+                        visibleTeamIds.add(tid);
+                    }
+                }
+            }
+            if (!visibleTeamIds.isEmpty()) {
+                TeamGroupMapping mapping = buildTeamGroupMapping(contest, visibleTeamIds);
+                if (mapping != null && mapping.teamGroupMap() != null) {
+                    platformGroupByTeam = mapping.teamGroupMap();
+                }
+            }
+        }
+
+        for (LiveTrackerDataset.TeamItem team : dsTeams) {
+            if (team == null || team.hidden()) {
+                continue;
+            }
+            String teamId = strOrEmpty(team.id());
+            String teamName = team.name() != null && !team.name().isBlank()
+                    ? team.name()
+                    : (team.displayName() != null && !team.displayName().isBlank() ? team.displayName() : teamId);
+            String orgName = team.org() == null ? "" : team.org();
+
+            Map<String, List<LiveTrackerDataset.SubmissionItem>> teamSubsMap =
+                    subsByTeamProb.getOrDefault(teamId, Map.of());
+
+            int numSolved = 0;
+            int totalTime = 0;
+            List<Map<String, Object>> teamProblems = new ArrayList<>();
+
+            for (LiveTrackerDataset.ProblemItem prob : dsProblems) {
+                String pid = prob.id();
+                List<LiveTrackerDataset.SubmissionItem> pSubs = teamSubsMap.getOrDefault(pid, List.of());
+                boolean solved = false;
+                int penaltyCount = 0;
+                int numPending = 0;
+                int solvedTimeMin = 0;
+                int solvedTimeSec = Integer.MAX_VALUE;
+
+                for (LiveTrackerDataset.SubmissionItem sub : pSubs) {
+                    if (sub.solved()) {
+                        solved = true;
+                        solvedTimeSec = Math.max(0, sub.timeSec());
+                        solvedTimeMin = solvedTimeSec / 60;
+                        break;
+                    }
+                    String verdict = sub.verdict() == null ? "" : sub.verdict().trim();
+                    if (verdict.isEmpty() || "PENDING".equalsIgnoreCase(verdict)) {
+                        numPending++;
+                    } else if (sub.penalty()) {
+                        penaltyCount++;
+                    }
+                }
+
+                int numJudged = solved ? (penaltyCount + 1) : penaltyCount;
+                Map<String, Object> cell = new LinkedHashMap<>();
+                cell.put("problem_id", pid);
+                cell.put("num_judged", numJudged);
+                cell.put("num_pending", numPending);
+                cell.put("solved", solved);
+                cell.put("time", solved ? solvedTimeMin : 0);
+                cell.put("first_to_solve", false);
+                teamProblems.add(cell);
+
+                if (solved) {
+                    numSolved++;
+                    totalTime += solvedTimeMin + penaltyTime * penaltyCount;
+                    Integer prevBest = earliestAcSecByProb.get(pid);
+                    if (prevBest == null || solvedTimeSec < prevBest) {
+                        earliestAcSecByProb.put(pid, solvedTimeSec);
+                        List<Map<String, Object>> bestCells = new ArrayList<>();
+                        bestCells.add(cell);
+                        solvedCellsByProb.put(pid, bestCells);
+                    } else if (solvedTimeSec == prevBest) {
+                        solvedCellsByProb.computeIfAbsent(pid, k -> new ArrayList<>()).add(cell);
+                    }
+                }
+            }
+
+            Map<String, Object> regData = regMap.getOrDefault(teamId, Map.of());
+            if (regData.isEmpty() && team.displayName() != null) {
+                regData = regMap.getOrDefault(team.displayName(), Map.of());
+            }
+            if (regData.isEmpty() && team.name() != null) {
+                regData = regMap.getOrDefault(team.name(), Map.of());
+            }
+
+            int subCount = subCountByTeam.getOrDefault(teamId, 0);
+            Map<String, Object> rowMap = new LinkedHashMap<>();
+            rowMap.put("rank", 0);
+            rowMap.put("team_id", teamId);
+            rowMap.put("team_name", teamName);
+            rowMap.put("organization", orgName);
+            rowMap.put("num_solved", numSolved);
+            rowMap.put("total_time", totalTime);
+            rowMap.put("problems", teamProblems);
+            rowMap.put("registration_data", regData);
+            String platformGroup = platformGroupByTeam.get(teamId);
+            String resolvedGroup = (platformGroup != null && !platformGroup.isBlank())
+                    ? platformGroup.trim()
+                    : (team.group() != null && !team.group().isBlank() ? team.group().trim() : null);
+            if (resolvedGroup != null) {
+                rowMap.put("group", resolvedGroup);
+            }
+            rowMap.put("starred", team.starred());
+            rowMap.put("submission_count", subCount);
+            rowMap.put("has_submitted", subCount > 0);
+            rows.add(rowMap);
+        }
+
+        // 标记每题首 A
+        for (List<Map<String, Object>> bestCells : solvedCellsByProb.values()) {
+            for (Map<String, Object> cell : bestCells) {
+                cell.put("first_to_solve", true);
+            }
+        }
+
+        // 按 ICPC 规则排序：解题数降序，罚时升序，队名升序
+        rows.sort(Comparator
+                .comparingInt((Map<String, Object> r) -> toInt(r.get("num_solved"), 0)).reversed()
+                .thenComparingInt(r -> toInt(r.get("total_time"), 0))
+                .thenComparing(r -> strOrEmpty(r.get("team_name"))));
+
+        // 赋初始名次（后续 attachGroupsAndMedals 会在存在打星队时自动重算正式名次）
+        Integer prevSolved = null;
+        Integer prevTime = null;
+        int prevRank = 0;
+        for (int i = 0; i < rows.size(); i++) {
+            Map<String, Object> r = rows.get(i);
+            int s = toInt(r.get("num_solved"), 0);
+            int t = toInt(r.get("total_time"), 0);
+            int rank = (prevSolved != null && prevSolved == s && prevTime != null && prevTime == t)
+                    ? prevRank : (i + 1);
+            r.put("rank", rank);
+            prevSolved = s;
+            prevTime = t;
+            prevRank = rank;
+        }
+
+        Map<String, Object> stateMap = new LinkedHashMap<>();
+        if (ojState != null && !ojState.isEmpty()) {
+            stateMap.put("started", ojState.get("started"));
+            stateMap.put("frozen", ojState.get("frozen"));
+            stateMap.put("ended", ojState.get("ended"));
+            stateMap.put("thawed", ojState.get("thawed"));
+            stateMap.put("finalized", ojState.get("finalized"));
+        } else {
+            stateMap.put("started", ds.startedAt());
+            stateMap.put("frozen", ds.frozen() ? (ds.syncedAt() != null ? ds.syncedAt() : "frozen") : null);
+            stateMap.put("ended", null);
+            stateMap.put("thawed", null);
+            stateMap.put("finalized", null);
+        }
+
+        String contestTime = "";
+        if (ds.contestTimeSec() != null) {
+            int sec = Math.max(0, ds.contestTimeSec());
+            contestTime = String.format("%d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60);
+        }
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("rows", rows);
+        result.put("problems", problemList);
+        result.put("contest_time", contestTime);
+        result.put("state", stateMap);
+
+        if (contest != null) {
+            attachGroupsAndMedals(contest, result, null);
+        }
+        return result;
+    }
+
+    /**
+     * 为历史归档或旧缓存榜单补齐 has_submitted / submission_count 字段。
+     * 若传入了 archive（归档全量数据），优先从 archive.event_feed / archive.rollcall 中提取全量提交计数（含 CE/pending），
+     * 否则按 problems 中 num_judged + num_pending 补齐。
+     */
+    @SuppressWarnings("unchecked")
+    public void enrichSubmissionTracking(Map<String, Object> scoreboard, Map<String, Object> archive) {
+        if (scoreboard == null || !(scoreboard.get("rows") instanceof List<?> rawRows)) {
+            return;
+        }
+        boolean anyMissing = false;
+        for (Object rObj : rawRows) {
+            if (rObj instanceof Map<?, ?> rm
+                    && (rm.get("has_submitted") == null || rm.get("submission_count") == null)) {
+                anyMissing = true;
+                break;
+            }
+        }
+        if (!anyMissing) {
+            return;
+        }
+
+        Map<String, Integer> archiveSubCounts = extractArchiveSubmissionCounts(archive);
+        for (Object rObj : rawRows) {
+            if (!(rObj instanceof Map<?, ?> rawRow)) {
+                continue;
+            }
+            Map<String, Object> row = (Map<String, Object>) rawRow;
+            if (row.get("has_submitted") != null && row.get("submission_count") != null) {
+                continue;
+            }
+            String tid = strOrEmpty(row.get("team_id"));
+            int attemptSum = sumProblemsAttemptCount(row);
+            int archiveCount = archiveSubCounts.getOrDefault(tid, 0);
+            int count = Math.max(archiveCount, attemptSum);
+            if (row.get("submission_count") == null) {
+                row.put("submission_count", count);
+            }
+            if (row.get("has_submitted") == null) {
+                row.put("has_submitted", count > 0);
+            }
+        }
+    }
+
+    /** 从榜单 rows 中提取所有有提交队伍 ID 集合。 */
+    public static Set<String> extractSubmittedTeamIds(Map<String, Object> scoreboard) {
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        if (scoreboard == null || !(scoreboard.get("rows") instanceof List<?> rows)) {
+            return out;
+        }
+        for (Object rObj : rows) {
+            if (!(rObj instanceof Map<?, ?> row)) {
+                continue;
+            }
+            String tid = strOrEmpty(row.get("team_id"));
+            if (tid.isEmpty()) {
+                continue;
+            }
+            boolean hasSub = Boolean.TRUE.equals(row.get("has_submitted"))
+                    || toInt(row.get("submission_count"), 0) > 0
+                    || sumProblemsAttemptCount(row) > 0;
+            if (hasSub) {
+                out.add(tid);
+            }
+        }
+        return out;
+    }
+
+    private Map<String, Map<String, Object>> buildRegistrationDataMap(Contest contest) {
+        Map<String, Map<String, Object>> regMap = new LinkedHashMap<>();
+        if (contest == null || contestAccounts == null) {
+            return regMap;
+        }
+        List<ContestAccount> accounts = contestAccounts.findByContestId(contest.getId());
+        RegistrationForm form = contest.getFormId() != null && registrationForms != null
+                ? registrationForms.findById(contest.getFormId()).orElse(null)
+                : null;
+        for (ContestAccount acc : accounts) {
+            if (acc.getRegistrationId() != null && registrations != null) {
+                Registration reg = registrations.findById(acc.getRegistrationId()).orElse(null);
+                if (reg != null) {
+                    Map<String, Object> labeledData = new LinkedHashMap<>();
+                    if (form != null && form.getFields() != null && !form.getFields().isEmpty()) {
+                        for (Object fieldObj : form.getFields()) {
+                            if (!(fieldObj instanceof Map<?, ?> fieldDef)) {
+                                continue;
+                            }
+                            String fk = strOrEmpty(fieldDef.get("key"));
+                            String fl = fieldDef.get("label") != null ? String.valueOf(fieldDef.get("label")) : fk;
+                            Map<String, Object> regData = reg.getData() == null ? Map.of() : reg.getData();
+                            labeledData.put(fl, regData.getOrDefault(fk, ""));
+                        }
+                    } else if (reg.getData() != null) {
+                        labeledData.putAll(reg.getData());
+                    }
+                    regMap.put(acc.getUsername(), labeledData);
+                }
+            }
+        }
+        return regMap;
+    }
+
+    private static int sumProblemsAttemptCount(Map<?, ?> row) {
+        if (row == null || !(row.get("problems") instanceof List<?> probs)) {
+            return 0;
+        }
+        int sum = 0;
+        for (Object pObj : probs) {
+            if (pObj instanceof Map<?, ?> p) {
+                sum += Math.max(0, toInt(p.get("num_judged"), 0))
+                        + Math.max(0, toInt(p.get("num_pending"), 0));
+            }
+        }
+        return sum;
+    }
+
+    private static Map<String, Integer> extractArchiveSubmissionCounts(Map<String, Object> archive) {
+        Map<String, Integer> counts = new HashMap<>();
+        if (archive == null) {
+            return counts;
+        }
+        Object eventFeedObj = archive.get("event_feed");
+        if (eventFeedObj instanceof String ndjson && !ndjson.isBlank()) {
+            Map<String, String> teamBySubId = new LinkedHashMap<>();
+            int anonymousIdx = 0;
+            for (String line : ndjson.split("\\R")) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                try {
+                    Map<String, Object> ev = NDJSON_MAPPER.readValue(
+                            trimmed, new TypeReference<Map<String, Object>>() { });
+                    if (!"submissions".equals(ev.get("type"))) {
+                        continue;
+                    }
+                    if (!(ev.get("data") instanceof Map<?, ?> data)) {
+                        continue;
+                    }
+                    String teamId = strOrEmpty(data.get("team_id"));
+                    if (teamId.isEmpty()) {
+                        continue;
+                    }
+                    String subId = strOrEmpty(data.get("id"));
+                    if (subId.isEmpty()) {
+                        subId = "__anon_" + (anonymousIdx++);
+                    }
+                    teamBySubId.put(subId, teamId);
+                } catch (Exception ignored) {
+                }
+            }
+            for (String tid : teamBySubId.values()) {
+                counts.merge(tid, 1, Integer::sum);
+            }
+        }
+        if (counts.isEmpty() && archive.get("rollcall") instanceof Map<?, ?> rollcall
+                && rollcall.get("submissions") instanceof List<?> subs) {
+            for (Object sObj : subs) {
+                if (sObj instanceof Map<?, ?> sm) {
+                    String tid = strOrEmpty(sm.get("team_id"));
+                    if (!tid.isEmpty()) {
+                        counts.merge(tid, 1, Integer::sum);
+                    }
+                }
+            }
+        }
+        return counts;
     }
 
     // ==================== 奖牌计算 ====================

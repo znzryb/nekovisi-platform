@@ -18,6 +18,7 @@ import type {
   GenerateAccountsResult,
   GroupRoomMapping,
   IncrementalSyncResult,
+  LatestScoreboardResponse,
   ManualAssignSeatResult,
   MedalConfig,
   OjContestStatusResponse,
@@ -25,6 +26,7 @@ import type {
   PolygonImportResult,
   PushAllProblemsResult,
   PushTaskStatus,
+  ScoreboardAutoRefreshStatus,
   ScoreboardCacheResponse,
   ScoreboardData,
   SeatAssignmentsResponse,
@@ -275,6 +277,26 @@ export async function exportPrintTable(
 /** GET /api/contests/{id}/scoreboard */
 export function getScoreboard(id: number): Promise<ScoreboardData> {
   return request<ScoreboardData>(`/api/contests/${id}/scoreboard`)
+}
+
+/** GET /api/contests/{id}/scoreboard/latest?refresh=false */
+export function getLatestScoreboard(id: number, refresh = false): Promise<LatestScoreboardResponse> {
+  const qs = refresh ? '?refresh=true' : '?refresh=false'
+  return request<LatestScoreboardResponse>(`/api/contests/${id}/scoreboard/latest${qs}`)
+}
+
+/** PUT /api/contests/{id}/scoreboard/auto-refresh */
+export function updateScoreboardAutoRefresh(
+  id: number,
+  payload: { enabled: boolean; interval_sec?: number },
+): Promise<{ ok: boolean; auto_refresh: ScoreboardAutoRefreshStatus }> {
+  return request<{ ok: boolean; auto_refresh: ScoreboardAutoRefreshStatus }>(
+    `/api/contests/${id}/scoreboard/auto-refresh`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  )
 }
 
 /** POST /api/contests/{id}/scoreboard/fetch */

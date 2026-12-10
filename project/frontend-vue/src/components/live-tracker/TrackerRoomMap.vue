@@ -107,7 +107,7 @@ const selectedSeatInfo = computed(() => {
     <MapPin class="size-8 text-muted-foreground/50" />
     <p class="text-sm font-medium">当前数据源未绑定本地 2D 机房平面图</p>
     <p class="max-w-md text-xs text-muted-foreground">
-      仅绑定 ContestHelper「本地比赛」且完成座位分配后，此处会按真实机房网格比例自动渲染 2D 座位图并高亮待送气球/棒棒糖的机位。
+      仅绑定 ContestHelper「平台比赛」且完成座位分配后，此处会按真实机房网格比例自动渲染 2D 座位图并高亮待送气球/棒棒糖的机位。
     </p>
   </div>
 

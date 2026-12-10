@@ -7,12 +7,13 @@ import { clearRoomVolunteers, deleteRoomVolunteer, upsertRoomVolunteers } from '
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { buildRoomVolunteerGroups } from '@/lib/liveTrackerEngine'
-import type { LiveTrackerRoomVolunteer } from '@/types/liveTracker'
+import type { LiveTrackerRoomVolunteer, TrackerSourceType } from '@/types/liveTracker'
 
 const props = defineProps<{
   sessionId: number
   knownRooms: string[]
   volunteers: LiveTrackerRoomVolunteer[]
+  sourceType?: TrackerSourceType
 }>()
 
 const emit = defineEmits<{
@@ -186,7 +187,12 @@ async function handleClearAll() {
         v-if="roomGroups.length === 0"
         class="rounded-lg border border-dashed px-3 py-4 text-center text-xs text-muted-foreground"
       >
-        暂未检测到已知机房或绑定记录；可先导入座位表，或在下方直接输入房号（如 242）添加志愿者。
+        <template v-if="sourceType === 'contest'">
+          暂未检测到该平台比赛的关联机房或绑定记录；可前往「比赛管理 → 座位分配」关联机房，或在下方直接输入房号（如 242）添加志愿者。
+        </template>
+        <template v-else>
+          暂未检测到已知机房或绑定记录；可先导入座位表，或在下方直接输入房号（如 242）添加志愿者。
+        </template>
       </div>
 
       <div v-else class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">

@@ -40,6 +40,18 @@ public class ContestListItemResponse {
     @JsonProperty("freeze_duration")
     private String freezeDuration;
 
+    @JsonProperty("form_id")
+    private Long formId;
+
+    @JsonProperty("oj_config_id")
+    private Long ojConfigId;
+
+    @JsonProperty("oj_contest_id")
+    private String ojContestId;
+
+    @JsonProperty("has_oj")
+    private boolean hasOj;
+
     /** 静态工厂：纯字段映射 + 表单名（避免 N+1 必传 formName null） */
     public static ContestListItemResponse fromContest(Contest c, String formName, long registrationCount) {
         ContestListItemResponse r = new ContestListItemResponse();
@@ -51,6 +63,12 @@ public class ContestListItemResponse {
         r.createdAt = c.getCreatedAt();
         r.duration = c.getDuration();
         r.freezeDuration = c.getFreezeDuration();
+        r.formId = c.getFormId();
+        r.ojConfigId = c.getOjConfigId();
+        r.ojContestId = c.getOjContestId();
+        r.hasOj = c.getOjConfigId() != null
+                && c.getOjContestId() != null
+                && !c.getOjContestId().isBlank();
         return r;
     }
 

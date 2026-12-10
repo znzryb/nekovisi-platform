@@ -145,7 +145,7 @@ async function handleCreate() {
     payload.rollcall_slot = selectedSlot.value
   } else if (sourceType.value === 'contest') {
     if (!selectedContestId.value) {
-      toast.error('请选择一个本地比赛')
+      toast.error('请选择一个平台比赛')
       return
     }
     payload.contest_id = selectedContestId.value
@@ -224,7 +224,7 @@ async function handleCreate() {
             >
               <div class="flex items-center gap-1.5 text-sm font-medium">
                 <Database class="size-4 text-emerald-600" />
-                本地比赛（带 2D 排座）
+                平台比赛（带 2D 排座）
               </div>
               <span class="text-xs text-muted-foreground">自动关联机房、座号、2D 平面图高亮与组别</span>
             </button>
@@ -276,9 +276,9 @@ async function handleCreate() {
             </div>
           </div>
 
-          <!-- 本地比赛选择 -->
+          <!-- 平台比赛选择 -->
           <div v-else-if="sourceType === 'contest'" class="space-y-2">
-            <label class="text-xs font-medium text-muted-foreground">选择 ContestHelper 本地比赛</label>
+            <label class="text-xs font-medium text-muted-foreground">选择平台比赛</label>
             <select
               v-model="selectedContestId"
               class="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"

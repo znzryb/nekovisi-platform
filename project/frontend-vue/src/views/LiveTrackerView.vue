@@ -72,6 +72,7 @@ import type {
   LiveTrackerRoomVolunteer,
   LiveTrackerSession,
   LiveTrackerTask,
+  PlatformSeatSummary,
   TaskStatus,
 } from '@/types/liveTracker'
 
@@ -85,6 +86,9 @@ const dataset = ref<LiveTrackerDataset | null>(null)
 const persistedTasks = ref<LiveTrackerTask[]>([])
 const pushLogs = ref<LiveTrackerPushLog[]>([])
 const roomVolunteers = ref<LiveTrackerRoomVolunteer[]>([])
+const hasCustomSeatMap = ref(false)
+const datasetHasOjData = ref(true)
+const platformSeatSummary = ref<PlatformSeatSummary | null>(null)
 
 const loadingList = ref(true)
 const loadingState = ref(false)
@@ -142,7 +146,54 @@ const emergencyBusy = ref(false)
 const isScrubbingTimeline = ref(false)
 let warnedMissingTestGroupSessionId: number | null = null
 
-const knownRooms = computed(() => extractKnownRooms(dataset.value))
+const knownRooms = computed(() => {
+  const fromDataset = extractKnownRooms(dataset.value)
+  const fromSummary = platformSeatSummary.value?.room_names ?? []
+  if (fromSummary.length === 0) return fromDataset
+  const merged = new Set<string>(fromDataset)
+  for (const roomName of fromSummary) {
+    const trimmed = roomName.trim()
+    if (trimmed) merged.add(trimmed)
+  }
+  return [...merged]
+})
+
+function formatSessionOptionLabel(s: LiveTrackerSession): string {
+  if (s.source_type === 'contest') return `[平台比赛] ${s.title}`
+  if (s.source_type === 'oj_direct') {
+    return `[OJ直连${s.oj_contest_id ? ` · ${s.oj_contest_id}` : ''}] ${s.title}`
+  }
+  return `[滚榜槽位 ${s.rollcall_slot ?? '?'}] ${s.title}`
+}
+
+const sourceBadge = computed(() => {
+  const s = activeSession.value
+  if (!s) return null
+  if (s.source_type === 'contest') {
+    const contestLabel = platformSeatSummary.value
+      ? `${platformSeatSummary.value.contest_name} (#${platformSeatSummary.value.contest_id})`
+      : s.contest_id
+        ? `比赛 #${s.contest_id}`
+        : '平台比赛'
+    return {
+      text: '平台比赛 · 自动同步榜单',
+      className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
+      title: `绑定平台比赛：${contestLabel}`,
+    }
+  }
+  if (s.source_type === 'oj_direct') {
+    return {
+      text: `OJ 直连${s.oj_contest_id ? ` (${s.oj_contest_id})` : ''}`,
+      className: 'bg-blue-500/15 text-blue-700 dark:text-blue-300',
+      title: `OJ 直连 DOMjudge${s.oj_contest_id ? ` · 比赛 ID: ${s.oj_contest_id}` : ''}`,
+    }
+  }
+  return {
+    text: `滚榜槽位 #${s.rollcall_slot ?? '?'}`,
+    className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+    title: `复用滚榜离线槽位 #${s.rollcall_slot ?? '?'}`,
+  }
+})
 
 const cursorProgressPct = computed(() => {
   const max = maxDurationSec.value
@@ -279,6 +330,47 @@ const seatCoverage = computed(() => {
   }
 })
 
+const seatButtonState = computed(() => {
+  const s = activeSession.value
+  if (s?.source_type === 'contest') {
+    if (hasCustomSeatMap.value) {
+      return {
+        iconClass: 'text-amber-600',
+        label: `自定义座位表覆盖 (${seatCoverage.value.mapped}/${seatCoverage.value.total} · ${seatCoverage.value.rooms}机房)`,
+      }
+    }
+    const assigned =
+      seatCoverage.value.mapped > 0
+        ? seatCoverage.value.mapped
+        : (platformSeatSummary.value?.assigned_count ?? 0)
+    const total =
+      seatCoverage.value.total > 0
+        ? seatCoverage.value.total
+        : (platformSeatSummary.value?.total_participants ?? 0)
+    const rooms =
+      seatCoverage.value.rooms > 0
+        ? seatCoverage.value.rooms
+        : (platformSeatSummary.value?.room_count ?? 0)
+    if (assigned > 0) {
+      return {
+        iconClass: 'text-emerald-600',
+        label: `平台排座 (${assigned}/${total} · ${rooms}机房)`,
+      }
+    }
+    return {
+      iconClass: 'text-amber-600',
+      label: '平台未排座（可管理/导入）',
+    }
+  }
+  return {
+    iconClass: seatCoverage.value.mapped > 0 ? 'text-emerald-600' : 'text-amber-600',
+    label:
+      seatCoverage.value.mapped > 0
+        ? `座位表 (${seatCoverage.value.mapped}/${seatCoverage.value.total} · ${seatCoverage.value.rooms}机房)`
+        : '导入座位表',
+  }
+})
+
 const taskCounts = computed(() => {
   const list = activeTasks.value
   return {
@@ -338,6 +430,9 @@ async function loadState(id: number, silent = false) {
     persistedTasks.value = res.tasks ?? []
     pushLogs.value = res.push_logs ?? []
     roomVolunteers.value = res.room_volunteers ?? []
+    hasCustomSeatMap.value = Boolean(res.has_custom_seat_map)
+    datasetHasOjData.value = res.dataset_has_oj_data ?? true
+    platformSeatSummary.value = res.platform_seat_summary ?? null
 
     // 更新列表中的摘要
     const idx = sessions.value.findIndex((s) => s.id === res.session.id)
@@ -406,6 +501,9 @@ watch(activeSessionId, (id) => {
     persistedTasks.value = []
     pushLogs.value = []
     roomVolunteers.value = []
+    hasCustomSeatMap.value = false
+    datasetHasOjData.value = true
+    platformSeatSummary.value = null
     botStatus.value = null
   }
 })
@@ -968,7 +1066,7 @@ function onSessionCreated(s: LiveTrackerSession) {
           <Radio class="size-5" />
         </div>
         <div class="min-w-0">
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <h1 class="truncate text-base font-semibold">实时榜单跟踪与派发任务</h1>
             <span
               v-if="activeSession"
@@ -989,6 +1087,14 @@ function onSessionCreated(s: LiveTrackerSession) {
                     : '实时手动模式'
               }}
             </span>
+            <span
+              v-if="sourceBadge"
+              class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+              :class="sourceBadge.className"
+              :title="sourceBadge.title"
+            >
+              {{ sourceBadge.text }}
+            </span>
           </div>
           <p class="text-xs text-muted-foreground">
             首 A 气球与过题棒棒糖实时跟踪 · 机房值守志愿者自动 @ 派单 · QQ 群回复核销（👌=配送中 · 👍=已送达）
@@ -1000,10 +1106,10 @@ function onSessionCreated(s: LiveTrackerSession) {
         <select
           v-if="sessions.length > 0"
           v-model="activeSessionId"
-          class="h-8 max-w-60 rounded-md border border-input bg-background px-2.5 text-xs font-medium"
+          class="h-8 max-w-80 rounded-md border border-input bg-background px-2.5 text-xs font-medium sm:max-w-96"
         >
           <option v-for="s in sessions" :key="s.id" :value="s.id">
-            {{ s.title }}
+            {{ formatSessionOptionLabel(s) }}
           </option>
         </select>
 
@@ -1160,6 +1266,9 @@ function onSessionCreated(s: LiveTrackerSession) {
           <div class="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
             <span v-if="dataset">
               {{ dataset.contest_name }} · {{ dataset.teams.length }} 队 · {{ dataset.problems.length }} 题 · {{ dataset.submissions.length }} 提交
+              <template v-if="!datasetHasOjData && activeSession.source_type === 'contest'">
+                （OJ 尚未拉通，已加载平台机房与排座）
+              </template>
             </span>
             <span v-if="activeSession.last_error" class="flex items-center gap-1 text-destructive">
               <AlertTriangle class="size-3.5" />
@@ -1214,18 +1323,14 @@ function onSessionCreated(s: LiveTrackerSession) {
               v-if="activeSession.source_type === 'rollcall_slot'"
               class="rounded bg-blue-500/10 px-2 py-0.5 text-[11px] text-blue-700 dark:text-blue-300"
             >
-              当前为历史离线槽位；正式赛请点「新建追踪会话」选本地比赛或 OJ 直连，默认每 10 秒自动实时拉取 DOMjudge
+              当前为历史离线槽位；正式赛请点「新建追踪会话」选平台比赛或 OJ 直连，默认每 10 秒自动实时拉取 DOMjudge
             </span>
           </div>
 
           <div class="flex items-center gap-1.5">
             <Button variant="outline" size="sm" class="h-7 text-xs" @click="seatMapOpen = true">
-              <MapPin class="mr-1 size-3" :class="seatCoverage.mapped > 0 ? 'text-emerald-600' : 'text-amber-600'" />
-              {{
-                seatCoverage.mapped > 0
-                  ? `座位表 (${seatCoverage.mapped}/${seatCoverage.total} · ${seatCoverage.rooms}机房)`
-                  : '导入座位表'
-              }}
+              <MapPin class="mr-1 size-3" :class="seatButtonState.iconClass" />
+              {{ seatButtonState.label }}
             </Button>
             <Button variant="outline" size="sm" class="h-7 text-xs" :disabled="sendingQuickTest" @click="handleQuickTestNotify">
               <Loader2 v-if="sendingQuickTest" class="mr-1 size-3 animate-spin" />
@@ -1416,6 +1521,7 @@ function onSessionCreated(s: LiveTrackerSession) {
         :session-id="activeSession.id"
         :known-rooms="knownRooms"
         :volunteers="roomVolunteers"
+        :source-type="activeSession.source_type"
         @updated="handleRoomVolunteersUpdated"
       />
 
@@ -1757,6 +1863,10 @@ function onSessionCreated(s: LiveTrackerSession) {
       :mapped-count="seatCoverage.mapped"
       :total-teams="seatCoverage.total"
       :linked-room-count="seatCoverage.rooms"
+      :source-type="activeSession.source_type"
+      :contest-id="activeSession.contest_id"
+      :has-custom-seat-map="hasCustomSeatMap"
+      :platform-seat-summary="platformSeatSummary"
       @updated="activeSessionId && loadState(activeSessionId, true)"
     />
 

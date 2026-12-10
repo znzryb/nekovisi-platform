@@ -68,6 +68,8 @@ public class ContestsController {
     private final PushVerifyService pushVerifyService;
     private final ScoreboardService scoreboardService;
     private final ScoreboardCacheService scoreboardCacheService;
+    private final ContestScoreboardStoreService contestScoreboardStoreService;
+    private final ContestScoreboardAutoRefreshScheduler scoreboardAutoRefreshScheduler;
     private final EventFeedService eventFeedService;
     private final MockContestService mockContestService;
     private final ResolverService resolverService;
@@ -99,6 +101,8 @@ public class ContestsController {
                               PushVerifyService pushVerifyService,
                               ScoreboardService scoreboardService,
                               ScoreboardCacheService scoreboardCacheService,
+                              ContestScoreboardStoreService contestScoreboardStoreService,
+                              ContestScoreboardAutoRefreshScheduler scoreboardAutoRefreshScheduler,
                               EventFeedService eventFeedService,
                               MockContestService mockContestService,
                               ResolverService resolverService,
@@ -133,6 +137,8 @@ public class ContestsController {
         this.pushVerifyService = pushVerifyService;
         this.scoreboardService = scoreboardService;
         this.scoreboardCacheService = scoreboardCacheService;
+        this.contestScoreboardStoreService = contestScoreboardStoreService;
+        this.scoreboardAutoRefreshScheduler = scoreboardAutoRefreshScheduler;
         this.eventFeedService = eventFeedService;
         this.mockContestService = mockContestService;
         this.resolverService = resolverService;
@@ -527,16 +533,29 @@ public class ContestsController {
                 if (!pushTaskService.startCleanupTask(contestId)) {
                     throw ApiException.conflict("上一次清理任务尚未结束，请等待任务停止后重试");
                 }
+                notifyScoreboardStoreStatusChanged(contest, "archiving");
                 return buildContestResponse(contest);
             } else {
                 pushTaskService.archiveContest(contestId);
-                return buildContestResponse(requireContest(contestId));
+                Contest archivedContest = requireContest(contestId);
+                notifyScoreboardStoreStatusChanged(archivedContest, "archived");
+                return buildContestResponse(archivedContest);
             }
         }
         contest.setStatus(data.getStatus());
         contest.setUpdatedAt(LocalDateTime.now());
         contests.save(contest);
+        notifyScoreboardStoreStatusChanged(contest, data.getStatus());
         return buildContestResponse(contest);
+    }
+
+    private void notifyScoreboardStoreStatusChanged(Contest contest, String newStatus) {
+        try {
+            contestScoreboardStoreService.onContestStatusChanged(contest, newStatus);
+        } catch (Exception e) {
+            log.warn("[Contests] 联动更新榜单自动更新状态失败 contestId={} newStatus={} cause={}",
+                    contest.getId(), newStatus, e.getMessage());
+        }
     }
 
     /**
@@ -1175,6 +1194,7 @@ public class ContestsController {
         if (recommended == null || !List.of("preparing", "running", "finished").contains(recommended)) {
             throw ApiException.badRequest("DOMjudge 尚未创建正赛或无法获取比赛状态");
         }
+        final boolean[] statusChanged = {false};
         Contest updated = transactionTemplate.execute(st -> {
             Contest locked = contests.findLockedById(contestId).orElseThrow(() -> ApiException.notFound("比赛不存在"));
             if (List.of("archiving", "archived").contains(locked.getStatus())) {
@@ -1184,9 +1204,13 @@ public class ContestsController {
                 locked.setStatus(recommended);
                 locked.setUpdatedAt(LocalDateTime.now());
                 locked = contests.save(locked);
+                statusChanged[0] = true;
             }
             return locked;
         });
+        if (statusChanged[0]) {
+            notifyScoreboardStoreStatusChanged(updated, recommended);
+        }
         return buildContestResponse(updated);
     }
 
@@ -1502,9 +1526,15 @@ public class ContestsController {
     }
 
     /** 从不可变归档档案中读取终榜（兼容历史未写入 medal/group 的旧归档） */
-    @SuppressWarnings("unchecked")
     private Map<String, Object> loadArchivedScoreboard(Contest contest, Map<String, Object> medalConfigOverride) {
-        Map<String, Object> archive = contestArchiveService.read(contest.getId());
+        return loadArchivedScoreboard(contest, contestArchiveService.read(contest.getId()), medalConfigOverride);
+    }
+
+    /** 复用已读取的 archive 对象组装终榜，避免重复读盘与 SHA-256 校验 */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> loadArchivedScoreboard(Contest contest,
+                                                       Map<String, Object> archive,
+                                                       Map<String, Object> medalConfigOverride) {
         Object rawSb = archive.get("scoreboard");
         if (!(rawSb instanceof Map<?, ?> sbMap)) {
             throw ApiException.notFound("该已归档比赛未包含终榜数据");
@@ -1514,8 +1544,214 @@ public class ContestsController {
         if (needsRecalc) {
             scoreboardService.attachGroupsAndMedals(contest, copy, medalConfigOverride);
         }
+        scoreboardService.enrichSubmissionTracking(copy, archive);
         copy.put("archived", true);
         return copy;
+    }
+
+    /**
+     * 按比赛生命周期智能读取最新榜单（含降级兜底、抓取时间与自动更新状态）。
+     *
+     * <ul>
+     *   <li>archiving / archived：仅读取不可变归档终榜，绝不请求 OJ</li>
+     *   <li>finished 且 !refresh 且本地已有最新榜单存储：秒读本地存储</li>
+     *   <li>其余情况：实时向 OJ 拉取并原子落盘；OJ 不可达时自动降级读取本地存储或既有缓存</li>
+     * </ul>
+     */
+    @GetMapping("/{contestId}/scoreboard/latest")
+    public Map<String, Object> getLatestScoreboard(@PathVariable Long contestId,
+                                                   @RequestParam(defaultValue = "false") boolean refresh) {
+        Contest contest = requireContest(contestId);
+        String status = contest.getStatus();
+        boolean delegated = scoreboardAutoRefreshScheduler.isDelegatedToLiveTracker(contestId);
+
+        // 1. archiving / archived：绝不联系 OJ，直接读归档终榜
+        if ("archiving".equals(status) || "archived".equals(status)) {
+            try {
+                Map<String, Object> archive = contestArchiveService.read(contestId);
+                Map<String, Object> archivedSb = loadArchivedScoreboard(contest, archive, null);
+                String savedAt = archive.get("saved_at") == null ? null : String.valueOf(archive.get("saved_at"));
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("scoreboard", archivedSb);
+                out.put("source", "archived");
+                out.put("from_cache", true);
+                out.put("archived", true);
+                out.put("stale_fallback", false);
+                out.put("fetched_at", savedAt);
+                out.put("has_pending", false);
+                out.put("warning", null);
+                out.put("auto_refresh", contestScoreboardStoreService.getAutoRefreshStatus(contest, false));
+                return out;
+            } catch (ApiException e) {
+                if ("archiving".equals(status)) {
+                    Optional<ContestScoreboardStoreService.StoredScoreboard> localDuringArchive =
+                            contestScoreboardStoreService.loadLatest(contestId);
+                    if (localDuringArchive.isPresent()) {
+                        var stored = localDuringArchive.get();
+                        Map<String, Object> sb = new LinkedHashMap<>(stored.scoreboard());
+                        scoreboardService.enrichSubmissionTracking(sb, null);
+                        Map<String, Object> meta = stored.meta();
+                        Map<String, Object> out = new LinkedHashMap<>();
+                        out.put("scoreboard", sb);
+                        out.put("source", meta.get("source"));
+                        out.put("from_cache", true);
+                        out.put("archived", true);
+                        out.put("stale_fallback", false);
+                        out.put("fetched_at", meta.get("fetched_at"));
+                        out.put("has_pending", Boolean.TRUE.equals(meta.get("has_pending")));
+                        out.put("warning", null);
+                        out.put("auto_refresh", contestScoreboardStoreService.getAutoRefreshStatus(contest, false));
+                        return out;
+                    }
+                }
+                throw e;
+            }
+        }
+
+        // 2. finished 且 !refresh 且本地已有最新榜单存储：秒读本地
+        if ("finished".equals(status) && !refresh) {
+            Optional<ContestScoreboardStoreService.StoredScoreboard> storedOpt =
+                    contestScoreboardStoreService.loadLatest(contestId);
+            if (storedOpt.isPresent()) {
+                var stored = storedOpt.get();
+                Map<String, Object> sb = new LinkedHashMap<>(stored.scoreboard());
+                scoreboardService.enrichSubmissionTracking(sb, null);
+                Map<String, Object> meta = stored.meta();
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("scoreboard", sb);
+                out.put("source", meta.get("source"));
+                out.put("from_cache", true);
+                out.put("archived", false);
+                out.put("stale_fallback", false);
+                out.put("fetched_at", meta.get("fetched_at"));
+                out.put("has_pending", Boolean.TRUE.equals(meta.get("has_pending")));
+                out.put("warning", null);
+                out.put("auto_refresh", contestScoreboardStoreService.getAutoRefreshStatus(contest, delegated));
+                return out;
+            }
+        }
+
+        // 3. running / preparing，或 refresh=true，或本地无存储：校验 OJ 关联后尝试实时拉取
+        if (!ContestScoreboardStoreService.hasOjBinding(contest)) {
+            throw ApiException.badRequest("比赛未关联 OJ，暂无榜单数据");
+        }
+
+        try {
+            Map<String, Object> sb = scoreboardService.buildScoreboardDataWithSubmissionTracking(contestId);
+            Set<String> submittedTeamIds = ScoreboardService.extractSubmittedTeamIds(sb);
+            String src = refresh ? "manual_refresh" : "oj_live";
+            Map<String, Object> meta = contestScoreboardStoreService.saveLatest(contestId, sb, src, submittedTeamIds);
+            contestScoreboardStoreService.evaluateAndAutoStopIfTerminal(contest, sb);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("scoreboard", sb);
+            out.put("source", meta.get("source"));
+            out.put("from_cache", false);
+            out.put("archived", false);
+            out.put("stale_fallback", false);
+            out.put("fetched_at", meta.get("fetched_at"));
+            out.put("has_pending", Boolean.TRUE.equals(meta.get("has_pending")));
+            out.put("warning", null);
+            out.put("auto_refresh", contestScoreboardStoreService.getAutoRefreshStatus(contest, delegated));
+            return out;
+        } catch (Exception e) {
+            contestScoreboardStoreService.recordAttemptFailure(contestId, e.getMessage());
+
+            // 降级 1：本地最新榜单存储
+            Optional<ContestScoreboardStoreService.StoredScoreboard> fallbackLatest =
+                    contestScoreboardStoreService.loadLatest(contestId);
+            if (fallbackLatest.isPresent()) {
+                var stored = fallbackLatest.get();
+                Map<String, Object> sb = new LinkedHashMap<>(stored.scoreboard());
+                scoreboardService.enrichSubmissionTracking(sb, null);
+                Map<String, Object> meta = stored.meta();
+                String fetchedAt = meta.get("fetched_at") == null ? "未知时间" : String.valueOf(meta.get("fetched_at"));
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("scoreboard", sb);
+                out.put("source", meta.get("source"));
+                out.put("from_cache", true);
+                out.put("archived", false);
+                out.put("stale_fallback", true);
+                out.put("fetched_at", meta.get("fetched_at"));
+                out.put("has_pending", Boolean.TRUE.equals(meta.get("has_pending")));
+                out.put("warning", "无法连接 OJ，当前显示本地缓存榜单（抓取于 " + fetchedAt + "）");
+                out.put("auto_refresh", contestScoreboardStoreService.getAutoRefreshStatus(contest, delegated));
+                return out;
+            }
+
+            // 降级 2：Resolver 缓存（last_good / draft）
+            Map<String, Object> cacheStatus = scoreboardCacheService.loadCacheStatus(contestId);
+            if (cacheStatus.get("scoreboard") instanceof Map<?, ?> cachedSbRaw) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> cachedSb = new LinkedHashMap<>((Map<String, Object>) cachedSbRaw);
+                scoreboardService.enrichSubmissionTracking(cachedSb, null);
+                String curDef = String.valueOf(cacheStatus.get("current_default"));
+                String fetchedAt = null;
+                if (cacheStatus.get(curDef) instanceof Map<?, ?> cm && cm.get("created_at") != null) {
+                    fetchedAt = String.valueOf(cm.get("created_at"));
+                }
+                String displayTime = (fetchedAt == null || fetchedAt.isBlank()) ? "未知时间" : fetchedAt;
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("scoreboard", cachedSb);
+                out.put("source", "resolver_" + curDef);
+                out.put("from_cache", true);
+                out.put("archived", false);
+                out.put("stale_fallback", true);
+                out.put("fetched_at", fetchedAt);
+                out.put("has_pending", ContestScoreboardStoreService.computeHasPending(cachedSb));
+                out.put("warning", "无法连接 OJ，当前显示本地缓存榜单（抓取于 " + displayTime + "）");
+                out.put("auto_refresh", contestScoreboardStoreService.getAutoRefreshStatus(contest, delegated));
+                return out;
+            }
+
+            if (e instanceof IllegalArgumentException iae) {
+                throw ApiException.badRequest(iae.getMessage());
+            }
+            if (e instanceof ApiException ae) {
+                throw ae;
+            }
+            throw ApiException.badGateway(e, log);
+        }
+    }
+
+    @GetMapping("/{contestId}/scoreboard/auto-refresh")
+    public Map<String, Object> getScoreboardAutoRefresh(@PathVariable Long contestId) {
+        Contest contest = requireContest(contestId);
+        boolean delegated = scoreboardAutoRefreshScheduler.isDelegatedToLiveTracker(contestId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("auto_refresh", contestScoreboardStoreService.getAutoRefreshStatus(contest, delegated));
+        out.put("latest_store", contestScoreboardStoreService.getLatestSummary(contestId));
+        return out;
+    }
+
+    @PutMapping("/{contestId}/scoreboard/auto-refresh")
+    public Map<String, Object> updateScoreboardAutoRefresh(@PathVariable Long contestId,
+                                                           @RequestBody(required = false) Map<String, Object> body) {
+        Contest contest = requireContest(contestId);
+        Boolean enabled = null;
+        Integer intervalSec = null;
+        if (body != null) {
+            if (body.get("enabled") instanceof Boolean b) {
+                enabled = b;
+            } else if (body.get("enabled") != null) {
+                enabled = Boolean.parseBoolean(String.valueOf(body.get("enabled")));
+            }
+            if (body.get("interval_sec") instanceof Number n) {
+                intervalSec = n.intValue();
+            } else if (body.get("interval_sec") != null && !String.valueOf(body.get("interval_sec")).isBlank()) {
+                try {
+                    intervalSec = Integer.parseInt(String.valueOf(body.get("interval_sec")).trim());
+                } catch (NumberFormatException e) {
+                    throw ApiException.badRequest("interval_sec 必须是整数");
+                }
+            }
+        }
+        contestScoreboardStoreService.updateAutoRefreshConfig(contest, enabled, intervalSec);
+        boolean delegated = scoreboardAutoRefreshScheduler.isDelegatedToLiveTracker(contestId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("auto_refresh", contestScoreboardStoreService.getAutoRefreshStatus(contest, delegated));
+        return out;
     }
 
     /** 对 scoreboard 数据应用奖牌计算 — 对应 _apply_medals_to_scoreboard */
@@ -1542,16 +1778,22 @@ public class ContestsController {
     public Map<String, Object> fetchRealScoreboard(
             @PathVariable Long contestId,
             @RequestParam(name = "allow_pending", defaultValue = "false") boolean allowPending) {
-        requireContest(contestId);
+        Contest contest = requireContest(contestId);
         try {
             OjScoreboardBase.RawScoreboardData raw = scoreboardService.fetchScoreboardFromOj(contestId, false);
-            Map<String, Object> payload = scoreboardService.buildScoreboardData(contestId, false, raw);
-            applyMedalsToScoreboard(contestId, payload);
+            Map<String, Object> payload = scoreboardService.buildScoreboardDataWithSubmissionTracking(contestId, false, raw);
             Map<String, Object> rendered = eventFeedService.renderEventFeed(contestId, raw, allowPending);
             @SuppressWarnings("unchecked")
             List<String> warnings = rendered.get("warnings") instanceof List<?> l
                     ? (List<String>) l : new ArrayList<>();
             scoreboardCacheService.saveDraft(contestId, payload, String.valueOf(rendered.get("content")), warnings);
+            try {
+                Set<String> submittedTeamIds = ScoreboardService.extractSubmittedTeamIds(payload);
+                contestScoreboardStoreService.saveLatest(contestId, payload, "scoreboard_fetch", submittedTeamIds);
+                contestScoreboardStoreService.evaluateAndAutoStopIfTerminal(contest, payload);
+            } catch (Exception storeEx) {
+                log.warn("[Contests] 同步更新比赛最新榜单存储失败 contestId={} cause={}", contestId, storeEx.getMessage());
+            }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("source", "draft");
             out.put("scoreboard", payload);
@@ -1576,7 +1818,12 @@ public class ContestsController {
 
     @GetMapping("/{contestId}/scoreboard/cache")
     public Map<String, Object> getScoreboardCache(@PathVariable Long contestId) {
-        return scoreboardCacheService.loadCacheStatus(contestId);
+        Contest contest = requireContest(contestId);
+        Map<String, Object> out = new LinkedHashMap<>(scoreboardCacheService.loadCacheStatus(contestId));
+        boolean delegated = scoreboardAutoRefreshScheduler.isDelegatedToLiveTracker(contestId);
+        out.put("auto_refresh", contestScoreboardStoreService.getAutoRefreshStatus(contest, delegated));
+        out.put("latest_store", contestScoreboardStoreService.getLatestSummary(contestId));
+        return out;
     }
 
     @PostMapping("/{contestId}/scoreboard/restore-last-good")

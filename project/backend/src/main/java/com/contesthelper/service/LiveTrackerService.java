@@ -56,8 +56,12 @@ public class LiveTrackerService {
     private final DomjudgeClient domjudgeClient;
     private final RollcallSlotService rollcallSlotService;
     private final LiveTrackerBotService botService;
+    private final ScoreboardService scoreboardService;
+    private final ContestScoreboardStoreService contestScoreboardStoreService;
 
     private final ConcurrentHashMap<Long, Object> sessionLocks = new ConcurrentHashMap<>();
+    /** 最近一次从 DOMjudge 拉取的 /state 原始状态（sessionId -> {started,frozen,ended,thawed,finalized}） */
+    private final ConcurrentHashMap<Long, Map<String, Object>> lastFetchedOjStateBySession = new ConcurrentHashMap<>();
     /** 急停熔断标记：按下急停后立即打断正在进行的推送循环 */
     private final ConcurrentHashMap<Long, java.util.concurrent.atomic.AtomicBoolean> emergencyStopFlags = new ConcurrentHashMap<>();
     /** 积压提醒冷却时间戳（sessionId -> 上次发送积压提醒的 UTC 时间） */
@@ -88,7 +92,9 @@ public class LiveTrackerService {
                               SeatAssignmentRepository seatAssignments,
                               DomjudgeClient domjudgeClient,
                               RollcallSlotService rollcallSlotService,
-                              LiveTrackerBotService botService) {
+                              LiveTrackerBotService botService,
+                              ScoreboardService scoreboardService,
+                              ContestScoreboardStoreService contestScoreboardStoreService) {
         this.props = props;
         this.mapper = mapper;
         this.sessions = sessions;
@@ -107,6 +113,8 @@ public class LiveTrackerService {
         this.domjudgeClient = domjudgeClient;
         this.rollcallSlotService = rollcallSlotService;
         this.botService = botService;
+        this.scoreboardService = scoreboardService;
+        this.contestScoreboardStoreService = contestScoreboardStoreService;
     }
 
     void setEmojiSwitchDelayMs(long delayMs) {
@@ -144,8 +152,8 @@ public class LiveTrackerService {
 
         switch (sourceType) {
             case "contest" -> {
-                if (contestId == null) throw ApiException.badRequest("请选择本地比赛");
-                Contest c = contests.findById(contestId).orElseThrow(() -> ApiException.badRequest("本地比赛不存在"));
+                if (contestId == null) throw ApiException.badRequest("请选择平台比赛");
+                Contest c = contests.findById(contestId).orElseThrow(() -> ApiException.badRequest("平台比赛不存在"));
                 ojConfigId = c.getOjConfigId();
                 ojContestId = c.getOjContestId() == null ? "" : c.getOjContestId();
                 if (autoTitle.isEmpty()) autoTitle = c.getName() + " · 实时追踪";
@@ -310,6 +318,7 @@ public class LiveTrackerService {
             sessions.deleteById(id);
             lastBacklogRemindAt.remove(id);
             remindedOverdueTaskIds.remove(id);
+            lastFetchedOjStateBySession.remove(id);
             clearEmojiStateForSession(id);
             deleteSessionDir(id);
         }
@@ -357,6 +366,11 @@ public class LiveTrackerService {
                 s.setDataRevision(s.getDataRevision() + 1);
                 s.setUpdatedAt(now);
                 s = sessions.save(s);
+
+                // 平台比赛同步成功时被动回写比赛最新榜单存储（不重复打 OJ，异常隔离不影响追踪主流程）
+                if ("contest".equals(s.getSourceType()) && s.getContestId() != null) {
+                    writeBackContestLatestScoreboard(s, ds);
+                }
 
                 ReconcileSummary summary = "live".equals(s.getMode())
                         ? reconcileTasks(s, ds)
@@ -703,18 +717,54 @@ public class LiveTrackerService {
 
     public Map<String, Object> getSessionState(Long id) {
         LiveTrackerSession s = getSession(id);
-        LiveTrackerDataset ds = readDataset(id);
+        LiveTrackerDataset persistedDs = readDataset(id);
+        boolean datasetHasOjData = persistedDs != null;
+        List<SeatMapEntry> customSeatMap = readSeatMap(id);
+        boolean hasCustomSeatMap = !customSeatMap.isEmpty();
+
+        LiveTrackerDataset effectiveDs = persistedDs;
+        Map<String, Object> platformSeatSummary = null;
+        if ("contest".equals(s.getSourceType()) && s.getContestId() != null) {
+            Contest contest = contests.findById(s.getContestId()).orElse(null);
+            if (contest != null) {
+                platformSeatSummary = buildPlatformSeatSummary(contest);
+                if (effectiveDs == null) {
+                    effectiveDs = buildPlatformSeatingFallbackDataset(contest, customSeatMap);
+                }
+            }
+        }
+
         List<LiveTrackerTask> taskList = tasks.findBySessionIdOrderBySeqNoDesc(id);
         List<LiveTrackerPushLog> logList = pushLogs.findTop200BySessionIdOrderByCreatedAtDescIdDesc(id);
         List<LiveTrackerRoomVolunteer> volunteerList = roomVolunteers.findBySessionIdOrderByRoomKeyAscUpdatedAtAsc(id);
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("session", s);
-        out.put("dataset", ds);
+        out.put("dataset", effectiveDs);
+        out.put("dataset_has_oj_data", datasetHasOjData);
+        out.put("has_custom_seat_map", hasCustomSeatMap);
+        out.put("platform_seat_summary", platformSeatSummary);
         out.put("tasks", taskList);
         out.put("push_logs", logList);
         out.put("room_volunteers", volunteerList);
         return out;
+    }
+
+    private void writeBackContestLatestScoreboard(LiveTrackerSession s, LiveTrackerDataset ds) {
+        try {
+            Contest contest = contests.findById(s.getContestId()).orElse(null);
+            if (contest == null) {
+                return;
+            }
+            Map<String, Object> ojState = lastFetchedOjStateBySession.get(s.getId());
+            Map<String, Object> sb = scoreboardService.buildScoreboardFromLiveTrackerDataset(contest, ds, ojState);
+            Set<String> submittedTeamIds = ScoreboardService.extractSubmittedTeamIds(sb);
+            contestScoreboardStoreService.saveLatest(contest.getId(), sb, "live_tracker", submittedTeamIds);
+            contestScoreboardStoreService.evaluateAndAutoStopIfTerminal(contest, sb);
+        } catch (Exception e) {
+            log.warn("实时追踪会话 {} 回写比赛 {} 最新榜单失败（已忽略，不影响主流程）: {}",
+                    s.getId(), s.getContestId(), e.getMessage());
+        }
     }
 
     // ==================== 志愿者分机房值守绑定管理 ====================
@@ -1709,6 +1759,15 @@ public class LiveTrackerService {
     private List<String> collectKnownRooms(Long sessionId) {
         LinkedHashSet<String> known = new LinkedHashSet<>();
         LiveTrackerDataset ds = readDataset(sessionId);
+        if (ds == null) {
+            LiveTrackerSession s = sessions.findById(sessionId).orElse(null);
+            if (s != null && "contest".equals(s.getSourceType()) && s.getContestId() != null) {
+                Contest contest = contests.findById(s.getContestId()).orElse(null);
+                if (contest != null) {
+                    ds = buildPlatformSeatingFallbackDataset(contest, readSeatMap(sessionId));
+                }
+            }
+        }
         if (ds != null) {
             if (ds.rooms() != null) {
                 for (LiveTrackerDataset.RoomLayoutItem r : ds.rooms()) {
@@ -2306,10 +2365,13 @@ public class LiveTrackerService {
                 Files.deleteIfExists(seatMapPath(sessionId));
             } catch (IOException ignored) {
             }
-            // 重新拉取/恢复原始数据集
-            try {
-                syncSession(sessionId, true);
-            } catch (Exception ignored) {
+            // 若已有持久化数据集，重新拉取恢复原始排座；若尚无数据集（如平台比赛赛前），清空覆盖文件即恢复平台排座
+            if (readDataset(sessionId) != null) {
+                try {
+                    syncSession(sessionId, true);
+                } catch (Exception ignored) {
+                }
+                s = getSession(sessionId);
             }
             s.setDataRevision(s.getDataRevision() + 1);
             s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
@@ -2324,15 +2386,27 @@ public class LiveTrackerService {
             writeSeatMap(sessionId, entries);
 
             LiveTrackerDataset ds = readDataset(sessionId);
+            boolean hadPersistedDataset = ds != null;
             if (ds == null) {
                 try {
                     ds = fetchDatasetForSession(s);
+                    hadPersistedDataset = true;
                 } catch (Exception e) {
-                    throw ApiException.badRequest("当前会话暂无榜单数据，请先同步比赛后再导入座位表");
+                    if ("contest".equals(s.getSourceType()) && s.getContestId() != null) {
+                        Contest contest = contests.findById(s.getContestId()).orElse(null);
+                        if (contest != null) {
+                            ds = buildPlatformSeatingFallbackDataset(contest, List.of());
+                        }
+                    }
+                    if (ds == null) {
+                        throw ApiException.badRequest("当前会话暂无榜单数据，请先同步比赛后再导入座位表");
+                    }
                 }
             }
             SeatMapApplyResult applied = applyCustomSeatMapToDataset(ds, entries);
-            writeDataset(sessionId, applied.dataset());
+            if (hadPersistedDataset) {
+                writeDataset(sessionId, applied.dataset());
+            }
 
             // 同步更新已落库任务的位置与 2D 坐标
             Map<String, LiveTrackerDataset.TeamItem> teamById = new HashMap<>();
@@ -2895,14 +2969,14 @@ public class LiveTrackerService {
 
     private LiveTrackerDataset buildFromLocalContest(LiveTrackerSession session) throws IOException, InterruptedException {
         Contest contest = contests.findById(session.getContestId())
-                .orElseThrow(() -> ApiException.badRequest("关联的本地比赛不存在"));
+                .orElseThrow(() -> ApiException.badRequest("关联的平台比赛不存在"));
         if (contest.getOjConfigId() == null || contest.getOjContestId() == null || contest.getOjContestId().isBlank()) {
-            throw ApiException.badRequest("该本地比赛尚未绑定 DOMjudge 比赛 ID");
+            throw ApiException.badRequest("该平台比赛尚未绑定 DOMjudge 比赛 ID");
         }
         OjConfig oj = ojConfigs.findById(contest.getOjConfigId())
                 .orElseThrow(() -> ApiException.badRequest("OJ 配置不存在"));
 
-        LiveTrackerDataset base = fetchFromDomjudge(oj, contest.getOjContestId(), "contest", session.getBotConfig());
+        LiveTrackerDataset base = fetchFromDomjudge(oj, contest.getOjContestId(), "contest", session.getBotConfig(), session.getId());
 
         // 构建本地账号 + 排座 + 报名数据 + 2D 机房布局映射
         List<ContestAccount> accList = contestAccounts.findByContestIdAndAccountType(contest.getId(), "contest");
@@ -3060,10 +3134,294 @@ public class LiveTrackerService {
         );
     }
 
+    /** 汇总平台比赛数据库中的机房与排座覆盖统计（不依赖 OJ 连接）。 */
+    private Map<String, Object> buildPlatformSeatSummary(Contest contest) {
+        List<SeatAssignment> assigns = seatAssignments.findByContestId(contest.getId());
+        long assignedCount = assigns.stream().filter(a -> a.getSeatId() != null).count();
+        long regCount = contest.getFormId() != null ? registrations.countByFormId(contest.getFormId()) : 0L;
+        long totalParticipants = regCount;
+        if (totalParticipants == 0L) {
+            List<ContestAccount> accList = contestAccounts.findByContestIdAndAccountType(contest.getId(), "contest");
+            totalParticipants = Math.max(assignedCount, accList.size());
+        } else if (assignedCount > totalParticipants) {
+            totalParticipants = assignedCount;
+        }
+
+        LinkedHashMap<Long, Room> roomMap = new LinkedHashMap<>();
+        for (ContestRoom cr : contestRooms.findByContestId(contest.getId())) {
+            if (cr.getRoomId() != null) {
+                rooms.findById(cr.getRoomId()).ifPresent(r -> roomMap.put(r.getId(), r));
+            }
+        }
+        for (SeatAssignment sa : assigns) {
+            if (sa.getSeatId() == null) continue;
+            seats.findById(sa.getSeatId()).ifPresent(st -> {
+                if (st.getRoomId() != null && !roomMap.containsKey(st.getRoomId())) {
+                    rooms.findById(st.getRoomId()).ifPresent(r -> roomMap.put(r.getId(), r));
+                }
+            });
+        }
+        List<String> roomNames = roomMap.values().stream()
+                .map(Room::getName)
+                .filter(n -> n != null && !n.isBlank())
+                .toList();
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("contest_id", contest.getId());
+        summary.put("contest_name", contest.getName());
+        summary.put("total_participants", totalParticipants);
+        summary.put("assigned_count", assignedCount);
+        summary.put("room_count", roomNames.size());
+        summary.put("room_names", roomNames);
+        return summary;
+    }
+
+    /**
+     * 基于平台数据库构造「平台比赛」兜底数据集（用于尚未从 OJ 拉通时即刻展示机房 2D 座位图与志愿者已知机房）。
+     */
+    private LiveTrackerDataset buildPlatformSeatingFallbackDataset(Contest contest, List<SeatMapEntry> customSeatMap) {
+        List<ContestAccount> accList = contestAccounts.findByContestIdAndAccountType(contest.getId(), "contest");
+        if (accList.isEmpty()) {
+            accList = contestAccounts.findByContestId(contest.getId());
+        }
+        RegistrationForm form = contest.getFormId() != null
+                ? registrationForms.findById(contest.getFormId()).orElse(null)
+                : null;
+        Map<String, Object> sourceGroups = (form != null && form.getSourceGroups() != null)
+                ? form.getSourceGroups() : Map.of();
+        Set<String> starredGroups = new HashSet<>();
+        if (form != null && form.getStarredGroups() != null) {
+            for (Object g : form.getStarredGroups()) {
+                if (g != null && !String.valueOf(g).isBlank()) starredGroups.add(String.valueOf(g).trim());
+            }
+        }
+
+        List<Registration> allRegs = contest.getFormId() != null
+                ? registrations.findByFormIdOrderByIdAsc(contest.getFormId())
+                : List.of();
+        Map<Long, Registration> regById = new HashMap<>();
+        for (Registration r : allRegs) {
+            regById.put(r.getId(), r);
+        }
+
+        Map<Long, SeatAssignment> assignById = new HashMap<>();
+        Map<Long, SeatAssignment> assignByRegId = new HashMap<>();
+        for (SeatAssignment sa : seatAssignments.findByContestId(contest.getId())) {
+            assignById.put(sa.getId(), sa);
+            if (sa.getRegistrationId() != null) assignByRegId.put(sa.getRegistrationId(), sa);
+        }
+
+        Map<Long, Room> roomById = new LinkedHashMap<>();
+        Map<Long, Seat> seatById = new HashMap<>();
+        Map<Long, List<Seat>> seatsByRoomId = new LinkedHashMap<>();
+        for (ContestRoom cr : contestRooms.findByContestId(contest.getId())) {
+            Room room = rooms.findById(cr.getRoomId()).orElse(null);
+            if (room == null) continue;
+            roomById.put(room.getId(), room);
+            List<Seat> rSeats = seats.findByRoomIdOrderByYAscXAsc(room.getId());
+            seatsByRoomId.put(room.getId(), rSeats);
+            for (Seat st : rSeats) seatById.put(st.getId(), st);
+        }
+        for (SeatAssignment sa : assignById.values()) {
+            if (sa.getSeatId() != null && !seatById.containsKey(sa.getSeatId())) {
+                seats.findById(sa.getSeatId()).ifPresent(st -> {
+                    seatById.put(st.getId(), st);
+                    rooms.findById(st.getRoomId()).ifPresent(r -> {
+                        roomById.put(r.getId(), r);
+                        seatsByRoomId.computeIfAbsent(r.getId(), k -> seats.findByRoomIdOrderByYAscXAsc(k));
+                    });
+                });
+            }
+        }
+
+        List<LiveTrackerDataset.TeamItem> teams = new ArrayList<>();
+        Map<Long, LiveTrackerDataset.TeamItem> teamBySeatId = new HashMap<>();
+        Set<Long> coveredRegIds = new HashSet<>();
+
+        for (ContestAccount acc : accList) {
+            Registration reg = acc.getRegistrationId() != null ? regById.get(acc.getRegistrationId()) : null;
+            if (acc.getRegistrationId() != null) {
+                coveredRegIds.add(acc.getRegistrationId());
+            }
+            SeatAssignment sa = acc.getSeatAssignmentId() != null
+                    ? assignById.get(acc.getSeatAssignmentId())
+                    : (acc.getRegistrationId() != null ? assignByRegId.get(acc.getRegistrationId()) : null);
+            String tid = acc.getUsername() != null && !acc.getUsername().isBlank()
+                    ? acc.getUsername().trim()
+                    : ("acc-" + acc.getId());
+            String displayName = acc.getDisplayName() != null && !acc.getDisplayName().isBlank()
+                    ? acc.getDisplayName().trim()
+                    : (reg != null ? extractRegistrationDisplayName(reg, form, tid) : tid);
+            String org = reg != null ? extractRegistrationOrg(reg, form) : "";
+            String group = resolveGroupFromRegistration(reg, sourceGroups);
+            boolean starred = !group.isEmpty() && starredGroups.contains(group.trim());
+
+            LiveTrackerDataset.TeamItem item = buildTeamItemWithSeat(
+                    tid, displayName, displayName, org, group, starred, sa, seatById, roomById);
+            teams.add(item);
+            if (item.seatId() != null) {
+                teamBySeatId.put(item.seatId(), item);
+            }
+        }
+
+        // 尚未生成账号的报名记录（含已排座选手）同样纳入兜底团队与 2D 座位图
+        for (Registration reg : allRegs) {
+            if (coveredRegIds.contains(reg.getId())) continue;
+            SeatAssignment sa = assignByRegId.get(reg.getId());
+            String tid = "reg-" + reg.getId();
+            String displayName = extractRegistrationDisplayName(reg, form, "选手 #" + reg.getId());
+            String org = extractRegistrationOrg(reg, form);
+            String group = resolveGroupFromRegistration(reg, sourceGroups);
+            boolean starred = !group.isEmpty() && starredGroups.contains(group.trim());
+
+            LiveTrackerDataset.TeamItem item = buildTeamItemWithSeat(
+                    tid, displayName, displayName, org, group, starred, sa, seatById, roomById);
+            teams.add(item);
+            if (item.seatId() != null) {
+                teamBySeatId.put(item.seatId(), item);
+            }
+        }
+
+        List<LiveTrackerDataset.RoomLayoutItem> roomLayouts = new ArrayList<>();
+        for (Map.Entry<Long, List<Seat>> e : seatsByRoomId.entrySet()) {
+            Room room = roomById.get(e.getKey());
+            if (room == null) continue;
+            List<LiveTrackerDataset.RoomSeatItem> seatItems = new ArrayList<>();
+            List<LiveTrackerDataset.RoomSeatAssignItem> assignItems = new ArrayList<>();
+            for (Seat st : e.getValue()) {
+                seatItems.add(new LiveTrackerDataset.RoomSeatItem(
+                        st.getId(), st.getX(), st.getY(), st.getSeatNo(), st.isDisabled(), st.getDisabledReason()));
+                LiveTrackerDataset.TeamItem occupying = teamBySeatId.get(st.getId());
+                if (occupying != null) {
+                    assignItems.add(new LiveTrackerDataset.RoomSeatAssignItem(
+                            st.getId(), occupying.id(), occupying.name(), occupying.locationText()));
+                }
+            }
+            roomLayouts.add(new LiveTrackerDataset.RoomLayoutItem(room.getId(), room.getName(), seatItems, assignItems));
+        }
+
+        LiveTrackerDataset fallback = new LiveTrackerDataset(
+                contest.getName(),
+                "contest",
+                ScoreboardService.parseDurationToSeconds(contest.getDuration()),
+                contest.getPenaltyTime() == null ? 20 : contest.getPenaltyTime(),
+                contest.getStartTime(),
+                false,
+                null,
+                null,
+                List.of(),
+                teams,
+                List.of(),
+                roomLayouts
+        );
+        if (customSeatMap != null && !customSeatMap.isEmpty()) {
+            return applyCustomSeatMapToDataset(fallback, customSeatMap).dataset();
+        }
+        return fallback;
+    }
+
+    private LiveTrackerDataset.TeamItem buildTeamItemWithSeat(String id,
+                                                              String name,
+                                                              String displayName,
+                                                              String org,
+                                                              String group,
+                                                              boolean starred,
+                                                              SeatAssignment sa,
+                                                              Map<Long, Seat> seatById,
+                                                              Map<Long, Room> roomById) {
+        Long roomId = null;
+        String roomName = null;
+        Long seatId = null;
+        Integer seatNo = null;
+        Integer seatX = null;
+        Integer seatY = null;
+        String locText = "";
+        if (sa != null && sa.getSeatId() != null) {
+            Seat st = seatById.get(sa.getSeatId());
+            if (st != null) {
+                Room r = roomById.get(st.getRoomId());
+                roomId = st.getRoomId();
+                roomName = r != null ? r.getName() : ("机房#" + st.getRoomId());
+                seatId = st.getId();
+                seatNo = st.getSeatNo();
+                seatX = st.getX();
+                seatY = st.getY();
+                locText = seatNo != null
+                        ? (roomName + " #" + String.format("%03d", seatNo))
+                        : (roomName + " (" + st.getX() + "," + st.getY() + ")");
+            }
+        }
+        return new LiveTrackerDataset.TeamItem(
+                id, name, displayName, org, group, starred, false,
+                roomId, roomName, seatId, seatNo, seatX, seatY, locText
+        );
+    }
+
+    private static String resolveGroupFromRegistration(Registration reg, Map<String, Object> sourceGroups) {
+        if (reg == null || reg.getSource() == null || reg.getSource().isBlank()) {
+            return "";
+        }
+        if (sourceGroups != null && sourceGroups.containsKey(reg.getSource())) {
+            Object mapped = sourceGroups.get(reg.getSource());
+            if (mapped != null && !String.valueOf(mapped).isBlank()) {
+                return String.valueOf(mapped).trim();
+            }
+        }
+        return reg.getSource().trim();
+    }
+
+    private static String extractRegistrationDisplayName(Registration reg, RegistrationForm form, String fallback) {
+        if (reg == null || reg.getData() == null || reg.getData().isEmpty()) {
+            return fallback;
+        }
+        Map<String, Object> data = reg.getData();
+        if (form != null && form.getFields() != null) {
+            for (Object fObj : form.getFields()) {
+                if (!(fObj instanceof Map<?, ?> fm)) continue;
+                String key = strOr(fm.get("key"), "");
+                String label = strOr(fm.get("label"), key);
+                String combined = (key + " " + label).toLowerCase(Locale.ROOT);
+                if (combined.contains("姓名") || combined.contains("队名") || combined.contains("name")) {
+                    String val = strOr(data.get(key), "").trim();
+                    if (!val.isEmpty()) return val;
+                }
+            }
+        }
+        for (String candidate : List.of("name", "姓名", "team_name", "队名", "full_name")) {
+            String val = strOr(data.get(candidate), "").trim();
+            if (!val.isEmpty()) return val;
+        }
+        for (Object v : data.values()) {
+            String s = strOr(v, "").trim();
+            if (!s.isEmpty()) return s;
+        }
+        return fallback;
+    }
+
+    private static String extractRegistrationOrg(Registration reg, RegistrationForm form) {
+        if (reg == null || reg.getData() == null || reg.getData().isEmpty()) {
+            return "";
+        }
+        Map<String, Object> data = reg.getData();
+        if (form != null && form.getFields() != null) {
+            for (Object fObj : form.getFields()) {
+                if (!(fObj instanceof Map<?, ?> fm)) continue;
+                String key = strOr(fm.get("key"), "");
+                String label = strOr(fm.get("label"), key);
+                String combined = (key + " " + label).toLowerCase(Locale.ROOT);
+                if (combined.contains("学校") || combined.contains("学院") || combined.contains("school") || combined.contains("org")) {
+                    String val = strOr(data.get(key), "").trim();
+                    if (!val.isEmpty()) return val;
+                }
+            }
+        }
+        return "";
+    }
+
     private LiveTrackerDataset buildFromOjDirect(LiveTrackerSession session) throws IOException, InterruptedException {
         OjConfig oj = ojConfigs.findById(session.getOjConfigId())
                 .orElseThrow(() -> ApiException.badRequest("OJ 配置不存在"));
-        return fetchFromDomjudge(oj, session.getOjContestId(), "oj_direct", session.getBotConfig());
+        return fetchFromDomjudge(oj, session.getOjContestId(), "oj_direct", session.getBotConfig(), session.getId());
     }
 
     /**
@@ -3072,7 +3430,8 @@ public class LiveTrackerService {
     private LiveTrackerDataset fetchFromDomjudge(OjConfig oj,
                                                  String ojContestId,
                                                  String sourceType,
-                                                 Map<String, Object> botConfig) throws IOException, InterruptedException {
+                                                 Map<String, Object> botConfig,
+                                                 Long sessionId) throws IOException, InterruptedException {
         String baseUrl = OjScoreboardDomjudge.normalizeBaseUrl(oj.getBaseUrl());
         String user = oj.getUsername();
         String pass = oj.getPassword();
@@ -3097,6 +3456,15 @@ public class LiveTrackerService {
             rawState = asMap(domjudgeClient.getJson(baseUrl, user, pass,
                     baseUrl + "/api/v4/contests/" + cid + "/state", TIMEOUT_SECONDS));
         } catch (Exception ignored) {
+        }
+        if (sessionId != null) {
+            Map<String, Object> normalizedState = new LinkedHashMap<>();
+            normalizedState.put("started", rawState.get("started"));
+            normalizedState.put("frozen", rawState.get("frozen"));
+            normalizedState.put("ended", rawState.get("ended"));
+            normalizedState.put("thawed", rawState.get("thawed"));
+            normalizedState.put("finalized", rawState.get("finalized"));
+            lastFetchedOjStateBySession.put(sessionId, normalizedState);
         }
         // 先拉 submissions 再拉 judgements，避免边界瞬间漏判
         List<Map<String, Object>> rawSubs = asMapList(domjudgeClient.getJson(baseUrl, user, pass,

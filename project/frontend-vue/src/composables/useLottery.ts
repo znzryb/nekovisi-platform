@@ -2,6 +2,7 @@
 import { computed, reactive } from 'vue'
 
 export type LotterySource = 'contest' | 'manual'
+export type LotteryContestLoadMode = 'scoreboard' | 'registration'
 export type LotteryStatus = 'idle' | 'rolling' | 'revealing' | 'complete'
 
 export interface LotteryRound {
@@ -14,7 +15,10 @@ export interface LotteryRound {
 export interface LotteryState {
   source: LotterySource
   contestId: string | null
+  contestLoadMode: LotteryContestLoadMode
   nameField: string
+  excludeStarred: boolean
+  selectedGroup: string
   manualText: string
   prizeLabel: string
   names: string[]
@@ -27,11 +31,16 @@ export interface LotteryState {
 }
 
 export const LOTTERY_STORAGE_KEY = 'nekovisi:lottery:v1'
+export const LOTTERY_SCHEMA_VERSION = 2
 
 interface PersistedLotteryPayload {
+  version?: number
   source: LotterySource
   contestId: string | null
+  contestLoadMode?: LotteryContestLoadMode
   nameField: string
+  excludeStarred?: boolean
+  selectedGroup?: string
   manualText: string
   prizeLabel: string
   names: string[]
@@ -46,7 +55,10 @@ function defaultState(): LotteryState {
   return {
     source: 'contest',
     contestId: null,
+    contestLoadMode: 'scoreboard',
     nameField: '',
+    excludeStarred: false,
+    selectedGroup: '',
     manualText: '',
     prizeLabel: '',
     names: [],
@@ -76,9 +88,13 @@ function savePersisted(s: LotteryState) {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return
     const payload: PersistedLotteryPayload = {
+      version: LOTTERY_SCHEMA_VERSION,
       source: s.source,
       contestId: s.contestId,
+      contestLoadMode: s.contestLoadMode,
       nameField: s.nameField,
+      excludeStarred: s.excludeStarred,
+      selectedGroup: s.selectedGroup,
       manualText: s.manualText,
       prizeLabel: s.prizeLabel,
       names: [...s.names],
@@ -102,9 +118,21 @@ function savePersisted(s: LotteryState) {
 function hydrateState(target: LotteryState) {
   const base = defaultState()
   const saved = loadPersisted()
+  const savedVersion = typeof saved?.version === 'number' ? saved.version : 1
+  const isLegacyV1 = Boolean(saved) && savedVersion < LOTTERY_SCHEMA_VERSION
+
   target.source = saved?.source === 'manual' ? 'manual' : base.source
-  target.contestId = typeof saved?.contestId === 'string' ? saved.contestId : base.contestId
-  target.nameField = typeof saved?.nameField === 'string' ? saved.nameField : base.nameField
+  if (isLegacyV1) {
+    // 旧版 v1 的 contestId 实际是报名表 formId，升级至 v2 时必须重置，避免拿旧 formId 去请求比赛接口
+    target.contestId = null
+    target.nameField = ''
+  } else {
+    target.contestId = typeof saved?.contestId === 'string' ? saved.contestId : base.contestId
+    target.nameField = typeof saved?.nameField === 'string' ? saved.nameField : base.nameField
+  }
+  target.contestLoadMode = saved?.contestLoadMode === 'registration' ? 'registration' : base.contestLoadMode
+  target.excludeStarred = Boolean(saved?.excludeStarred)
+  target.selectedGroup = typeof saved?.selectedGroup === 'string' ? saved.selectedGroup : base.selectedGroup
   target.manualText = typeof saved?.manualText === 'string' ? saved.manualText : base.manualText
   target.prizeLabel = typeof saved?.prizeLabel === 'string' ? saved.prizeLabel : base.prizeLabel
   target.names = Array.isArray(saved?.names) ? saved.names.map(String).filter(Boolean) : base.names
@@ -204,6 +232,14 @@ export function useLottery() {
     if (state.contestId !== id) {
       state.contestId = id
       state.nameField = ''
+      state.selectedGroup = ''
+      savePersisted(state)
+    }
+  }
+
+  function setContestLoadMode(mode: LotteryContestLoadMode) {
+    if (state.contestLoadMode !== mode) {
+      state.contestLoadMode = mode
       savePersisted(state)
     }
   }
@@ -211,6 +247,20 @@ export function useLottery() {
   function setNameField(field: string) {
     state.nameField = field
     savePersisted(state)
+  }
+
+  function setExcludeStarred(exclude: boolean) {
+    if (state.excludeStarred !== exclude) {
+      state.excludeStarred = exclude
+      savePersisted(state)
+    }
+  }
+
+  function setSelectedGroup(group: string) {
+    if (state.selectedGroup !== group) {
+      state.selectedGroup = group
+      savePersisted(state)
+    }
   }
 
   function setManualText(text: string) {
@@ -323,7 +373,10 @@ export function useLottery() {
     state,
     setSource,
     setContestId,
+    setContestLoadMode,
     setNameField,
+    setExcludeStarred,
+    setSelectedGroup,
     setManualText,
     setPrizeLabel,
     setNames,

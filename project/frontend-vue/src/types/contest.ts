@@ -46,6 +46,14 @@ export interface ContestListItem {
   form_name: string
   registration_count: number
   created_at: string
+  /** 关联报名表 ID（供抽奖页等一次拉取直接关联字段） */
+  form_id?: number | null
+  /** 关联 OJ 配置 ID */
+  oj_config_id?: number | null
+  /** 关联 OJ 比赛 ID */
+  oj_contest_id?: string | null
+  /** 是否已关联有效 OJ 比赛 */
+  has_oj?: boolean
   /** 比赛时长，如 "5:00:00"（2026-10-04 加，供滚榜设置页显示） */
   duration?: string
   /** 封榜时长，如 "1:00:00"；空 = 无封榜期，滚榜无内容可揭晓 */
@@ -379,6 +387,8 @@ export interface ScoreboardRow {
   medal: 'gold' | 'silver' | 'bronze' | null
   group?: string | null
   starred?: boolean
+  has_submitted?: boolean
+  submission_count?: number
 }
 
 export interface ScoreboardState {
@@ -397,7 +407,46 @@ export interface ScoreboardData {
   medal_config: MedalConfig | null
 }
 
-export type ScoreboardSource = 'draft' | 'last_good' | 'mock' | 'archived' | 'none'
+export type ScoreboardSource = 'draft' | 'last_good' | 'latest' | 'mock' | 'archived' | 'none'
+
+export interface ScoreboardAutoRefreshStatus {
+  enabled: boolean
+  interval_sec: number
+  auto_stopped_reason: string | null
+  last_attempt_at: string | null
+  last_attempt_ok: boolean | null
+  last_error: string | null
+  delegated_to_live_tracker: boolean
+}
+
+export interface ScoreboardLatestStoreMeta {
+  exists: boolean
+  fetched_at: string | null
+  source: string | null
+  has_pending: boolean
+}
+
+export interface LatestScoreboardResponse {
+  scoreboard: ScoreboardData
+  source:
+    | 'oj_live'
+    | 'manual_refresh'
+    | 'scoreboard_fetch'
+    | 'auto_refresh'
+    | 'live_tracker'
+    | 'resolver_last_good'
+    | 'resolver_draft'
+    | 'resolver_cache'
+    | 'archived'
+    | string
+  fetched_at: string | null
+  from_cache: boolean
+  stale_fallback: boolean
+  archived: boolean
+  has_pending: boolean
+  warning: string | null
+  auto_refresh: ScoreboardAutoRefreshStatus
+}
 
 export interface ScoreboardCacheResponse {
   has_draft: boolean
@@ -406,6 +455,8 @@ export interface ScoreboardCacheResponse {
   draft: { source: 'oj'; created_at: string; team_count: number; problem_count: number; warnings: string[] } | null
   last_good: { source: 'oj'; created_at: string; team_count: number; problem_count: number; warnings: string[] } | null
   scoreboard: ScoreboardData | null
+  auto_refresh?: ScoreboardAutoRefreshStatus
+  latest_store?: ScoreboardLatestStoreMeta | null
 }
 
 export interface GroupMedalConfig {

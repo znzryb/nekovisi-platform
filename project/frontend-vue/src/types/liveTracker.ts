@@ -231,12 +231,24 @@ export interface LiveTrackerRoomVolunteer {
   updated_at: string
 }
 
+export interface PlatformSeatSummary {
+  contest_id: number
+  contest_name: string
+  total_participants: number
+  assigned_count: number
+  room_count: number
+  room_names: string[]
+}
+
 export interface LiveTrackerStateResponse {
   session: LiveTrackerSession
   dataset: LiveTrackerDataset | null
   tasks: LiveTrackerTask[]
   push_logs: LiveTrackerPushLog[]
   room_volunteers?: LiveTrackerRoomVolunteer[]
+  has_custom_seat_map?: boolean
+  dataset_has_oj_data?: boolean
+  platform_seat_summary?: PlatformSeatSummary | null
 }
 
 export type LiveTrackerSessionState = LiveTrackerStateResponse

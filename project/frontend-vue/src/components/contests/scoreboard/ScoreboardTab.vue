@@ -7,6 +7,7 @@ import { toast } from 'vue-sonner'
 import {
   exportScoreboard,
   fetchScoreboard,
+  getLatestScoreboard,
   getResolverStatus,
   getScoreboard,
   getScoreboardCache,
@@ -15,10 +16,19 @@ import {
   startResolver,
   stopResolver,
   updateMedalConfig,
+  updateScoreboardAutoRefresh,
 } from '@/api/contests'
 import { getForm } from '@/api/registration'
 import { EmptyState } from '@/components/common'
-import type { Contest, MedalConfig, ScoreboardCacheResponse, ScoreboardData, ScoreboardSource } from '@/types/contest'
+import type {
+  Contest,
+  MedalConfig,
+  ScoreboardAutoRefreshStatus,
+  ScoreboardCacheResponse,
+  ScoreboardData,
+  ScoreboardLatestStoreMeta,
+  ScoreboardSource,
+} from '@/types/contest'
 
 import MedalConfigPanel from './MedalConfigPanel.vue'
 import LiveControlPanel from './LiveControlPanel.vue'
@@ -34,6 +44,9 @@ const props = defineProps<{
 const scoreboard = ref<ScoreboardData | null>(null)
 const scoreboardSource = ref<ScoreboardSource>('none')
 const cacheStatus = ref<ScoreboardCacheResponse | null>(null)
+const autoRefresh = ref<ScoreboardAutoRefreshStatus | null>(null)
+const latestStoreMeta = ref<ScoreboardLatestStoreMeta | null>(null)
+const updatingAutoRefresh = ref(false)
 const isFetching = ref(false)
 const pendingFetchError = ref('')
 const isExporting = ref(false)
@@ -51,8 +64,32 @@ const resolverPhase = ref('')
 let resolverPollTimer: ReturnType<typeof setInterval> | undefined
 
 const isArchived = computed(() => props.contest.status === 'archived')
+const isReadOnlyArchive = computed(
+  () => props.contest.status === 'archived' || props.contest.status === 'archiving',
+)
+const autoRefreshDisabled = computed(
+  () => props.contest.status === 'finished' || isReadOnlyArchive.value,
+)
 const formSourceGroups = ref<string[]>([])
 const formStarredGroups = ref<string[]>([])
+
+const hasNewerLatestStore = computed(() => {
+  if (!latestStoreMeta.value?.exists || !latestStoreMeta.value.fetched_at) return false
+  if (scoreboardSource.value === 'latest') return false
+  if (!scoreboard.value) return true
+  const latestTs = Date.parse(latestStoreMeta.value.fetched_at)
+  if (Number.isNaN(latestTs)) return false
+  const currentCreated =
+    scoreboardSource.value === 'draft'
+      ? cacheStatus.value?.draft?.created_at
+      : scoreboardSource.value === 'last_good'
+        ? cacheStatus.value?.last_good?.created_at
+        : null
+  if (!currentCreated) return true
+  const currentTs = Date.parse(currentCreated)
+  if (Number.isNaN(currentTs)) return false
+  return latestTs > currentTs + 1000
+})
 
 const medalStats = computed(() =>
   scoreboard.value
@@ -77,7 +114,14 @@ const contestGroups = computed(() => {
 
 async function refreshCacheStatus() {
   try {
-    cacheStatus.value = await getScoreboardCache(props.contestId)
+    const status = await getScoreboardCache(props.contestId)
+    cacheStatus.value = status
+    if (status.auto_refresh !== undefined) {
+      autoRefresh.value = status.auto_refresh
+    }
+    if (status.latest_store !== undefined) {
+      latestStoreMeta.value = status.latest_store
+    }
   } catch {
     cacheStatus.value = null
   }
@@ -92,14 +136,23 @@ onMounted(async () => {
     })
     .catch(() => {})
 
-  if (isArchived.value) {
+  if (isReadOnlyArchive.value) {
     isFetching.value = true
     try {
-      const archivedSb = await getScoreboard(props.contestId)
-      scoreboard.value = archivedSb
-      scoreboardSource.value = 'archived'
-      if (archivedSb.medal_config) {
-        medalConfig.value = archivedSb.medal_config
+      if (isArchived.value) {
+        const archivedSb = await getScoreboard(props.contestId)
+        scoreboard.value = archivedSb
+        scoreboardSource.value = 'archived'
+        if (archivedSb.medal_config) {
+          medalConfig.value = archivedSb.medal_config
+        }
+      } else {
+        const latest = await getLatestScoreboard(props.contestId, false)
+        scoreboard.value = latest.scoreboard
+        scoreboardSource.value = 'archived'
+        if (latest.scoreboard.medal_config) {
+          medalConfig.value = latest.scoreboard.medal_config
+        }
       }
     } catch {
       /* 归档无终榜数据时保持空态 */
@@ -115,9 +168,32 @@ onMounted(async () => {
   try {
     const status = await getScoreboardCache(props.contestId)
     cacheStatus.value = status
+    if (status.auto_refresh !== undefined) {
+      autoRefresh.value = status.auto_refresh
+    }
+    if (status.latest_store !== undefined) {
+      latestStoreMeta.value = status.latest_store
+    }
     if (status.current_default !== 'none' && status.scoreboard) {
       scoreboard.value = status.scoreboard
       scoreboardSource.value = status.current_default
+    } else if (status.latest_store?.exists) {
+      try {
+        const latest = await getLatestScoreboard(props.contestId, false)
+        scoreboard.value = latest.scoreboard
+        scoreboardSource.value = 'latest'
+        if (latest.auto_refresh) {
+          autoRefresh.value = latest.auto_refresh
+        }
+        latestStoreMeta.value = {
+          exists: true,
+          fetched_at: latest.fetched_at,
+          source: latest.source,
+          has_pending: latest.has_pending,
+        }
+      } catch {
+        /* 读取最新持久化榜单失败保持空态 */
+      }
     }
   } catch {
     /* 无缓存或读取失败保持空态 */
@@ -197,6 +273,46 @@ async function handleRestoreLastGood() {
   }
 }
 
+async function handleUpdateAutoRefresh(payload: { enabled: boolean; interval_sec: number }) {
+  updatingAutoRefresh.value = true
+  try {
+    const res = await updateScoreboardAutoRefresh(props.contestId, payload)
+    autoRefresh.value = res.auto_refresh
+    toast.success(
+      res.auto_refresh.enabled
+        ? `已开启后台自动更新（每 ${res.auto_refresh.interval_sec} 秒）`
+        : '已关闭后台自动更新',
+    )
+  } catch (err) {
+    toast.error(`更新自动刷新配置失败：${(err as Error).message}`)
+  } finally {
+    updatingAutoRefresh.value = false
+  }
+}
+
+async function handleLoadLatestStore() {
+  isFetching.value = true
+  try {
+    const latest = await getLatestScoreboard(props.contestId, false)
+    scoreboard.value = latest.scoreboard
+    scoreboardSource.value = 'latest'
+    if (latest.auto_refresh) {
+      autoRefresh.value = latest.auto_refresh
+    }
+    latestStoreMeta.value = {
+      exists: true,
+      fetched_at: latest.fetched_at,
+      source: latest.source,
+      has_pending: latest.has_pending,
+    }
+    toast.success(`已加载最新持久化榜单，共 ${latest.scoreboard.rows.length} 支队伍`)
+  } catch (err) {
+    toast.error(`加载最新快照失败：${(err as Error).message}`)
+  } finally {
+    isFetching.value = false
+  }
+}
+
 async function handleStartResolver() {
   resolverStarting.value = true
   resolverPhase.value = '正在生成数据...'
@@ -207,14 +323,14 @@ async function handleStartResolver() {
       scoreboard.value = data
       scoreboardSource.value = 'mock'
     }
-    const resolverSource: Exclude<ScoreboardSource, 'none'> | 'live' =
+    const resolverSource: 'draft' | 'last_good' | 'mock' | 'archived' | 'live' =
       mockMode.value || scoreboardSource.value === 'mock'
         ? 'mock'
-        : scoreboardSource.value === 'none' && cacheStatus.value?.has_last_good
-          ? 'last_good'
-          : scoreboardSource.value === 'none'
-            ? 'live'
-            : scoreboardSource.value
+        : scoreboardSource.value === 'none' || scoreboardSource.value === 'latest'
+          ? cacheStatus.value?.has_last_good
+            ? 'last_good'
+            : 'live'
+          : scoreboardSource.value
 
     resolverPhase.value = '正在启动窗口...'
     const result = await startResolver(props.contestId, {
@@ -265,7 +381,7 @@ async function handleStopResolver() {
 </script>
 
 <template>
-  <div v-if="!isArchived && (!contest.oj_config_id || !contest.oj_contest_id)" class="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
+  <div v-if="!isReadOnlyArchive && (!contest.oj_config_id || !contest.oj_contest_id)" class="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
     此比赛未关联 OJ，无法拉取榜单。请先在概览中配置 OJ 信息并同步 DOMjudge 比赛 ID。
   </div>
 
@@ -278,14 +394,21 @@ async function handleStopResolver() {
       :scoreboard-source="scoreboardSource"
       :has-last-good="cacheStatus?.has_last_good ?? false"
       :is-restoring="isRestoring"
-      :archived="isArchived"
+      :archived="isReadOnlyArchive"
+      :auto-refresh="autoRefresh"
+      :auto-refresh-disabled="autoRefreshDisabled"
+      :updating-auto-refresh="updatingAutoRefresh"
+      :latest-store="latestStoreMeta"
+      :has-newer-latest-store="hasNewerLatestStore"
       @fetch="() => handleFetch(false)"
       @export="handleExport"
       @toggle-mock="(v: boolean) => (mockMode = v)"
       @restore-last-good="handleRestoreLastGood"
+      @update-auto-refresh="handleUpdateAutoRefresh"
+      @load-latest-store="handleLoadLatestStore"
     />
     <div
-      v-if="pendingFetchError && !isArchived && !mockMode"
+      v-if="pendingFetchError && !isReadOnlyArchive && !mockMode"
       class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-300"
     >
       <span>{{ pendingFetchError }}</span>
@@ -303,7 +426,7 @@ async function handleStopResolver() {
       :resolver-running="resolverRunning"
       :resolver-starting="resolverStarting"
       :resolver-phase="resolverPhase"
-      :archived="isArchived"
+      :archived="isReadOnlyArchive"
       @start-resolver="handleStartResolver"
       @stop-resolver="handleStopResolver"
     />
@@ -314,15 +437,15 @@ async function handleStopResolver() {
       :medal-stats="medalStats"
       :contest-groups="contestGroups.length > 0 ? contestGroups : undefined"
       :starred-groups="formStarredGroups"
-      :readonly="isArchived"
+      :readonly="isReadOnlyArchive"
       @change="(c: MedalConfig) => (medalConfig = c)"
       @save="handleSaveMedal"
     />
     <ScoreboardTable v-if="scoreboard" :scoreboard="scoreboard" />
     <EmptyState
       v-else-if="!isFetching"
-      :title="isArchived ? '该归档比赛无终榜数据' : mockMode ? '尚未生成 Mock 数据' : '尚未拉取榜单'"
-      :description="isArchived ? '归档时未包含 OJ 赛果终榜' : mockMode ? '点击「生成 Mock 数据」随机生成模拟提交数据' : '点击「拉取榜单」从已关联 OJ 获取最新排名数据'"
+      :title="isReadOnlyArchive ? '该归档比赛无终榜数据' : mockMode ? '尚未生成 Mock 数据' : '尚未拉取榜单'"
+      :description="isReadOnlyArchive ? '归档时未包含 OJ 赛果终榜' : mockMode ? '点击「生成 Mock 数据」随机生成模拟提交数据' : '点击「拉取榜单」从已关联 OJ 获取最新排名数据'"
     />
   </div>
 </template>
