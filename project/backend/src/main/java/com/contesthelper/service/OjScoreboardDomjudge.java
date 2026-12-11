@@ -130,8 +130,9 @@ public class OjScoreboardDomjudge implements OjScoreboardBase.OjScoreboardAdapte
             java.util.Set<String> seenTeamIds = new java.util.HashSet<>();
             appendScoreboardRows(scoreboard, rows, seenTeamIds);
 
-            // 若比赛存在多个非隐藏 group sortorder（例如正式组=0、打星组=1），DOMjudge CCS API 单次调用只返回单个 sortorder，
-            // 需按其余 sortorder 补充拉取并合并，避免打星队伍在榜单中消失。
+            // DOMjudge CCS API 不传 sortorder 时默认只返回 sortorder=0 的榜单行；
+            // 当比赛存在非 0 sortorder 的非隐藏组（无论是否同时存在 sortorder=0，如打星组或仅含测试机器人组 sortorder=1），
+            // 需按对应 sortorder 补充拉取并合并去重，避免队伍在榜单中消失。
             try {
                 List<Map<String, Object>> rawGroups = asMapList(client.getJson(baseUrl, username, password,
                         apiUrl(baseUrl, "/contests/" + contestId + "/groups"), TIMEOUT_SECONDS));
@@ -151,27 +152,25 @@ public class OjScoreboardDomjudge implements OjScoreboardBase.OjScoreboardAdapte
                         sortorders.add(toInt(g.get("sortorder"), 0));
                     }
                 }
-                if (sortorders.size() > 1) {
-                    Integer lowestSort = sortorders.first();
-                    boolean mergedExtra = false;
-                    for (Integer so : sortorders) {
-                        if (so.equals(lowestSort)) continue;
-                        try {
-                            Map<String, Object> extraSb = asMap(client.getJson(baseUrl, username, password,
-                                    apiUrl(baseUrl, "/contests/" + contestId + "/scoreboard?public=" + publicBoard + "&sortorder=" + so),
-                                    TIMEOUT_SECONDS));
-                            if (appendScoreboardRows(extraSb, rows, seenTeamIds) > 0) {
-                                mergedExtra = true;
-                            }
-                        } catch (Exception extraEx) {
-                            log.debug("拉取额外 sortorder={} 榜单失败，已忽略: {}", so, extraEx.getMessage());
+                boolean mergedExtra = false;
+                for (Integer so : sortorders) {
+                    // 默认 /scoreboard?public=... 已等价于 sortorder=0，跳过 0 避免重复请求
+                    if (so == 0) continue;
+                    try {
+                        Map<String, Object> extraSb = asMap(client.getJson(baseUrl, username, password,
+                                apiUrl(baseUrl, "/contests/" + contestId + "/scoreboard?public=" + publicBoard + "&sortorder=" + so),
+                                TIMEOUT_SECONDS));
+                        if (appendScoreboardRows(extraSb, rows, seenTeamIds) > 0) {
+                            mergedExtra = true;
                         }
+                    } catch (Exception extraEx) {
+                        log.debug("拉取额外 sortorder={} 榜单失败，已忽略: {}", so, extraEx.getMessage());
                     }
-                    if (mergedExtra) {
-                        rows.sort(Comparator.comparingInt(OjScoreboardBase.ScoreboardRow::numSolved).reversed()
-                                .thenComparingInt(OjScoreboardBase.ScoreboardRow::totalTime)
-                                .thenComparingInt(OjScoreboardBase.ScoreboardRow::rank));
-                    }
+                }
+                if (mergedExtra) {
+                    rows.sort(Comparator.comparingInt(OjScoreboardBase.ScoreboardRow::numSolved).reversed()
+                            .thenComparingInt(OjScoreboardBase.ScoreboardRow::totalTime)
+                            .thenComparingInt(OjScoreboardBase.ScoreboardRow::rank));
                 }
             } catch (Exception groupEx) {
                 log.debug("读取 DOMjudge groups 以合并多 sortorder 榜单失败，回退默认榜单: {}", groupEx.getMessage());

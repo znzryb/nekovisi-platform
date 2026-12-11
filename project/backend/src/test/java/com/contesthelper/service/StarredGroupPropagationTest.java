@@ -14,10 +14,14 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 /**
@@ -257,5 +261,229 @@ class StarredGroupPropagationTest {
         assertEquals(2, raw.rows().size(), "应合并 sortorder=0 与 sortorder=1 两组队伍");
         assertEquals("T_STAR", raw.rows().get(0).teamId(), "合并后按解题数/罚时排序，3 题打星队在 2 题正式队之前");
         assertEquals("T_MAIN", raw.rows().get(1).teamId());
+    }
+
+    private static Map<String, Object> djScoreboardRow(int rank, String teamId, int numSolved, int totalTime) {
+        return Map.of(
+                "rank", rank,
+                "team_id", teamId,
+                "score", Map.of("num_solved", numSolved, "total_time", totalTime),
+                "problems", List.of());
+    }
+
+    private static Map<String, Object> djScoreboard(String contestTime, List<Map<String, Object>> rows) {
+        return Map.of(
+                "contest_time", contestTime,
+                "state", Map.of(),
+                "rows", rows);
+    }
+
+    private static void stubCommonDomjudgeMetadata(DomjudgeClient client, String base, String contestId,
+                                                   List<Map<String, Object>> teams,
+                                                   List<Map<String, Object>> groups) throws Exception {
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/" + contestId + "/teams", 30))
+                .thenReturn(teams);
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/" + contestId + "/problems", 30))
+                .thenReturn(List.of(Map.of("id", "p1", "label", "A", "name", "Prob A", "ordinal", 1)));
+        when(client.getJson(base, "u", "p", base + "/api/v4/organizations", 30))
+                .thenReturn(List.of());
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/" + contestId + "/groups", 30))
+                .thenReturn(groups);
+    }
+
+    @Test
+    @DisplayName("OjScoreboardDomjudge：仅含单个非零 sortorder=1 可见组（默认榜单为空）自动补拉并返回全部队伍")
+    void domjudgeAdapterFetchesSingleNonZeroSortorderWhenDefaultEmpty() throws Exception {
+        DomjudgeClient client = mock(DomjudgeClient.class);
+        OjScoreboardDomjudge adapter = new OjScoreboardDomjudge(client);
+        String base = "http://dj.local";
+
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false", 30))
+                .thenReturn(djScoreboard("0:30:00", List.of()));
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false&sortorder=1", 30))
+                .thenReturn(djScoreboard("0:30:00", List.of(
+                        djScoreboardRow(2, "BOT_2", 1, 40),
+                        djScoreboardRow(1, "BOT_1", 3, 95))));
+        stubCommonDomjudgeMetadata(client, base, "c1",
+                List.of(
+                        Map.of("id", "BOT_1", "name", "机器人一号", "group_ids", List.of("g-bot")),
+                        Map.of("id", "BOT_2", "name", "机器人二号", "group_ids", List.of("12"))),
+                List.of(
+                        Map.of("id", "g-bot", "categoryid", 12, "name", "测试机器人组", "sortorder", 1, "hidden", false)));
+
+        var raw = adapter.fetchScoreboard(base, "u", "p", "c1", false);
+        assertEquals(2, raw.rows().size(), "仅含单个非零 sortorder=1 可见组时也必须补拉并返回全部队伍");
+        assertEquals("BOT_1", raw.rows().get(0).teamId());
+        assertEquals(3, raw.rows().get(0).numSolved());
+        assertEquals("BOT_2", raw.rows().get(1).teamId());
+        assertEquals(1, raw.rows().get(1).numSolved());
+
+        verify(client).getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false&sortorder=1", 30);
+        verify(client, never()).getJson(eq(base), eq("u"), eq("p"), contains("sortorder=0"), anyInt());
+    }
+
+    @Test
+    @DisplayName("OjScoreboardDomjudge：含多个非零 sortorder={1,2} 且无 0 时全部拉取、去重并按解题数/罚时/名次排序")
+    void domjudgeAdapterMergesMultipleNonZeroSortordersWithDedupAndSorting() throws Exception {
+        DomjudgeClient client = mock(DomjudgeClient.class);
+        OjScoreboardDomjudge adapter = new OjScoreboardDomjudge(client);
+        String base = "http://dj.local";
+
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=true", 30))
+                .thenReturn(djScoreboard("2:00:00", List.of()));
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=true&sortorder=1", 30))
+                .thenReturn(djScoreboard("2:00:00", List.of(
+                        djScoreboardRow(1, "T1A", 4, 200),
+                        djScoreboardRow(2, "T1B", 3, 150),
+                        djScoreboardRow(3, "T_DUP", 3, 120))));
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=true&sortorder=2", 30))
+                .thenReturn(djScoreboard("2:00:00", List.of(
+                        djScoreboardRow(1, "T2A", 4, 180),
+                        djScoreboardRow(1, "T2B", 3, 150),
+                        djScoreboardRow(2, "T_DUP", 99, 1))));
+        stubCommonDomjudgeMetadata(client, base, "c1",
+                List.of(
+                        Map.of("id", "T1A", "name", "组1甲", "group_ids", List.of("g-1")),
+                        Map.of("id", "T1B", "name", "组1乙", "group_ids", List.of("g-1")),
+                        Map.of("id", "T_DUP", "name", "跨组队", "group_ids", List.of("g-1", "g-2")),
+                        Map.of("id", "T2A", "name", "组2甲", "group_ids", List.of("g-2")),
+                        Map.of("id", "T2B", "name", "组2乙", "group_ids", List.of("g-2"))),
+                List.of(
+                        Map.of("id", "g-1", "categoryid", 21, "name", "非零组1", "sortorder", 1, "hidden", false),
+                        Map.of("id", "g-2", "categoryid", 22, "name", "非零组2", "sortorder", 2, "hidden", false)));
+
+        var raw = adapter.fetchScoreboard(base, "u", "p", "c1", true);
+        assertEquals(5, raw.rows().size(), "应合并 sortorder=1 与 sortorder=2 且对跨组重复队伍去重");
+        assertEquals(List.of("T2A", "T1A", "T_DUP", "T2B", "T1B"),
+                raw.rows().stream().map(OjScoreboardBase.ScoreboardRow::teamId).toList(),
+                "合并后应严格按 numSolved DESC -> totalTime ASC -> rank ASC 排序");
+
+        var dupRow = raw.rows().stream().filter(r -> "T_DUP".equals(r.teamId())).findFirst().orElseThrow();
+        assertEquals(3, dupRow.numSolved(), "去重应保留最先拉取到的 sortorder=1 记录，不被后续重复行覆盖");
+        assertEquals(120, dupRow.totalTime());
+
+        verify(client).getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=true&sortorder=1", 30);
+        verify(client).getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=true&sortorder=2", 30);
+        verify(client, never()).getJson(eq(base), eq("u"), eq("p"), contains("sortorder=0"), anyInt());
+    }
+
+    @Test
+    @DisplayName("OjScoreboardDomjudge：仅含 sortorder=0 可见组时不发起 &sortorder=0 或未使用/隐藏队伍组的多余请求")
+    void domjudgeAdapterSkipsExtraRequestsWhenOnlySortorderZeroVisible() throws Exception {
+        DomjudgeClient client = mock(DomjudgeClient.class);
+        OjScoreboardDomjudge adapter = new OjScoreboardDomjudge(client);
+        String base = "http://dj.local";
+
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=true", 30))
+                .thenReturn(djScoreboard("1:15:00", List.of(
+                        djScoreboardRow(1, "T_MAIN", 5, 300))));
+        stubCommonDomjudgeMetadata(client, base, "c1",
+                List.of(
+                        Map.of("id", "T_MAIN", "name", "正式队", "hidden", false, "group_ids", List.of("g-main")),
+                        Map.of("id", "T_HID", "name", "隐藏测试队", "hidden", true, "group_ids", List.of("g-hidden-team-only"))),
+                List.of(
+                        Map.of("id", "g-main", "categoryid", 3, "name", "正式组", "sortorder", 0, "hidden", false),
+                        Map.of("id", "g-hidden-team-only", "categoryid", 4, "name", "仅隐藏队使用", "sortorder", 2, "hidden", false),
+                        Map.of("id", "g-unused", "categoryid", 5, "name", "空组", "sortorder", 3, "hidden", false)));
+
+        var raw = adapter.fetchScoreboard(base, "u", "p", "c1", true);
+        assertEquals(1, raw.rows().size());
+        assertEquals("T_MAIN", raw.rows().get(0).teamId());
+
+        verify(client, never()).getJson(any(), any(), any(), contains("sortorder="), anyInt());
+    }
+
+    @Test
+    @DisplayName("OjScoreboardDomjudge：含 sortorder=0、sortorder=1 与 hidden=true（jury sortorder=100）时合并 0 与 1 并忽略隐藏组")
+    void domjudgeAdapterMergesZeroAndOneWhileIgnoringHiddenJuryGroup() throws Exception {
+        DomjudgeClient client = mock(DomjudgeClient.class);
+        OjScoreboardDomjudge adapter = new OjScoreboardDomjudge(client);
+        String base = "http://dj.local";
+
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false", 30))
+                .thenReturn(djScoreboard("1:45:00", List.of(
+                        djScoreboardRow(1, "T_MAIN", 2, 100))));
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false&sortorder=1", 30))
+                .thenReturn(djScoreboard("1:45:00", List.of(
+                        djScoreboardRow(1, "T_STAR", 4, 180),
+                        djScoreboardRow(2, "T_MAIN", 9, 10))));
+        stubCommonDomjudgeMetadata(client, base, "c1",
+                List.of(
+                        Map.of("id", "T_MAIN", "name", "正式队", "hidden", false, "group_ids", List.of("g-main")),
+                        Map.of("id", "T_STAR", "name", "打星队", "hidden", false, "group_ids", List.of("g-star")),
+                        Map.of("id", "T_JURY", "name", "评测裁判队", "hidden", false, "group_ids", List.of("g-jury"))),
+                List.of(
+                        Map.of("id", "g-main", "categoryid", 3, "name", "Participants", "sortorder", 0, "hidden", false),
+                        Map.of("id", "g-star", "categoryid", 4, "name", "Observers", "sortorder", 1, "hidden", false),
+                        Map.of("id", "g-jury", "categoryid", 2, "name", "jury", "sortorder", 100, "hidden", true)));
+
+        var raw = adapter.fetchScoreboard(base, "u", "p", "c1", false);
+        assertEquals(2, raw.rows().size(), "应合并 sortorder=0 与 sortorder=1，同时忽略 hidden=true 的 jury 组");
+        assertEquals(List.of("T_STAR", "T_MAIN"),
+                raw.rows().stream().map(OjScoreboardBase.ScoreboardRow::teamId).toList());
+        assertEquals(2, raw.rows().get(1).numSolved(), "默认榜单中已存在的队伍不应被后续 sortorder 重复行覆盖");
+
+        verify(client).getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false&sortorder=1", 30);
+        verify(client, never()).getJson(any(), any(), any(), contains("sortorder=0"), anyInt());
+        verify(client, never()).getJson(any(), any(), any(), contains("sortorder=100"), anyInt());
+    }
+
+    @Test
+    @DisplayName("OjScoreboardDomjudge：补拉某 sortorder 抛异常时优雅降级不中断，并继续合并其余 sortorder")
+    void domjudgeAdapterDegradesGracefullyWhenExtraSortorderThrows() throws Exception {
+        DomjudgeClient client = mock(DomjudgeClient.class);
+        OjScoreboardDomjudge adapter = new OjScoreboardDomjudge(client);
+        String base = "http://dj.local";
+
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false", 30))
+                .thenReturn(djScoreboard("2:10:00", List.of(
+                        djScoreboardRow(1, "T_MAIN", 2, 110))));
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false&sortorder=1", 30))
+                .thenThrow(new IOException("simulated timeout on sortorder=1"));
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false&sortorder=2", 30))
+                .thenReturn(djScoreboard("2:10:00", List.of(
+                        djScoreboardRow(1, "T_OK", 5, 240))));
+        stubCommonDomjudgeMetadata(client, base, "c1",
+                List.of(
+                        Map.of("id", "T_MAIN", "name", "正式队", "group_ids", List.of("g-0")),
+                        Map.of("id", "T_FAIL", "name", "失败组队", "group_ids", List.of("g-1")),
+                        Map.of("id", "T_OK", "name", "成功组队", "group_ids", List.of("g-2"))),
+                List.of(
+                        Map.of("id", "g-0", "categoryid", 30, "name", "正式组", "sortorder", 0, "hidden", false),
+                        Map.of("id", "g-1", "categoryid", 31, "name", "异常组", "sortorder", 1, "hidden", false),
+                        Map.of("id", "g-2", "categoryid", 32, "name", "正常组", "sortorder", 2, "hidden", false)));
+
+        var raw = adapter.fetchScoreboard(base, "u", "p", "c1", false);
+        assertEquals(2, raw.rows().size(), "sortorder=1 异常时不应中断，应保留默认行并继续合并 sortorder=2");
+        assertEquals(List.of("T_OK", "T_MAIN"),
+                raw.rows().stream().map(OjScoreboardBase.ScoreboardRow::teamId).toList());
+
+        verify(client).getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false&sortorder=1", 30);
+        verify(client).getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false&sortorder=2", 30);
+    }
+
+    @Test
+    @DisplayName("OjScoreboardDomjudge：读取 /groups 抛异常时优雅降级回退默认榜单")
+    void domjudgeAdapterDegradesGracefullyWhenGroupsEndpointThrows() throws Exception {
+        DomjudgeClient client = mock(DomjudgeClient.class);
+        OjScoreboardDomjudge adapter = new OjScoreboardDomjudge(client);
+        String base = "http://dj.local";
+
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/scoreboard?public=false", 30))
+                .thenReturn(djScoreboard("2:20:00", List.of(
+                        djScoreboardRow(1, "T_MAIN", 3, 150))));
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/teams", 30))
+                .thenReturn(List.of(Map.of("id", "T_MAIN", "name", "正式队", "group_ids", List.of("g-0"))));
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/problems", 30))
+                .thenReturn(List.of(Map.of("id", "p1", "label", "A", "name", "Prob A", "ordinal", 1)));
+        when(client.getJson(base, "u", "p", base + "/api/v4/organizations", 30))
+                .thenReturn(List.of());
+        when(client.getJson(base, "u", "p", base + "/api/v4/contests/c1/groups", 30))
+                .thenThrow(new DomjudgeClient.HttpStatusException(500, "groups endpoint unavailable"));
+
+        var raw = adapter.fetchScoreboard(base, "u", "p", "c1", false);
+        assertEquals(1, raw.rows().size(), "/groups 异常时应优雅降级返回默认榜单");
+        assertEquals("T_MAIN", raw.rows().get(0).teamId());
+        verify(client, never()).getJson(any(), any(), any(), contains("sortorder="), anyInt());
     }
 }
