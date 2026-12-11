@@ -90,6 +90,7 @@ function formatStoreSource(src: string | null | undefined): string {
     scoreboard_fetch: '榜单拉取',
     auto_refresh: '后台自动同步',
     live_tracker: '实时追踪同步',
+    rollcall_sync: '滚榜同步',
     resolver_last_good: '滚榜缓存（上次成功）',
     resolver_draft: '滚榜缓存（草稿）',
     resolver_cache: '滚榜缓存',

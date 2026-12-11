@@ -7,6 +7,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -46,13 +47,13 @@ public class OjDirectRollcallService {
 
     public static final int DEFAULT_FALLBACK_FREEZE_MINUTES = 60;
     private static final int TIMEOUT_SECONDS = 30;
-    private static final int HEAVY_TIMEOUT_SECONDS = 90;
     private static final DateTimeFormatter ISO_SECONDS = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssxxx");
     private static final ZoneOffset CN_OFFSET = ZoneOffset.ofHours(8);
     private static final Pattern RELTIME_PATTERN = Pattern.compile("^(-)?(\\d+):(\\d{2}):(\\d{2})(?:\\.(\\d+))?$");
 
     private final OjConfigRepository ojConfigs;
     private final DomjudgeClient client;
+    private final DomjudgeContestSnapshotFetcher snapshotFetcher;
     private final RollcallDataAssembler assembler;
     private final RollcallSlotService slotService;
     private final ObjectMapper mapper;
@@ -62,8 +63,19 @@ public class OjDirectRollcallService {
                                    RollcallDataAssembler assembler,
                                    RollcallSlotService slotService,
                                    ObjectMapper mapper) {
+        this(ojConfigs, client, new DomjudgeContestSnapshotFetcher(client), assembler, slotService, mapper);
+    }
+
+    @Autowired
+    public OjDirectRollcallService(OjConfigRepository ojConfigs,
+                                   DomjudgeClient client,
+                                   DomjudgeContestSnapshotFetcher snapshotFetcher,
+                                   RollcallDataAssembler assembler,
+                                   RollcallSlotService slotService,
+                                   ObjectMapper mapper) {
         this.ojConfigs = ojConfigs;
         this.client = client;
+        this.snapshotFetcher = snapshotFetcher != null ? snapshotFetcher : new DomjudgeContestSnapshotFetcher(client);
         this.assembler = assembler;
         this.slotService = slotService;
         this.mapper = mapper;
@@ -627,7 +639,7 @@ public class OjDirectRollcallService {
 
     // ==================== 内部拉取 DOMjudge 原始数据 ====================
 
-    record FetchedRawFeed(
+    public record FetchedRawFeed(
             String ndjson,
             String contestName,
             long durationSec,
@@ -638,156 +650,160 @@ public class OjDirectRollcallService {
     ) {
     }
 
-    FetchedRawFeed fetchRawFeedFromDomjudge(OjConfig oj, String cid) {
-        String baseUrl = oj.getBaseUrl();
-        String user = oj.getUsername();
-        String pass = oj.getPassword();
+    public record FetchedSnapshotAndFeed(
+            DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot snapshot,
+            FetchedRawFeed feed
+    ) {
+    }
+
+    /**
+     * 将统一拉取层返回的未过滤 9 类 DOMjudge 原始快照纯内存转换为滚榜用 {@link FetchedRawFeed}（0 网络开销）。
+     */
+    public FetchedRawFeed buildFetchedRawFeedFromSnapshot(
+            DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot snapshot) {
+        if (snapshot == null) {
+            throw new IllegalArgumentException("DomjudgeContestRawSnapshot 不能为空");
+        }
+        String cid = snapshot.ojContestId() == null ? "" : snapshot.ojContestId();
+        Map<String, Object> contest = snapshot.contest();
+        Map<String, Object> state = snapshot.state();
+        List<Map<String, Object>> problems = new ArrayList<>(snapshot.problems());
+        List<Map<String, Object>> teams = snapshot.teams();
+        List<Map<String, Object>> groups = snapshot.groups();
+        List<Map<String, Object>> orgs = snapshot.organizations();
+        List<Map<String, Object>> judgementTypes = snapshot.judgementTypes();
+        List<Map<String, Object>> submissions = snapshot.submissions();
+        List<Map<String, Object>> judgements = snapshot.judgements();
+
+        long durationSec = resolveDurationSec(contest, state);
+        long ojFreezeSec = resolveOjFreezeDurationSec(contest, state, durationSec);
+        String contestName = firstNonBlank(str(contest.get("name")), str(contest.get("formal_name")), cid);
+        List<RawGroupInfo> rawGroups = summarizeRawGroups(groups, teams);
+
+        // submission_id -> 最新有效 judgement
+        Map<String, Map<String, Object>> latestValidJudgement = new HashMap<>();
+        for (Map<String, Object> j : judgements) {
+            if (Boolean.FALSE.equals(j.get("valid")) || "false".equalsIgnoreCase(String.valueOf(j.get("valid")))) {
+                continue;
+            }
+            String sid = str(j.get("submission_id"));
+            if (sid == null) continue;
+            Map<String, Object> prev = latestValidJudgement.get(sid);
+            if (prev == null || isNewerJudgement(j, prev)) {
+                latestValidJudgement.put(sid, j);
+            }
+        }
+
+        List<Map<String, Object>> events = new ArrayList<>();
+        // contest
+        Map<String, Object> contestEvData = new LinkedHashMap<>();
+        contestEvData.put("id", cid);
+        contestEvData.put("name", contestName);
+        contestEvData.put("formal_name", firstNonBlank(str(contest.get("formal_name")), contestName));
+        contestEvData.put("start_time", str(contest.get("start_time")));
+        contestEvData.put("end_time", str(contest.get("end_time")));
+        contestEvData.put("duration", formatReltime(durationSec));
+        if (ojFreezeSec > 0) {
+            contestEvData.put("scoreboard_freeze_duration", formatReltime(ojFreezeSec));
+        }
+        contestEvData.put("penalty_time", contest.get("penalty_time") != null ? toInt(contest.get("penalty_time"), 20) : 20);
+        events.add(eventObj("contest", cid, contestEvData));
+
+        // state
+        events.add(eventObj("state", null, state));
+
+        // judgement-types
+        if (!judgementTypes.isEmpty()) {
+            for (Map<String, Object> jt : judgementTypes) {
+                String jid = str(jt.get("id"));
+                if (jid != null) {
+                    events.add(eventObj("judgement-types", jid, jt));
+                }
+            }
+        } else {
+            for (Map<String, Object> def : DomjudgeContestSnapshotFetcher.DEFAULT_JUDGEMENT_TYPES) {
+                String jid = str(def.get("id"));
+                if (jid != null) {
+                    events.add(eventObj("judgement-types", jid, def));
+                }
+            }
+        }
+
+        // organizations
+        for (Map<String, Object> o : orgs) {
+            String oid = str(o.get("id"));
+            if (oid != null) {
+                events.add(eventObj("organizations", oid, o));
+            }
+        }
+
+        // groups
+        Map<String, Map<String, Object>> groupById = new LinkedHashMap<>();
+        for (Map<String, Object> g : groups) {
+            String gid = firstNonBlank(str(g.get("id")), str(g.get("categoryid")));
+            if (gid == null) continue;
+            groupById.put(gid, g);
+            events.add(eventObj("groups", gid, g));
+        }
+        // 补齐 team.group_ids 里可能引用但 groups 列表没返回的 group
+        for (RawGroupInfo rg : rawGroups) {
+            if (!groupById.containsKey(rg.id())) {
+                events.add(eventObj("groups", rg.id(), Map.of(
+                        "id", rg.id(), "name", rg.name(),
+                        "sortorder", rg.sortorder(), "hidden", rg.hidden())));
+            }
+        }
+
+        // problems
+        problems.sort(Comparator.comparingInt(p -> toInt(p.get("ordinal"), 0)));
+        int ord = 1;
+        for (Map<String, Object> p : problems) {
+            String pid = str(p.get("id"));
+            if (pid == null) continue;
+            Map<String, Object> pd = new LinkedHashMap<>(p);
+            if (pd.get("ordinal") == null) pd.put("ordinal", ord);
+            ord++;
+            events.add(eventObj("problems", pid, pd));
+        }
+
+        // teams
+        for (Map<String, Object> t : teams) {
+            String tid = str(t.get("id"));
+            if (tid != null) {
+                events.add(eventObj("teams", tid, t));
+            }
+        }
+
+        // submissions + judgements（宽容跳过 pending/未判完，同时过滤赛前与赛后迟交）
+        int pendingJudgements = 0;
+        for (Map<String, Object> sub : submissions) {
+            String sid = str(sub.get("id"));
+            if (sid == null) continue;
+            long relSec = parseReltimeSeconds(str(sub.get("contest_time")));
+            if (relSec < 0 || (durationSec > 0 && relSec > durationSec)) {
+                continue;
+            }
+            Map<String, Object> j = latestValidJudgement.get(sid);
+            String verdict = j == null ? null : str(j.get("judgement_type_id"));
+            if (verdict == null || verdict.isBlank()) {
+                pendingJudgements++;
+                continue;
+            }
+            events.add(eventObj("submissions", sid, sub));
+            String jid = firstNonBlank(str(j.get("id")), "j-" + sid);
+            events.add(eventObj("judgements", jid, j));
+        }
+
+        return new FetchedRawFeed(serializeNdjson(events), contestName, durationSec, ojFreezeSec, pendingJudgements, rawGroups, state);
+    }
+
+    /** 拉取未过滤原始快照并同步构建滚榜 {@link FetchedRawFeed}（供滚榜写盘并反向回写榜单）。 */
+    public FetchedSnapshotAndFeed fetchRawSnapshotAndFeed(OjConfig oj, String ojContestId) {
         try {
-            Map<String, Object> contest = asMap(client.getJson(baseUrl, user, pass,
-                    apiUrl(baseUrl, "/contests/" + enc(cid)), TIMEOUT_SECONDS));
-            Map<String, Object> scoreboard = safeMap(baseUrl, user, pass,
-                    "/contests/" + enc(cid) + "/scoreboard?public=false", TIMEOUT_SECONDS);
-            List<Map<String, Object>> problems = safeList(baseUrl, user, pass,
-                    "/contests/" + enc(cid) + "/problems", TIMEOUT_SECONDS);
-            List<Map<String, Object>> teams = asMapList(client.getJson(baseUrl, user, pass,
-                    apiUrl(baseUrl, "/contests/" + enc(cid) + "/teams"), TIMEOUT_SECONDS));
-            List<Map<String, Object>> groups = safeList(baseUrl, user, pass,
-                    "/contests/" + enc(cid) + "/groups", TIMEOUT_SECONDS);
-            List<Map<String, Object>> orgs = safeList(baseUrl, user, pass,
-                    "/organizations", TIMEOUT_SECONDS);
-            List<Map<String, Object>> judgementTypes = safeList(baseUrl, user, pass,
-                    "/contests/" + enc(cid) + "/judgement-types", TIMEOUT_SECONDS);
-            // 先拉 submissions 再拉 judgements，避免竞争导致误判 pending
-            List<Map<String, Object>> submissions = safeList(baseUrl, user, pass,
-                    "/contests/" + enc(cid) + "/submissions", HEAVY_TIMEOUT_SECONDS);
-            List<Map<String, Object>> judgements = safeList(baseUrl, user, pass,
-                    "/contests/" + enc(cid) + "/judgements", HEAVY_TIMEOUT_SECONDS);
-
-            Map<String, Object> state = asMap(scoreboard.get("state"));
-            if (state.isEmpty()) {
-                state = safeMap(baseUrl, user, pass, "/contests/" + enc(cid) + "/state", TIMEOUT_SECONDS);
-            }
-            long durationSec = resolveDurationSec(contest, state);
-            long ojFreezeSec = resolveOjFreezeDurationSec(contest, state, durationSec);
-            String contestName = firstNonBlank(str(contest.get("name")), str(contest.get("formal_name")), cid);
-            List<RawGroupInfo> rawGroups = summarizeRawGroups(groups, teams);
-
-            // submission_id -> 最新有效 judgement
-            Map<String, Map<String, Object>> latestValidJudgement = new HashMap<>();
-            for (Map<String, Object> j : judgements) {
-                if (Boolean.FALSE.equals(j.get("valid")) || "false".equalsIgnoreCase(String.valueOf(j.get("valid")))) {
-                    continue;
-                }
-                String sid = str(j.get("submission_id"));
-                if (sid == null) continue;
-                Map<String, Object> prev = latestValidJudgement.get(sid);
-                if (prev == null || isNewerJudgement(j, prev)) {
-                    latestValidJudgement.put(sid, j);
-                }
-            }
-
-            List<Map<String, Object>> events = new ArrayList<>();
-            // contest
-            Map<String, Object> contestEvData = new LinkedHashMap<>();
-            contestEvData.put("id", cid);
-            contestEvData.put("name", contestName);
-            contestEvData.put("formal_name", firstNonBlank(str(contest.get("formal_name")), contestName));
-            contestEvData.put("start_time", str(contest.get("start_time")));
-            contestEvData.put("end_time", str(contest.get("end_time")));
-            contestEvData.put("duration", formatReltime(durationSec));
-            if (ojFreezeSec > 0) {
-                contestEvData.put("scoreboard_freeze_duration", formatReltime(ojFreezeSec));
-            }
-            contestEvData.put("penalty_time", contest.get("penalty_time") != null ? toInt(contest.get("penalty_time"), 20) : 20);
-            events.add(eventObj("contest", cid, contestEvData));
-
-            // state
-            events.add(eventObj("state", null, state));
-
-            // judgement-types
-            if (!judgementTypes.isEmpty()) {
-                for (Map<String, Object> jt : judgementTypes) {
-                    String jid = str(jt.get("id"));
-                    if (jid != null) {
-                        events.add(eventObj("judgement-types", jid, jt));
-                    }
-                }
-            } else {
-                for (String[] def : new String[][]{
-                        {"AC", "false"}, {"WA", "true"}, {"TLE", "true"}, {"MLE", "true"},
-                        {"RTE", "true"}, {"OLE", "true"}, {"NO", "true"}, {"CE", "false"}, {"PE", "false"}
-                }) {
-                    events.add(eventObj("judgement-types", def[0],
-                            Map.of("id", def[0], "penalty", Boolean.parseBoolean(def[1]))));
-                }
-            }
-
-            // organizations
-            for (Map<String, Object> o : orgs) {
-                String oid = str(o.get("id"));
-                if (oid != null) {
-                    events.add(eventObj("organizations", oid, o));
-                }
-            }
-
-            // groups
-            Map<String, Map<String, Object>> groupById = new LinkedHashMap<>();
-            for (Map<String, Object> g : groups) {
-                String gid = firstNonBlank(str(g.get("id")), str(g.get("categoryid")));
-                if (gid == null) continue;
-                groupById.put(gid, g);
-                events.add(eventObj("groups", gid, g));
-            }
-            // 补齐 team.group_ids 里可能引用但 groups 列表没返回的 group
-            for (RawGroupInfo rg : rawGroups) {
-                if (!groupById.containsKey(rg.id())) {
-                    events.add(eventObj("groups", rg.id(), Map.of(
-                            "id", rg.id(), "name", rg.name(),
-                            "sortorder", rg.sortorder(), "hidden", rg.hidden())));
-                }
-            }
-
-            // problems
-            problems.sort(Comparator.comparingInt(p -> toInt(p.get("ordinal"), 0)));
-            int ord = 1;
-            for (Map<String, Object> p : problems) {
-                String pid = str(p.get("id"));
-                if (pid == null) continue;
-                Map<String, Object> pd = new LinkedHashMap<>(p);
-                if (pd.get("ordinal") == null) pd.put("ordinal", ord);
-                ord++;
-                events.add(eventObj("problems", pid, pd));
-            }
-
-            // teams
-            for (Map<String, Object> t : teams) {
-                String tid = str(t.get("id"));
-                if (tid != null) {
-                    events.add(eventObj("teams", tid, t));
-                }
-            }
-
-            // submissions + judgements（宽容跳过 pending/未判完，同时过滤赛前与赛后迟交）
-            int pendingJudgements = 0;
-            for (Map<String, Object> sub : submissions) {
-                String sid = str(sub.get("id"));
-                if (sid == null) continue;
-                long relSec = parseReltimeSeconds(str(sub.get("contest_time")));
-                if (relSec < 0 || (durationSec > 0 && relSec > durationSec)) {
-                    continue;
-                }
-                Map<String, Object> j = latestValidJudgement.get(sid);
-                String verdict = j == null ? null : str(j.get("judgement_type_id"));
-                if (verdict == null || verdict.isBlank()) {
-                    pendingJudgements++;
-                    continue;
-                }
-                events.add(eventObj("submissions", sid, sub));
-                String jid = firstNonBlank(str(j.get("id")), "j-" + sid);
-                events.add(eventObj("judgements", jid, j));
-            }
-
-            return new FetchedRawFeed(serializeNdjson(events), contestName, durationSec, ojFreezeSec, pendingJudgements, rawGroups, state);
+            DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot snapshot =
+                    snapshotFetcher.fetch(oj, ojContestId, true);
+            FetchedRawFeed feed = buildFetchedRawFeedFromSnapshot(snapshot);
+            return new FetchedSnapshotAndFeed(snapshot, feed);
         } catch (ApiException e) {
             throw e;
         } catch (DomjudgeClient.HttpStatusException e) {
@@ -796,6 +812,10 @@ public class OjDirectRollcallService {
             if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             throw ApiException.badGateway(e, log);
         }
+    }
+
+    FetchedRawFeed fetchRawFeedFromDomjudge(OjConfig oj, String cid) {
+        return fetchRawSnapshotAndFeed(oj, cid).feed();
     }
 
     // ==================== 辅助方法 ====================

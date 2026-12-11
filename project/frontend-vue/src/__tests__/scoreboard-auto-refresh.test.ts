@@ -276,6 +276,45 @@ describe('比赛榜单自动更新控件与状态守卫', () => {
     }
   })
 
+  it('ScoreboardToolbar：最新快照来源为 rollcall_sync 时渲染「滚榜同步」，绝不露出原始英文键', () => {
+    const w = mount(ScoreboardToolbar, {
+      props: {
+        isFetching: false,
+        isExporting: false,
+        hasScoreboard: true,
+        mockMode: false,
+        scoreboardSource: 'latest',
+        hasLastGood: false,
+        isRestoring: false,
+        archived: false,
+        autoRefreshDisabled: false,
+        updatingAutoRefresh: false,
+        hasNewerLatestStore: true,
+        autoRefresh: {
+          enabled: true,
+          interval_sec: 30,
+          auto_stopped_reason: null,
+          last_attempt_at: '2026-12-10T14:20:00+08:00',
+          last_attempt_ok: true,
+          last_error: null,
+          delegated_to_live_tracker: false,
+        },
+        latestStore: {
+          exists: true,
+          fetched_at: '2026-12-10T14:25:00+08:00',
+          source: 'rollcall_sync',
+          has_pending: false,
+        },
+      },
+    })
+    mounted.push(w)
+
+    const text = w.text()
+    expect(text).toContain('最新快照：滚榜同步')
+    expect(text).not.toContain('rollcall_sync')
+    expect(w.html()).not.toContain('rollcall_sync')
+  })
+
   it('archiving 态按只读处理：不渲染写操作按钮与自动更新栏，仅读取归档/最新快照', async () => {
     const calledUrls: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {

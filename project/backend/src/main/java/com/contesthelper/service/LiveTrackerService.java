@@ -9,8 +9,15 @@ import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -58,6 +65,16 @@ public class LiveTrackerService {
     private final LiveTrackerBotService botService;
     private final ScoreboardService scoreboardService;
     private final ContestScoreboardStoreService contestScoreboardStoreService;
+    private final DomjudgeContestSnapshotFetcher snapshotFetcher;
+    private final PlatformRollcallService platformRollcallService;
+    private final TransactionTemplate transactionTemplate;
+    private final TransactionTemplate requiresNewTxTemplate;
+
+    private record FetchResult(
+            LiveTrackerDataset dataset,
+            DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot rawSnapshot
+    ) {
+    }
 
     private final ConcurrentHashMap<Long, Object> sessionLocks = new ConcurrentHashMap<>();
     /** 最近一次从 DOMjudge 拉取的 /state 原始状态（sessionId -> {started,frozen,ended,thawed,finalized}） */
@@ -95,6 +112,64 @@ public class LiveTrackerService {
                               LiveTrackerBotService botService,
                               ScoreboardService scoreboardService,
                               ContestScoreboardStoreService contestScoreboardStoreService) {
+        this(props, mapper, sessions, tasks, pushLogs, roomVolunteers, contests, ojConfigs,
+                contestAccounts, registrations, registrationForms, contestRooms, rooms, seats,
+                seatAssignments, domjudgeClient, rollcallSlotService, botService, scoreboardService,
+                contestScoreboardStoreService, new DomjudgeContestSnapshotFetcher(domjudgeClient), null);
+    }
+
+    public LiveTrackerService(AppProperties props,
+                              ObjectMapper mapper,
+                              LiveTrackerSessionRepository sessions,
+                              LiveTrackerTaskRepository tasks,
+                              LiveTrackerPushLogRepository pushLogs,
+                              LiveTrackerRoomVolunteerRepository roomVolunteers,
+                              ContestRepository contests,
+                              OjConfigRepository ojConfigs,
+                              ContestAccountRepository contestAccounts,
+                              RegistrationRepository registrations,
+                              RegistrationFormRepository registrationForms,
+                              ContestRoomRepository contestRooms,
+                              RoomRepository rooms,
+                              SeatRepository seats,
+                              SeatAssignmentRepository seatAssignments,
+                              DomjudgeClient domjudgeClient,
+                              RollcallSlotService rollcallSlotService,
+                              LiveTrackerBotService botService,
+                              ScoreboardService scoreboardService,
+                              ContestScoreboardStoreService contestScoreboardStoreService,
+                              DomjudgeContestSnapshotFetcher snapshotFetcher,
+                              @Nullable PlatformRollcallService platformRollcallService) {
+        this(props, mapper, sessions, tasks, pushLogs, roomVolunteers, contests, ojConfigs,
+                contestAccounts, registrations, registrationForms, contestRooms, rooms, seats,
+                seatAssignments, domjudgeClient, rollcallSlotService, botService, scoreboardService,
+                contestScoreboardStoreService, snapshotFetcher, platformRollcallService, null);
+    }
+
+    @Autowired
+    public LiveTrackerService(AppProperties props,
+                              ObjectMapper mapper,
+                              LiveTrackerSessionRepository sessions,
+                              LiveTrackerTaskRepository tasks,
+                              LiveTrackerPushLogRepository pushLogs,
+                              LiveTrackerRoomVolunteerRepository roomVolunteers,
+                              ContestRepository contests,
+                              OjConfigRepository ojConfigs,
+                              ContestAccountRepository contestAccounts,
+                              RegistrationRepository registrations,
+                              RegistrationFormRepository registrationForms,
+                              ContestRoomRepository contestRooms,
+                              RoomRepository rooms,
+                              SeatRepository seats,
+                              SeatAssignmentRepository seatAssignments,
+                              DomjudgeClient domjudgeClient,
+                              RollcallSlotService rollcallSlotService,
+                              LiveTrackerBotService botService,
+                              ScoreboardService scoreboardService,
+                              ContestScoreboardStoreService contestScoreboardStoreService,
+                              DomjudgeContestSnapshotFetcher snapshotFetcher,
+                              @Nullable PlatformRollcallService platformRollcallService,
+                              @Nullable PlatformTransactionManager txManager) {
         this.props = props;
         this.mapper = mapper;
         this.sessions = sessions;
@@ -115,6 +190,19 @@ public class LiveTrackerService {
         this.botService = botService;
         this.scoreboardService = scoreboardService;
         this.contestScoreboardStoreService = contestScoreboardStoreService;
+        this.snapshotFetcher = snapshotFetcher != null
+                ? snapshotFetcher
+                : new DomjudgeContestSnapshotFetcher(domjudgeClient);
+        this.platformRollcallService = platformRollcallService;
+        if (txManager != null) {
+            this.transactionTemplate = new TransactionTemplate(txManager);
+            TransactionTemplate rnt = new TransactionTemplate(txManager);
+            rnt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.requiresNewTxTemplate = rnt;
+        } else {
+            this.transactionTemplate = null;
+            this.requiresNewTxTemplate = null;
+        }
     }
 
     void setEmojiSwitchDelayMs(long delayMs) {
@@ -149,6 +237,7 @@ public class LiveTrackerService {
 
         String autoTitle = strOr(body.get("title"), "").trim();
         String defaultMode = "live";
+        boolean contestArchived = false;
 
         switch (sourceType) {
             case "contest" -> {
@@ -157,6 +246,7 @@ public class LiveTrackerService {
                 ojConfigId = c.getOjConfigId();
                 ojContestId = c.getOjContestId() == null ? "" : c.getOjContestId();
                 if (autoTitle.isEmpty()) autoTitle = c.getName() + " · 实时追踪";
+                contestArchived = PlatformRollcallService.isArchivedStatus(c.getStatus());
             }
             case "oj_direct" -> {
                 if (ojConfigId == null || ojContestId.isEmpty()) {
@@ -187,7 +277,7 @@ public class LiveTrackerService {
         if (!Set.of("all", "new_only").contains(catchupMode)) catchupMode = "all";
 
         int interval = clampInterval(toInt(body.get("auto_refresh_interval_sec"), 10));
-        boolean autoRefresh = "live".equals(mode) && boolVal(body.get("auto_refresh_enabled"), true);
+        boolean autoRefresh = !contestArchived && "live".equals(mode) && boolVal(body.get("auto_refresh_enabled"), true);
 
         List<Map<String, Object>> rules = body.get("rules_config") instanceof List<?> list && !list.isEmpty()
                 ? (List<Map<String, Object>>) list
@@ -222,11 +312,14 @@ public class LiveTrackerService {
                 .build();
         entity = sessions.save(entity);
 
-        // 滚榜槽位来源直接本地初始化数据集（无网络依赖），其他来源尽量做一次初始拉取
-        try {
-            syncSession(entity.getId(), false);
-        } catch (Exception e) {
-            log.warn("新建追踪会话 {} 初始同步失败（会话已保留，可稍后手动拉取）: {}", entity.getId(), e.getMessage());
+        // 滚榜槽位来源直接本地初始化数据集（无网络依赖），其他来源尽量做一次初始拉取；
+        // 归档中/已归档的平台比赛严禁主动向远端 OJ 发起拉取
+        if (!contestArchived) {
+            try {
+                syncSession(entity.getId(), false);
+            } catch (Exception e) {
+                log.warn("新建追踪会话 {} 初始同步失败（会话已保留，可稍后手动拉取）: {}", entity.getId(), e.getMessage());
+            }
         }
         return getSession(entity.getId());
     }
@@ -255,6 +348,12 @@ public class LiveTrackerService {
             if (body.containsKey("auto_refresh_enabled")) {
                 boolean enabled = boolVal(body.get("auto_refresh_enabled"), false);
                 s.setAutoRefreshEnabled("live".equals(s.getMode()) && enabled);
+            }
+            if ("contest".equals(s.getSourceType()) && s.getContestId() != null) {
+                Contest linked = contests.findById(s.getContestId()).orElse(null);
+                if (linked != null && PlatformRollcallService.isArchivedStatus(linked.getStatus())) {
+                    s.setAutoRefreshEnabled(false);
+                }
             }
             if (body.containsKey("auto_refresh_interval_sec")) {
                 s.setAutoRefreshIntervalSec(clampInterval(toInt(body.get("auto_refresh_interval_sec"), 10)));
@@ -306,22 +405,114 @@ public class LiveTrackerService {
         }
     }
 
-    @Transactional
     public void deleteSession(Long id) {
-        synchronized (lockFor(id)) {
-            if (!sessions.existsById(id)) {
-                throw ApiException.notFound("追踪会话不存在");
+        Runnable postCommitCleanup = () -> {
+            synchronized (lockFor(id)) {
+                lastBacklogRemindAt.remove(id);
+                remindedOverdueTaskIds.remove(id);
+                lastFetchedOjStateBySession.remove(id);
+                emergencyStopFlags.remove(id);
+                clearEmojiStateForSession(id);
+                deleteSessionDir(id);
             }
-            pushLogs.deleteBySessionId(id);
-            tasks.deleteBySessionId(id);
-            roomVolunteers.deleteBySessionId(id);
-            sessions.deleteById(id);
-            lastBacklogRemindAt.remove(id);
-            remindedOverdueTaskIds.remove(id);
-            lastFetchedOjStateBySession.remove(id);
-            clearEmojiStateForSession(id);
-            deleteSessionDir(id);
+        };
+        boolean outerTxActive = TransactionSynchronizationManager.isSynchronizationActive();
+        synchronized (lockFor(id)) {
+            Runnable dbDelete = () -> {
+                if (!sessions.existsById(id)) {
+                    throw ApiException.notFound("追踪会话不存在");
+                }
+                pushLogs.deleteBySessionId(id);
+                tasks.deleteBySessionId(id);
+                roomVolunteers.deleteBySessionId(id);
+                sessions.deleteById(id);
+            };
+            if (transactionTemplate != null) {
+                transactionTemplate.executeWithoutResult(status -> dbDelete.run());
+            } else {
+                dbDelete.run();
+            }
+            // 保留 sessionLocks 中的轻量 Object monitor 杜绝并发破坏互斥；
+            // 处于外层事务时推迟到 afterCommit 再清内存和删盘，避免事务回滚导致 DB 复活但磁盘已删
+            if (outerTxActive) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        postCommitCleanup.run();
+                    }
+                });
+            } else {
+                postCommitCleanup.run();
+            }
         }
+    }
+
+    /** 停用指定平台比赛下所有已开启自动轮询的实时追踪会话，返回停用数量。 */
+    public int disableAutoRefreshForContest(Long contestId) {
+        if (contestId == null) {
+            return 0;
+        }
+        // 使用独立新事务（REQUIRES_NEW）执行读写，兼容从外层事务 TransactionSynchronization.afterCommit() 回调触发的场景
+        List<LiveTrackerSession> candidates = executeInNewTransaction(sessions::findAllByOrderByUpdatedAtDesc);
+        int disabled = 0;
+        for (LiveTrackerSession cand : candidates) {
+            if (!"contest".equals(cand.getSourceType())
+                    || !contestId.equals(cand.getContestId())
+                    || !Boolean.TRUE.equals(cand.getAutoRefreshEnabled())) {
+                continue;
+            }
+            synchronized (lockFor(cand.getId())) {
+                boolean updated = Boolean.TRUE.equals(executeInNewTransaction(() -> {
+                    LiveTrackerSession latest = sessions.findById(cand.getId()).orElse(null);
+                    if (latest == null
+                            || !"contest".equals(latest.getSourceType())
+                            || !contestId.equals(latest.getContestId())
+                            || !Boolean.TRUE.equals(latest.getAutoRefreshEnabled())) {
+                        return false;
+                    }
+                    latest.setAutoRefreshEnabled(false);
+                    latest.setDataRevision(latest.getDataRevision() + 1);
+                    latest.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
+                    sessions.save(latest);
+                    return true;
+                }));
+                if (updated) {
+                    disabled++;
+                }
+            }
+        }
+        return disabled;
+    }
+
+    private <T> T executeInNewTransaction(java.util.function.Supplier<T> action) {
+        if (requiresNewTxTemplate != null) {
+            return requiresNewTxTemplate.execute(status -> action.get());
+        }
+        return action.get();
+    }
+
+    /** 清理已删除平台比赛关联的所有实时追踪会话（逐会话短事务删 DB 子表 + 内存 Map 与磁盘目录清理），返回清理数量。 */
+    public int cleanupSessionsForDeletedContest(Long contestId) {
+        if (contestId == null) {
+            return 0;
+        }
+        List<LiveTrackerSession> candidates = sessions.findAllByOrderByUpdatedAtDesc();
+        List<Long> targetIds = new ArrayList<>();
+        for (LiveTrackerSession s : candidates) {
+            if ("contest".equals(s.getSourceType()) && contestId.equals(s.getContestId()) && s.getId() != null) {
+                targetIds.add(s.getId());
+            }
+        }
+        int cleaned = 0;
+        for (Long sid : targetIds) {
+            try {
+                deleteSession(sid);
+                cleaned++;
+            } catch (ApiException e) {
+                log.debug("清理已删除比赛 {} 的实时追踪会话 {} 时跳过: {}", contestId, sid, e.getMessage());
+            }
+        }
+        return cleaned;
     }
 
     /** 重置会话下的任务与推送日志（保留机房志愿者绑定，适合测试演练后清空重新来）。 */
@@ -351,12 +542,18 @@ public class LiveTrackerService {
     // ==================== 同步与规则对账 ====================
 
     public Map<String, Object> syncSession(Long id, boolean silent) {
+        LiveTrackerSession syncedSession;
+        LiveTrackerDataset syncedDataset;
+        DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot syncedRawSnapshot;
+        Map<String, Object> out;
+
         synchronized (lockFor(id)) {
             LiveTrackerSession s = getSession(id);
             LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
             s.setLastAttemptAt(now);
             try {
-                LiveTrackerDataset ds = fetchDatasetForSession(s);
+                FetchResult fetched = fetchDatasetWithSnapshot(s);
+                LiveTrackerDataset ds = fetched.dataset();
                 writeDataset(id, ds);
                 s.setContestDurationSec(ds.durationSec());
                 s.setPenaltyTime(ds.penaltyTime());
@@ -367,16 +564,11 @@ public class LiveTrackerService {
                 s.setUpdatedAt(now);
                 s = sessions.save(s);
 
-                // 平台比赛同步成功时被动回写比赛最新榜单存储（不重复打 OJ，异常隔离不影响追踪主流程）
-                if ("contest".equals(s.getSourceType()) && s.getContestId() != null) {
-                    writeBackContestLatestScoreboard(s, ds);
-                }
-
                 ReconcileSummary summary = "live".equals(s.getMode())
                         ? reconcileTasks(s, ds)
                         : new ReconcileSummary(0, 0, 0);
 
-                Map<String, Object> out = new LinkedHashMap<>();
+                out = new LinkedHashMap<>();
                 out.put("session", s);
                 out.put("team_count", ds.teams().size());
                 out.put("problem_count", ds.problems().size());
@@ -384,7 +576,10 @@ public class LiveTrackerService {
                 out.put("created_tasks", summary.created());
                 out.put("cancelled_tasks", summary.cancelled());
                 out.put("anomaly_tasks", summary.anomalies());
-                return out;
+
+                syncedSession = s;
+                syncedDataset = ds;
+                syncedRawSnapshot = fetched.rawSnapshot();
             } catch (Exception e) {
                 s.setLastAttemptOk(false);
                 s.setLastError(truncate(e.getMessage(), 1000));
@@ -398,6 +593,13 @@ public class LiveTrackerService {
                 throw ApiException.badGateway(e, log);
             }
         }
+
+        // 释放 sessionLocks 之后、返回之前执行双写穿（零锁嵌套、零 AB-BA 死锁，且同步完成）
+        if ("contest".equals(syncedSession.getSourceType()) && syncedSession.getContestId() != null) {
+            writeThroughContestOutputs(syncedSession, syncedDataset, syncedRawSnapshot);
+        }
+
+        return out;
     }
 
     public record ReconcileSummary(int created, int cancelled, int anomalies) {
@@ -430,7 +632,13 @@ public class LiveTrackerService {
             cfg.put("emergency_stopped", false);
             s.setBotConfig(cfg);
             if ("live".equals(s.getMode()) && enableAutoRefresh) {
-                s.setAutoRefreshEnabled(true);
+                boolean linkedArchived = "contest".equals(s.getSourceType()) && s.getContestId() != null
+                        && contests.findById(s.getContestId())
+                                .map(c -> PlatformRollcallService.isArchivedStatus(c.getStatus()))
+                                .orElse(false);
+                if (!linkedArchived) {
+                    s.setAutoRefreshEnabled(true);
+                }
             }
             s.setDataRevision(s.getDataRevision() + 1);
             s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
@@ -750,12 +958,40 @@ public class LiveTrackerService {
         return out;
     }
 
-    private void writeBackContestLatestScoreboard(LiveTrackerSession s, LiveTrackerDataset ds) {
+    private void writeThroughContestOutputs(LiveTrackerSession s,
+                                            LiveTrackerDataset ds,
+                                            DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot rawSnapshot) {
+        Contest contest;
         try {
-            Contest contest = contests.findById(s.getContestId()).orElse(null);
-            if (contest == null) {
-                return;
+            contest = contests.findById(s.getContestId()).orElse(null);
+        } catch (Exception e) {
+            log.warn("实时追踪会话 {} 查询关联比赛 {} 失败，跳过写穿: {}",
+                    s.getId(), s.getContestId(), e.getMessage());
+            return;
+        }
+        if (contest == null || PlatformRollcallService.isArchivedStatus(contest.getStatus())) {
+            return;
+        }
+
+        // 1. 写穿比赛最新榜单存储（异常隔离，不重复打 OJ）
+        writeBackContestLatestScoreboard(contest, s, ds);
+
+        // 2. 写穿平台滚榜离线快照（独立异常隔离，绝不影响实时追踪主流程）
+        if (platformRollcallService != null && rawSnapshot != null) {
+            try {
+                platformRollcallService.ingestExternalRawSnapshot(contest.getId(), rawSnapshot, "live_tracker");
+            } catch (Exception ex) {
+                log.warn("实时追踪会话 {} 写穿比赛 {} 滚榜离线快照失败（已忽略，不影响主流程）: {}",
+                        s.getId(), contest.getId(), ex.getMessage());
             }
+        }
+    }
+
+    private void writeBackContestLatestScoreboard(Contest contest, LiveTrackerSession s, LiveTrackerDataset ds) {
+        if (contest == null || PlatformRollcallService.isArchivedStatus(contest.getStatus())) {
+            return;
+        }
+        try {
             Map<String, Object> ojState = lastFetchedOjStateBySession.get(s.getId());
             Map<String, Object> sb = scoreboardService.buildScoreboardFromLiveTrackerDataset(contest, ds, ojState);
             Set<String> submittedTeamIds = ScoreboardService.extractSubmittedTeamIds(sb);
@@ -2286,17 +2522,22 @@ public class LiveTrackerService {
     // ==================== 数据集拉取（本地比赛 / OJ 直连 / 滚榜槽位） ====================
 
     private LiveTrackerDataset fetchDatasetForSession(LiveTrackerSession session) throws IOException, InterruptedException {
-        LiveTrackerDataset ds = switch (session.getSourceType()) {
-            case "rollcall_slot" -> buildFromRollcallSlot(session);
+        return fetchDatasetWithSnapshot(session).dataset();
+    }
+
+    private FetchResult fetchDatasetWithSnapshot(LiveTrackerSession session) throws IOException, InterruptedException {
+        FetchResult fetched = switch (session.getSourceType()) {
+            case "rollcall_slot" -> new FetchResult(buildFromRollcallSlot(session), null);
             case "contest" -> buildFromLocalContest(session);
             case "oj_direct" -> buildFromOjDirect(session);
             default -> throw ApiException.badRequest("不支持的数据源: " + session.getSourceType());
         };
+        LiveTrackerDataset ds = fetched.dataset();
         List<SeatMapEntry> customSeats = readSeatMap(session.getId());
         if (!customSeats.isEmpty()) {
             ds = applyCustomSeatMapToDataset(ds, customSeats).dataset();
         }
-        return ds;
+        return new FetchResult(ds, fetched.rawSnapshot());
     }
 
     // ==================== 自定义座位表导入与 2D 机房自动绑定 ====================
@@ -2359,20 +2600,24 @@ public class LiveTrackerService {
     }
 
     public Map<String, Object> clearSeatMap(Long sessionId) {
+        boolean needsSync;
         synchronized (lockFor(sessionId)) {
-            LiveTrackerSession s = getSession(sessionId);
+            getSession(sessionId);
             try {
                 Files.deleteIfExists(seatMapPath(sessionId));
             } catch (IOException ignored) {
             }
             // 若已有持久化数据集，重新拉取恢复原始排座；若尚无数据集（如平台比赛赛前），清空覆盖文件即恢复平台排座
-            if (readDataset(sessionId) != null) {
-                try {
-                    syncSession(sessionId, true);
-                } catch (Exception ignored) {
-                }
-                s = getSession(sessionId);
+            needsSync = readDataset(sessionId) != null;
+        }
+        if (needsSync) {
+            try {
+                syncSession(sessionId, true);
+            } catch (Exception ignored) {
             }
+        }
+        synchronized (lockFor(sessionId)) {
+            LiveTrackerSession s = getSession(sessionId);
             s.setDataRevision(s.getDataRevision() + 1);
             s.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
             sessions.save(s);
@@ -2967,16 +3212,20 @@ public class LiveTrackerService {
         );
     }
 
-    private LiveTrackerDataset buildFromLocalContest(LiveTrackerSession session) throws IOException, InterruptedException {
+    private FetchResult buildFromLocalContest(LiveTrackerSession session) throws IOException, InterruptedException {
         Contest contest = contests.findById(session.getContestId())
                 .orElseThrow(() -> ApiException.badRequest("关联的平台比赛不存在"));
+        if (PlatformRollcallService.isArchivedStatus(contest.getStatus())) {
+            throw ApiException.badRequest("比赛已归档或正在归档，停止实时拉取远端 OJ");
+        }
         if (contest.getOjConfigId() == null || contest.getOjContestId() == null || contest.getOjContestId().isBlank()) {
             throw ApiException.badRequest("该平台比赛尚未绑定 DOMjudge 比赛 ID");
         }
         OjConfig oj = ojConfigs.findById(contest.getOjConfigId())
                 .orElseThrow(() -> ApiException.badRequest("OJ 配置不存在"));
 
-        LiveTrackerDataset base = fetchFromDomjudge(oj, contest.getOjContestId(), "contest", session.getBotConfig(), session.getId());
+        FetchResult baseRes = fetchFromDomjudge(oj, contest.getOjContestId(), "contest", session.getBotConfig(), session.getId());
+        LiveTrackerDataset base = baseRes.dataset();
 
         // 构建本地账号 + 排座 + 报名数据 + 2D 机房布局映射
         List<ContestAccount> accList = contestAccounts.findByContestIdAndAccountType(contest.getId(), "contest");
@@ -3118,7 +3367,7 @@ public class LiveTrackerService {
             roomLayouts.add(new LiveTrackerDataset.RoomLayoutItem(room.getId(), room.getName(), seatItems, assignItems));
         }
 
-        return new LiveTrackerDataset(
+        LiveTrackerDataset enrichedDs = new LiveTrackerDataset(
                 contest.getName(),
                 "contest",
                 base.durationSec(),
@@ -3132,6 +3381,7 @@ public class LiveTrackerService {
                 base.submissions(),
                 roomLayouts
         );
+        return new FetchResult(enrichedDs, baseRes.rawSnapshot());
     }
 
     /** 汇总平台比赛数据库中的机房与排座覆盖统计（不依赖 OJ 连接）。 */
@@ -3418,45 +3668,29 @@ public class LiveTrackerService {
         return "";
     }
 
-    private LiveTrackerDataset buildFromOjDirect(LiveTrackerSession session) throws IOException, InterruptedException {
+    private FetchResult buildFromOjDirect(LiveTrackerSession session) throws IOException, InterruptedException {
         OjConfig oj = ojConfigs.findById(session.getOjConfigId())
                 .orElseThrow(() -> ApiException.badRequest("OJ 配置不存在"));
         return fetchFromDomjudge(oj, session.getOjContestId(), "oj_direct", session.getBotConfig(), session.getId());
     }
 
     /**
-     * 通过 DOMjudge CCS v4 管理员接口拉取全量比赛数据（不受封榜限制）。
+     * 通过统一快照拉取层获取 DOMjudge CCS v4 管理员全量比赛数据（不受封榜限制）。
      */
-    private LiveTrackerDataset fetchFromDomjudge(OjConfig oj,
-                                                 String ojContestId,
-                                                 String sourceType,
-                                                 Map<String, Object> botConfig,
-                                                 Long sessionId) throws IOException, InterruptedException {
-        String baseUrl = OjScoreboardDomjudge.normalizeBaseUrl(oj.getBaseUrl());
-        String user = oj.getUsername();
-        String pass = oj.getPassword();
-        String cid = URLEncoder.encode(ojContestId, StandardCharsets.UTF_8);
+    private FetchResult fetchFromDomjudge(OjConfig oj,
+                                          String ojContestId,
+                                          String sourceType,
+                                          Map<String, Object> botConfig,
+                                          Long sessionId) throws IOException, InterruptedException {
+        DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot snapshot =
+                snapshotFetcher.fetch(oj, ojContestId, true);
 
-        Map<String, Object> contestMeta = asMap(domjudgeClient.getJson(baseUrl, user, pass,
-                baseUrl + "/api/v4/contests/" + cid, TIMEOUT_SECONDS));
-        List<Map<String, Object>> rawProblems = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
-                baseUrl + "/api/v4/contests/" + cid + "/problems", TIMEOUT_SECONDS));
-        List<Map<String, Object>> rawTeams = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
-                baseUrl + "/api/v4/contests/" + cid + "/teams", TIMEOUT_SECONDS));
-        List<Map<String, Object>> rawGroups = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
-                baseUrl + "/api/v4/contests/" + cid + "/groups", TIMEOUT_SECONDS));
-        List<Map<String, Object>> rawOrgs = List.of();
-        try {
-            rawOrgs = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
-                    baseUrl + "/api/v4/organizations", TIMEOUT_SECONDS));
-        } catch (Exception ignored) {
-        }
-        Map<String, Object> rawState = Map.of();
-        try {
-            rawState = asMap(domjudgeClient.getJson(baseUrl, user, pass,
-                    baseUrl + "/api/v4/contests/" + cid + "/state", TIMEOUT_SECONDS));
-        } catch (Exception ignored) {
-        }
+        Map<String, Object> contestMeta = snapshot.contest();
+        List<Map<String, Object>> rawProblems = new ArrayList<>(snapshot.problems());
+        List<Map<String, Object>> rawTeams = snapshot.teams();
+        List<Map<String, Object>> rawGroups = snapshot.groups();
+        List<Map<String, Object>> rawOrgs = snapshot.organizations();
+        Map<String, Object> rawState = snapshot.state();
         if (sessionId != null) {
             Map<String, Object> normalizedState = new LinkedHashMap<>();
             normalizedState.put("started", rawState.get("started"));
@@ -3466,11 +3700,12 @@ public class LiveTrackerService {
             normalizedState.put("finalized", rawState.get("finalized"));
             lastFetchedOjStateBySession.put(sessionId, normalizedState);
         }
-        // 先拉 submissions 再拉 judgements，避免边界瞬间漏判
-        List<Map<String, Object>> rawSubs = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
-                baseUrl + "/api/v4/contests/" + cid + "/submissions", HEAVY_TIMEOUT_SECONDS));
-        List<Map<String, Object>> rawJudgements = asMapList(domjudgeClient.getJson(baseUrl, user, pass,
-                baseUrl + "/api/v4/contests/" + cid + "/judgements", HEAVY_TIMEOUT_SECONDS));
+        List<Map<String, Object>> rawSubs = snapshot.submissions();
+        List<Map<String, Object>> rawJudgements = snapshot.judgements();
+
+        // 统一复用 DomjudgeContestSnapshotFetcher.resolveVerdictPolicy，确保与滚榜/榜单口径 100% 一致
+        DomjudgeContestSnapshotFetcher.VerdictPolicy verdictPolicy =
+                DomjudgeContestSnapshotFetcher.resolveVerdictPolicy(snapshot.judgementTypes());
 
         Map<String, String> orgNameById = new HashMap<>();
         for (Map<String, Object> o : rawOrgs) {
@@ -3545,9 +3780,9 @@ public class LiveTrackerService {
             String sid = strOr(s.get("id"), "");
             int timeSec = parseReltimeToSec(strOr(s.get("contest_time"), "0:00:00"));
             Map<String, Object> j = validJudgements.get(sid);
-            String verdict = j == null ? "" : strOr(j.get("judgement_type_id"), "").toUpperCase(Locale.ROOT);
-            boolean solved = "AC".equals(verdict);
-            boolean penalty = !verdict.isEmpty() && !solved && !"CE".equals(verdict);
+            String verdict = j == null ? "" : strOr(j.get("judgement_type_id"), "").trim().toUpperCase(Locale.ROOT);
+            boolean solved = verdictPolicy.isSolved(verdict);
+            boolean penalty = verdictPolicy.isPenalty(verdict);
             subs.add(new LiveTrackerDataset.SubmissionItem(
                     sid,
                     strOr(s.get("team_id"), ""),
@@ -3574,7 +3809,7 @@ public class LiveTrackerService {
             }
         }
 
-        return new LiveTrackerDataset(
+        LiveTrackerDataset dataset = new LiveTrackerDataset(
                 strOr(contestMeta.get("formal_name"), strOr(contestMeta.get("name"), ojContestId)),
                 sourceType,
                 durationSec,
@@ -3588,6 +3823,7 @@ public class LiveTrackerService {
                 subs,
                 List.of()
         );
+        return new FetchResult(dataset, snapshot);
     }
 
     private LiveTrackerDataset reapplyLocationRegex(LiveTrackerDataset ds, Map<String, Object> botConfig) {

@@ -6,6 +6,8 @@ import com.contesthelper.repository.ContestAccountRepository;
 import com.contesthelper.repository.ContestRepository;
 import lombok.Getter;
 import lombok.Setter;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
@@ -74,18 +76,31 @@ public class PushTaskService {
     private final RegistrationFormGuard formGuard;
     private final TransactionTemplate transactionTemplate;
     private final ContestArchiveService archives;
+    private final LiveTrackerService liveTrackerService;
 
     public PushTaskService(ContestPushService contestPushService,
                            ContestRepository contests,
                            ContestAccountRepository contestAccounts,
                            RegistrationFormGuard formGuard,
                            PlatformTransactionManager txManager, ContestArchiveService archives) {
+        this(contestPushService, contests, contestAccounts, formGuard, txManager, archives, null);
+    }
+
+    @Autowired
+    public PushTaskService(ContestPushService contestPushService,
+                           ContestRepository contests,
+                           ContestAccountRepository contestAccounts,
+                           RegistrationFormGuard formGuard,
+                           PlatformTransactionManager txManager,
+                           ContestArchiveService archives,
+                           @Nullable LiveTrackerService liveTrackerService) {
         this.contestPushService = contestPushService;
         this.contests = contests;
         this.contestAccounts = contestAccounts;
         this.formGuard = formGuard;
         this.transactionTemplate = new TransactionTemplate(txManager);
         this.archives = archives;
+        this.liveTrackerService = liveTrackerService;
     }
 
     // ==================== 推送任务 ====================
@@ -381,6 +396,19 @@ public class PushTaskService {
                 if (!"archiving".equals(current.getStatus())) throw new java.util.concurrent.CancellationException("归档已取消");
                 doArchive(contestId);
             });
+
+            if (liveTrackerService != null) {
+                try {
+                    int disabled = liveTrackerService.disableAutoRefreshForContest(contestId);
+                    if (disabled > 0) {
+                        log.info("[Cleanup] 比赛归档完成，已自动停用 {} 个实时追踪会话的自动轮询 contestId={}",
+                                disabled, contestId);
+                    }
+                } catch (Exception ex) {
+                    log.warn("[Cleanup] 比赛归档完成后自动停用实时追踪失败（已忽略） contestId={} cause={}",
+                            contestId, ex.getMessage());
+                }
+            }
 
             synchronized (cleanupTasks) {
                 CleanupTaskStatus task = cleanupTasks.get(contestId);

@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   <li>每 5 秒扫描全部平台比赛，重启后端后自动恢复磁盘中开启了自动更新的比赛</li>
  *   <li>按单比赛 {@code autoRefreshIntervalSec}（15s..3600s）节流触发</li>
  *   <li>按比赛 ID 维度的 {@link AtomicBoolean} 防重入，避免慢 OJ 堆积并发请求</li>
+ *   <li>若同比赛存在活跃的 live 模式「平台比赛」实时追踪会话（120s 活跃窗口），自动委派避让跳过重复轮询</li>
  *   <li>比赛进入 {@code archiving}/{@code archived} 时自动跳过并关闭 {@code auto_refresh_enabled}</li>
  *   <li>单比赛拉取失败完全静默，绝不中断其他比赛调度，绝不关闭自动更新开关</li>
  * </ul>
@@ -80,6 +81,9 @@ public class PlatformRollcallAutoRefreshScheduler {
                 continue;
             }
             if (!isDue(stored, nowEpochSec)) {
+                continue;
+            }
+            if (platformRollcallService.isDelegatedToLiveTracker(contestId)) {
                 continue;
             }
 

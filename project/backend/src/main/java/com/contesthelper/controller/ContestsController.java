@@ -13,10 +13,14 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
+import org.springframework.lang.Nullable;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
@@ -81,6 +85,8 @@ public class ContestsController {
     private final ContestResponseAssembler contestResponseAssembler;
     private final ContestArchiveService contestArchiveService;
     private final AppProperties appProperties;
+    private final PlatformRollcallService platformRollcallService;
+    private final LiveTrackerService liveTrackerService;
 
     public ContestsController(ContestRepository contests,
                               ContestRoomRepository contestRooms,
@@ -116,6 +122,53 @@ public class ContestsController {
                               AppProperties appProperties,
                               RegistrationFormGuard registrationFormGuard,
                               PlatformTransactionManager txManager) {
+        this(contests, contestRooms, groupMappings, seatAssignments, contestAccounts, ojEntities,
+                registrations, forms, rooms, seats, ojConfigs, seatAssignmentService,
+                contestAccountService, contestExportService, contestPushService, pushTaskService,
+                pushVerifyService, scoreboardService, scoreboardCacheService,
+                contestScoreboardStoreService, scoreboardAutoRefreshScheduler, eventFeedService,
+                mockContestService, resolverService, domjudgeContestService, webClientFactory,
+                domjudge, ojScoreboardFactory, contestRoomMappingService, contestResponseAssembler,
+                contestArchiveService, appProperties, registrationFormGuard, txManager, null, null);
+    }
+
+    @Autowired
+    public ContestsController(ContestRepository contests,
+                              ContestRoomRepository contestRooms,
+                              GroupRoomMappingRepository groupMappings,
+                              SeatAssignmentRepository seatAssignments,
+                              ContestAccountRepository contestAccounts,
+                              ContestOjEntityRepository ojEntities,
+                              RegistrationRepository registrations,
+                              RegistrationFormRepository forms,
+                              RoomRepository rooms,
+                              SeatRepository seats,
+                              OjConfigRepository ojConfigs,
+                              SeatAssignmentService seatAssignmentService,
+                              ContestAccountService contestAccountService,
+                              ContestExportService contestExportService,
+                              ContestPushService contestPushService,
+                              PushTaskService pushTaskService,
+                              PushVerifyService pushVerifyService,
+                              ScoreboardService scoreboardService,
+                              ScoreboardCacheService scoreboardCacheService,
+                              ContestScoreboardStoreService contestScoreboardStoreService,
+                              ContestScoreboardAutoRefreshScheduler scoreboardAutoRefreshScheduler,
+                              EventFeedService eventFeedService,
+                              MockContestService mockContestService,
+                              ResolverService resolverService,
+                              DomjudgeContestService domjudgeContestService,
+                              DomjudgeWebClientFactory webClientFactory,
+                              DomjudgeClient domjudge,
+                              OjScoreboardFactory ojScoreboardFactory,
+                              ContestRoomMappingService contestRoomMappingService,
+                              ContestResponseAssembler contestResponseAssembler,
+                              ContestArchiveService contestArchiveService,
+                              AppProperties appProperties,
+                              RegistrationFormGuard registrationFormGuard,
+                              PlatformTransactionManager txManager,
+                              @Nullable PlatformRollcallService platformRollcallService,
+                              @Nullable LiveTrackerService liveTrackerService) {
         this.transactionTemplate = new TransactionTemplate(txManager);
         this.contests = contests;
         this.registrationFormGuard = registrationFormGuard;
@@ -150,6 +203,8 @@ public class ContestsController {
         this.contestResponseAssembler = contestResponseAssembler;
         this.contestArchiveService = contestArchiveService;
         this.appProperties = appProperties;
+        this.platformRollcallService = platformRollcallService;
+        this.liveTrackerService = liveTrackerService;
     }
 
     // Valid state transitions
@@ -432,6 +487,25 @@ public class ContestsController {
             return resp;
         });
         cleanupContestFiles(contestId);
+        if (platformRollcallService != null) {
+            try {
+                platformRollcallService.cleanupMemoryForContest(contestId);
+            } catch (Exception ex) {
+                log.warn("[Contests] 删除比赛后清理滚榜内存状态失败（已忽略） contestId={} cause={}",
+                        contestId, ex.getMessage());
+            }
+        }
+        if (liveTrackerService != null) {
+            try {
+                int cleaned = liveTrackerService.cleanupSessionsForDeletedContest(contestId);
+                if (cleaned > 0) {
+                    log.info("[Contests] 删除比赛后已清理 {} 个关联实时追踪会话 contestId={}", cleaned, contestId);
+                }
+            } catch (Exception ex) {
+                log.warn("[Contests] 删除比赛后清理关联实时追踪会话失败（已忽略） contestId={} cause={}",
+                        contestId, ex.getMessage());
+            }
+        }
         return deletedResponse;
     }
 
@@ -534,11 +608,13 @@ public class ContestsController {
                     throw ApiException.conflict("上一次清理任务尚未结束，请等待任务停止后重试");
                 }
                 notifyScoreboardStoreStatusChanged(contest, "archiving");
+                disableLiveTrackerAutoRefreshOnArchive(contestId);
                 return buildContestResponse(contest);
             } else {
                 pushTaskService.archiveContest(contestId);
                 Contest archivedContest = requireContest(contestId);
                 notifyScoreboardStoreStatusChanged(archivedContest, "archived");
+                disableLiveTrackerAutoRefreshOnArchive(contestId);
                 return buildContestResponse(archivedContest);
             }
         }
@@ -555,6 +631,48 @@ public class ContestsController {
         } catch (Exception e) {
             log.warn("[Contests] 联动更新榜单自动更新状态失败 contestId={} newStatus={} cause={}",
                     contest.getId(), newStatus, e.getMessage());
+        }
+    }
+
+    private void disableLiveTrackerAutoRefreshOnArchive(Long contestId) {
+        if (liveTrackerService == null || contestId == null) {
+            return;
+        }
+        Runnable action = () -> {
+            try {
+                int disabled = liveTrackerService.disableAutoRefreshForContest(contestId);
+                if (disabled > 0) {
+                    log.info("[Contests] 比赛进入归档，已自动停用 {} 个实时追踪会话的自动轮询 contestId={}",
+                            disabled, contestId);
+                }
+            } catch (Exception ex) {
+                log.warn("[Contests] 归档时自动停用实时追踪失败（已忽略） contestId={} cause={}",
+                        contestId, ex.getMessage());
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            // 事务提交、DB 行锁与 Hikari 连接释放后再操作 sessionLocks，避免持行锁等待内存锁导致死锁或连接池耗尽
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
+    }
+
+    private void writeThroughRollcallFromScoreboard(Contest contest) {
+        if (platformRollcallService == null || contest == null
+                || PlatformRollcallService.isArchivedStatus(contest.getStatus())) {
+            return;
+        }
+        try {
+            platformRollcallService.syncFromExternalRefresh(contest.getId(), "scoreboard_sync");
+        } catch (Exception ex) {
+            log.warn("[Contests] 榜单刷新写穿滚榜失败（已忽略，不影响榜单返回） contestId={} cause={}",
+                    contest.getId(), ex.getMessage());
         }
     }
 
@@ -1642,6 +1760,7 @@ public class ContestsController {
             String src = refresh ? "manual_refresh" : "oj_live";
             Map<String, Object> meta = contestScoreboardStoreService.saveLatest(contestId, sb, src, submittedTeamIds);
             contestScoreboardStoreService.evaluateAndAutoStopIfTerminal(contest, sb);
+            writeThroughRollcallFromScoreboard(contest);
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("scoreboard", sb);
             out.put("source", meta.get("source"));
@@ -1787,12 +1906,17 @@ public class ContestsController {
             List<String> warnings = rendered.get("warnings") instanceof List<?> l
                     ? (List<String>) l : new ArrayList<>();
             scoreboardCacheService.saveDraft(contestId, payload, String.valueOf(rendered.get("content")), warnings);
+            boolean latestSaved = false;
             try {
                 Set<String> submittedTeamIds = ScoreboardService.extractSubmittedTeamIds(payload);
                 contestScoreboardStoreService.saveLatest(contestId, payload, "scoreboard_fetch", submittedTeamIds);
                 contestScoreboardStoreService.evaluateAndAutoStopIfTerminal(contest, payload);
+                latestSaved = true;
             } catch (Exception storeEx) {
                 log.warn("[Contests] 同步更新比赛最新榜单存储失败 contestId={} cause={}", contestId, storeEx.getMessage());
+            }
+            if (latestSaved) {
+                writeThroughRollcallFromScoreboard(contest);
             }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("source", "draft");

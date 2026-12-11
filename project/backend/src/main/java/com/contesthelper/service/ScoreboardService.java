@@ -318,11 +318,16 @@ public class ScoreboardService {
         }
 
         // 按 (teamId, problemId) 归组提交并按时间顺序排序，同时统计每队真实总提交数（含 CE / pending）
+        // 与 DOMjudge 榜单及滚榜口径一致：过滤赛前（<0）与赛后（>durationSec）提交
+        int durationSec = ds.durationSec();
         Map<String, Integer> subCountByTeam = new HashMap<>();
         Map<String, Map<String, List<LiveTrackerDataset.SubmissionItem>>> subsByTeamProb = new HashMap<>();
         if (ds.submissions() != null) {
             for (LiveTrackerDataset.SubmissionItem sub : ds.submissions()) {
                 if (sub == null || sub.teamId() == null || sub.teamId().isBlank()) {
+                    continue;
+                }
+                if (sub.timeSec() < 0 || (durationSec > 0 && sub.timeSec() > durationSec)) {
                     continue;
                 }
                 subCountByTeam.merge(sub.teamId(), 1, Integer::sum);

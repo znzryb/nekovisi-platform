@@ -1,9 +1,13 @@
 package com.contesthelper.service;
 
+import com.contesthelper.model.Contest;
 import com.contesthelper.model.LiveTrackerSession;
+import com.contesthelper.repository.ContestRepository;
 import com.contesthelper.repository.LiveTrackerSessionRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -30,13 +34,22 @@ public class LiveTrackerScheduler {
 
     private final LiveTrackerSessionRepository sessions;
     private final LiveTrackerService trackerService;
+    private final ContestRepository contests;
     private final ConcurrentHashMap<Long, AtomicBoolean> inFlight = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, LocalDateTime> lastReplayReminderAt = new ConcurrentHashMap<>();
 
     public LiveTrackerScheduler(LiveTrackerSessionRepository sessions,
                                 LiveTrackerService trackerService) {
+        this(sessions, trackerService, null);
+    }
+
+    @Autowired
+    public LiveTrackerScheduler(LiveTrackerSessionRepository sessions,
+                                LiveTrackerService trackerService,
+                                @Nullable ContestRepository contests) {
         this.sessions = sessions;
         this.trackerService = trackerService;
+        this.contests = contests;
     }
 
     @Scheduled(fixedDelay = 2000, initialDelay = 4000)
@@ -50,6 +63,27 @@ public class LiveTrackerScheduler {
         }
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         for (LiveTrackerSession s : active) {
+            if ("contest".equals(s.getSourceType()) && s.getContestId() != null && contests != null) {
+                Contest contest;
+                try {
+                    contest = contests.findById(s.getContestId()).orElse(null);
+                } catch (Exception e) {
+                    log.debug("查询实时追踪会话 {} 关联比赛 {} 失败，跳过本轮轮询: {}",
+                            s.getId(), s.getContestId(), e.getMessage());
+                    continue;
+                }
+                if (contest == null || PlatformRollcallService.isArchivedStatus(contest.getStatus())) {
+                    try {
+                        int disabled = trackerService.disableAutoRefreshForContest(s.getContestId());
+                        log.info("关联比赛 {} 已不存在或已归档，自动停用实时追踪自动轮询（{} 个会话）",
+                                s.getContestId(), disabled);
+                    } catch (Exception e) {
+                        log.warn("自动停用比赛 {} 的实时追踪自动轮询失败（已忽略）: {}",
+                                s.getContestId(), e.getMessage());
+                    }
+                    continue;
+                }
+            }
             if ("rollcall_slot".equals(s.getSourceType())) {
                 // 滚榜离线槽位无远端可拉（除非槽位本身更新，此时可手动或随槽位拉取）；跳过高频空轮询，按常规间隔也可同步槽位
             }

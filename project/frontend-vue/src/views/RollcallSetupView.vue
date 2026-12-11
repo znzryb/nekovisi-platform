@@ -18,6 +18,7 @@ import {
   FileUp,
   Loader2,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
@@ -190,10 +191,15 @@ function contestStatusBadgeClass(status: string): string {
   return 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
 }
 
+const DELEGATED_TO_LIVE_TRACKER_TITLE =
+  '当前存在活跃实时追踪会话，赛果变更将自动写穿同步至滚榜，无需重复拉取 OJ；仍允许随时点「立即同步」手动拉取'
+
 function platformSourceLabel(c: PlatformRollcallMeta): string {
   if (!c.has_snapshot) return '尚未同步'
   if (c.source === 'platform_oj' || c.source === 'oj_sync') return '平台同步'
   if (c.source === 'auto_refresh') return '后台自动同步'
+  if (c.source === 'live_tracker') return '实时追踪同步'
+  if (c.source === 'scoreboard_sync') return '榜单刷新同步'
   if (c.source === 'archive') return '永久归档'
   if (c.source === 'archive_override') return '永久归档（已微调）'
   if (c.source === 'offline_recalc') return '离线重算'
@@ -952,7 +958,7 @@ watch(pb, (s) => {
               {{ c.has_oj ? '尚未同步快照，点「同步比赛数据」即可生成' : '尚未绑定 OJ 实例' }}
             </span>
 
-            <!-- 底行：来源说明 + 静默自动更新小点 -->
+            <!-- 底行：来源说明 + 实时追踪委派徽标 / 静默自动更新小点 -->
             <span class="flex w-full items-center justify-between gap-1 text-[11px] leading-tight text-muted-foreground">
               <span class="truncate">
                 {{ platformSourceLabel(c) }}
@@ -961,7 +967,15 @@ watch(pb, (s) => {
                 </template>
               </span>
               <span
-                v-if="c.auto_refresh_enabled"
+                v-if="c.delegated_to_live_tracker && !isArchivedContestStatus(c.contest_status)"
+                class="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                :title="DELEGATED_TO_LIVE_TRACKER_TITLE"
+              >
+                <Radio class="size-2.5" />
+                由实时追踪自动同步
+              </span>
+              <span
+                v-else-if="c.auto_refresh_enabled"
                 class="inline-flex shrink-0 items-center gap-1"
                 :title="
                   c.last_attempt_ok === false
@@ -1037,7 +1051,16 @@ watch(pb, (s) => {
               </select>
 
               <span
-                v-if="!selectedContestMeta.auto_refresh_enabled && selectedContestMeta.auto_stopped_reason"
+                v-if="selectedContestMeta.delegated_to_live_tracker"
+                class="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                :title="DELEGATED_TO_LIVE_TRACKER_TITLE"
+              >
+                <Radio class="size-3" />
+                由实时追踪自动同步
+              </span>
+
+              <span
+                v-else-if="!selectedContestMeta.auto_refresh_enabled && selectedContestMeta.auto_stopped_reason"
                 class="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
               >
                 {{ formatAutoStopReason(selectedContestMeta.auto_stopped_reason) }}

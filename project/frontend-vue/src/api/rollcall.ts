@@ -155,7 +155,17 @@ export interface PlatformRollcallMeta {
   oj_config_name: string | null
   oj_contest_id: string | null
   has_snapshot: boolean
-  source: 'platform_oj' | 'oj_sync' | 'auto_refresh' | 'archive' | 'archive_override' | 'resolver_cache' | 'offline_recalc' | null
+  source:
+    | 'platform_oj'
+    | 'oj_sync'
+    | 'auto_refresh'
+    | 'live_tracker'
+    | 'scoreboard_sync'
+    | 'archive'
+    | 'archive_override'
+    | 'resolver_cache'
+    | 'offline_recalc'
+    | null
   saved_at: string | null
   team_count: number
   problem_count: number
@@ -167,6 +177,7 @@ export interface PlatformRollcallMeta {
   auto_refresh_enabled: boolean
   auto_refresh_interval_sec: number
   auto_stopped_reason: string | null
+  delegated_to_live_tracker?: boolean
   last_success_at: string | null
   last_attempt_at: string | null
   last_attempt_ok: boolean | null

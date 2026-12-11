@@ -948,6 +948,221 @@ describe('RollcallSetupView：平台比赛主视图、双页签隔离、离线�
     expect(submittedPayload).not.toBeNull()
     expect(submittedPayload).toHaveProperty('title', '')
   })
+
+  it('三方互通来源文案（live_tracker / scoreboard_sync）、实时追踪委派徽标、归档屏蔽与手动立即同步仍可用', async () => {
+    let delegatedMeta = makePlatformMeta({
+      contest_id: 601,
+      contest_name: '2026 新生正式赛',
+      contest_status: 'running',
+      source: 'live_tracker',
+      delegated_to_live_tracker: true,
+      auto_refresh_enabled: true,
+      auto_refresh_interval_sec: 30,
+      data_revision: 5,
+      team_count: 118,
+      pending_count: 42,
+    })
+    const scoreboardSyncMeta = makePlatformMeta({
+      contest_id: 602,
+      contest_name: '2026 热身练习赛',
+      contest_status: 'running',
+      source: 'scoreboard_sync',
+      delegated_to_live_tracker: false,
+      auto_refresh_enabled: false,
+      data_revision: 2,
+      team_count: 86,
+      pending_count: 15,
+    })
+    const archivedDelegatedMeta = makePlatformMeta({
+      contest_id: 603,
+      contest_name: '2025 历届归档赛',
+      contest_status: 'archived',
+      source: 'archive',
+      delegated_to_live_tracker: true,
+      auto_refresh_enabled: false,
+      data_revision: 1,
+      team_count: 90,
+      pending_count: 0,
+    })
+    const archivingDelegatedMeta = makePlatformMeta({
+      contest_id: 604,
+      contest_name: '2026 正在归档赛',
+      contest_status: 'archiving',
+      source: 'archive',
+      delegated_to_live_tracker: true,
+      auto_refresh_enabled: false,
+      data_revision: 1,
+      team_count: 95,
+      pending_count: 0,
+    })
+
+    const syncCalls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        if (url === '/api/rollcall/contests' && method === 'GET') {
+          return jsonResp([delegatedMeta, scoreboardSyncMeta, archivedDelegatedMeta, archivingDelegatedMeta])
+        }
+        if (url === '/api/rollcall/slots' && method === 'GET') {
+          return jsonResp(makeSlots())
+        }
+        if (url === '/api/rollcall/contests/601/sync' && method === 'POST') {
+          syncCalls.push(url)
+          delegatedMeta = {
+            ...delegatedMeta,
+            source: 'oj_sync',
+            data_revision: delegatedMeta.data_revision + 1,
+            team_count: 120,
+            pending_count: 44,
+          }
+          return jsonResp({ meta: delegatedMeta, pending_count: 44, pending_judgements: 0 })
+        }
+        return jsonResp([])
+      }),
+    )
+
+    const router = makeRollcallRouter()
+    await router.push('/rollcall?contestId=601')
+    await router.isReady()
+
+    const w = mount(RollcallSetupView, {
+      global: { plugins: [router] },
+      attachTo: document.body,
+    })
+    mounted.push(w)
+    await flushPromises()
+
+    const cards = w.findAll('[role="radio"]')
+    const card601 = cards.find((c) => c.text().includes('2026 新生正式赛'))!
+    const card602 = cards.find((c) => c.text().includes('2026 热身练习赛'))!
+    const card603 = cards.find((c) => c.text().includes('2025 历届归档赛'))!
+    const card604 = cards.find((c) => c.text().includes('2026 正在归档赛'))!
+
+    // 1. 来源映射为中文，且整个 DOM（文本与 HTML）绝不露出 live_tracker / scoreboard_sync 原始枚举键
+    expect(card601.text()).toContain('实时追踪同步')
+    expect(card602.text()).toContain('榜单刷新同步')
+    expect(w.text()).not.toContain('live_tracker')
+    expect(w.text()).not.toContain('scoreboard_sync')
+    expect(w.html()).not.toContain('live_tracker')
+    expect(w.html()).not.toContain('scoreboard_sync')
+
+    // 2. 非归档且 delegated_to_live_tracker=true：卡片底行与选中操作条均展示「由实时追踪自动同步」徽标
+    expect(card601.text()).toContain('由实时追踪自动同步')
+    expect(card602.text()).not.toContain('由实时追踪自动同步')
+    // 卡片 601 底行 1 处 + 选中操作条 1 处，共 2 处（603/604 虽为 true 但归档态被屏蔽）
+    const delegatedBadges = w.findAll('span').filter((el) => el.text().trim() === '由实时追踪自动同步')
+    expect(delegatedBadges).toHaveLength(2)
+    expect(delegatedBadges[0].attributes('title')).toContain('立即同步')
+    expect(delegatedBadges[1].attributes('title')).toContain('立即同步')
+
+    // 3. 委派状态下「立即同步」按钮仍保持可用，点击能触发 POST /sync
+    const syncBtn = w.findAll('button').find((b) => b.text().includes('立即同步'))!
+    expect(syncBtn).toBeTruthy()
+    expect((syncBtn.element as HTMLButtonElement).disabled).toBe(false)
+    await syncBtn.trigger('click')
+    await flushPromises()
+    expect(syncCalls).toEqual(['/api/rollcall/contests/601/sync'])
+    expect(mocks.toastSuccess).toHaveBeenCalledTimes(1)
+    expect(w.text()).toContain('120')
+
+    // 4. 归档态（archived / archiving）即使 delegated_to_live_tracker=true 也不展示委派徽标（卡片与操作条均不展示）
+    expect(card603.text()).not.toContain('由实时追踪自动同步')
+    expect(card604.text()).not.toContain('由实时追踪自动同步')
+
+    await card603.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('已归档（只读离线终榜，不访问 OJ）')
+    // 仅剩未归档的卡片 601 底行有 1 处，选中操作条与卡片 603 均无委派徽标
+    const badgesWhenArchivedSelected = w.findAll('span').filter((el) => el.text().trim() === '由实时追踪自动同步')
+    expect(badgesWhenArchivedSelected).toHaveLength(1)
+    expect(card601.text()).toContain('由实时追踪自动同步')
+
+    await card604.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('归档中（只读离线终榜，不访问 OJ）')
+    const badgesWhenArchivingSelected = w.findAll('span').filter((el) => el.text().trim() === '由实时追踪自动同步')
+    expect(badgesWhenArchivingSelected).toHaveLength(1)
+  })
+
+  it('后台写穿递增 data_revision 且大屏版本落后时，弹出温和热更新提示条且不自动打断，点击触发 reloadContest', async () => {
+    let meta = makePlatformMeta({
+      contest_id: 610,
+      contest_name: '2026 热更新验证赛',
+      contest_status: 'running',
+      source: 'live_tracker',
+      delegated_to_live_tracker: true,
+      data_revision: 3,
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url === '/api/rollcall/contests') return jsonResp([meta])
+        if (url === '/api/rollcall/slots') return jsonResp(makeSlots())
+        return jsonResp([])
+      }),
+    )
+
+    const router = makeRollcallRouter()
+    await router.push('/rollcall?contestId=610')
+    await router.isReady()
+
+    const w = mount(RollcallSetupView, {
+      global: { plugins: [router] },
+      attachTo: document.body,
+    })
+    mounted.push(w)
+    await flushPromises()
+
+    // 大屏当前版本与快照版本一致（rev=3） -> 不弹热更新提示条
+    mocks.playbackRef!.value = {
+      step: 8,
+      total: 35,
+      view: 'board',
+      auto: true,
+      speed: 1,
+      speedMs: 1000,
+      stepMode: 'problem',
+      giveAwards: true,
+      includeStarred: false,
+      pure: true,
+      focusPosition: 2,
+      counts: { rows: 10, reveals: 8, awards: 0, ceremonies: 0, firstBloods: 0 },
+      sourceKind: 'contest',
+      slot: null,
+      contestId: 610,
+      dataRevision: 3,
+      lastSeen: Date.now(),
+    }
+    await flushPromises()
+    expect(w.text()).not.toContain('应用新数据到大屏')
+    expect(w.text()).not.toContain('当前正在播放的大屏未被中断')
+
+    // 模拟实时追踪写穿使 data_revision 递增到 4，刷新列表后出现温和提示条且绝不自动下发 reloadContest
+    meta = {
+      ...meta,
+      source: 'live_tracker',
+      data_revision: 4,
+      pending_count: 38,
+    }
+    const refreshListBtn = w.findAll('button').find((b) => b.text().includes('刷新列表'))!
+    await refreshListBtn.trigger('click')
+    await flushPromises()
+
+    expect(mocks.sendRollcallCommand).not.toHaveBeenCalled()
+    expect(w.text()).toContain('平台比赛「2026 热更新验证赛」后台已静默同步到更新的离线快照')
+    expect(w.text()).toContain('当前正在播放的大屏未被中断')
+    expect(w.text()).not.toContain('live_tracker')
+
+    const applyNewBtn = w.findAll('button').find((b) => b.text().includes('应用新数据到大屏'))!
+    expect(applyNewBtn).toBeTruthy()
+    await applyNewBtn.trigger('click')
+    expect(mocks.sendRollcallCommand).toHaveBeenCalledTimes(1)
+    expect(mocks.sendRollcallCommand).toHaveBeenCalledWith('reloadContest', '610')
+  })
 })
 
 describe('RollcallPlayView：支持 source=contest、on-state 保留元信息、热重载与 starred=false 覆盖', () => {

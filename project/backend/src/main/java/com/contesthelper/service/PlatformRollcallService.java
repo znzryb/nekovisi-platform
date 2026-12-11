@@ -5,11 +5,13 @@ import com.contesthelper.exception.ApiException;
 import com.contesthelper.model.Contest;
 import com.contesthelper.model.OjConfig;
 import com.contesthelper.repository.ContestRepository;
+import com.contesthelper.repository.LiveTrackerSessionRepository;
 import com.contesthelper.repository.OjConfigRepository;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -18,20 +20,29 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 平台比赛滚榜离线快照与静默自动更新服务。
@@ -61,6 +72,7 @@ public class PlatformRollcallService {
 
     private static final DateTimeFormatter TS = DateTimeFormatter.ISO_OFFSET_DATE_TIME;
     private static final ZoneOffset CN_OFFSET = ZoneOffset.ofHours(8);
+    private static final Pattern RELTIME_PATTERN = Pattern.compile("^(-)?(\\d+):(\\d{2}):(\\d{2})(?:\\.(\\d+))?$");
 
     private final ContestRepository contests;
     private final OjConfigRepository ojConfigs;
@@ -69,6 +81,9 @@ public class PlatformRollcallService {
     private final ContestArchiveService archives;
     private final AppProperties props;
     private final ObjectMapper mapper;
+    private final ContestScoreboardStoreService contestScoreboardStoreService;
+    private final LiveTrackerSessionRepository liveTrackerSessions;
+    private final DomjudgeContestSnapshotFetcher snapshotFetcher;
     private final ConcurrentHashMap<Long, Object> contestLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, CachedDerivedMeta> derivedMetaCache = new ConcurrentHashMap<>();
 
@@ -82,6 +97,20 @@ public class PlatformRollcallService {
                                    ContestArchiveService archives,
                                    AppProperties props,
                                    ObjectMapper mapper) {
+        this(contests, ojConfigs, scoreboardService, directService, archives, props, mapper, null, null, null);
+    }
+
+    @Autowired
+    public PlatformRollcallService(ContestRepository contests,
+                                   OjConfigRepository ojConfigs,
+                                   ScoreboardService scoreboardService,
+                                   OjDirectRollcallService directService,
+                                   ContestArchiveService archives,
+                                   AppProperties props,
+                                   ObjectMapper mapper,
+                                   ContestScoreboardStoreService contestScoreboardStoreService,
+                                   LiveTrackerSessionRepository liveTrackerSessions,
+                                   DomjudgeContestSnapshotFetcher snapshotFetcher) {
         this.contests = contests;
         this.ojConfigs = ojConfigs;
         this.scoreboardService = scoreboardService;
@@ -89,6 +118,9 @@ public class PlatformRollcallService {
         this.archives = archives;
         this.props = props;
         this.mapper = mapper;
+        this.contestScoreboardStoreService = contestScoreboardStoreService;
+        this.liveTrackerSessions = liveTrackerSessions;
+        this.snapshotFetcher = snapshotFetcher;
     }
 
     // ==================== 公共数据结构 ====================
@@ -124,8 +156,59 @@ public class PlatformRollcallService {
             boolean hasRawFeed,
             boolean hasRuleOverride,
             Map<String, Object> ruleOverride,
-            Map<String, Object> defaultRuleSummary
+            Map<String, Object> defaultRuleSummary,
+            boolean delegatedToLiveTracker
     ) {
+        public PlatformRollcallMeta(
+                Long contestId,
+                String contestName,
+                String contestStatus,
+                boolean hasOj,
+                Long ojConfigId,
+                String ojConfigName,
+                String ojContestId,
+                boolean hasSnapshot,
+                String source,
+                String savedAt,
+                int teamCount,
+                int problemCount,
+                int pendingCount,
+                int pendingJudgements,
+                boolean freezeEnabled,
+                Integer freezeMinutes,
+                int defaultFreezeMinutes,
+                boolean autoRefreshEnabled,
+                int autoRefreshIntervalSec,
+                String autoStoppedReason,
+                String lastSuccessAt,
+                String lastAttemptAt,
+                Boolean lastAttemptOk,
+                String lastError,
+                long dataRevision,
+                boolean hasRawFeed,
+                boolean hasRuleOverride,
+                Map<String, Object> ruleOverride,
+                Map<String, Object> defaultRuleSummary
+        ) {
+            this(contestId, contestName, contestStatus, hasOj, ojConfigId, ojConfigName, ojContestId,
+                    hasSnapshot, source, savedAt, teamCount, problemCount, pendingCount, pendingJudgements,
+                    freezeEnabled, freezeMinutes, defaultFreezeMinutes, autoRefreshEnabled, autoRefreshIntervalSec,
+                    autoStoppedReason, lastSuccessAt, lastAttemptAt, lastAttemptOk, lastError, dataRevision,
+                    hasRawFeed, hasRuleOverride, ruleOverride, defaultRuleSummary, false);
+        }
+
+        public PlatformRollcallMeta withDelegated(boolean delegated) {
+            if (this.delegatedToLiveTracker == delegated) {
+                return this;
+            }
+            return new PlatformRollcallMeta(
+                    contestId, contestName, contestStatus, hasOj, ojConfigId, ojConfigName, ojContestId,
+                    hasSnapshot, source, savedAt, teamCount, problemCount, pendingCount, pendingJudgements,
+                    freezeEnabled, freezeMinutes, defaultFreezeMinutes, autoRefreshEnabled, autoRefreshIntervalSec,
+                    autoStoppedReason, lastSuccessAt, lastAttemptAt, lastAttemptOk, lastError, dataRevision,
+                    hasRawFeed, hasRuleOverride, ruleOverride, defaultRuleSummary, delegated
+            );
+        }
     }
 
     /** 单文件原子存储载体：元数据 + rollboard/1 快照本体。 */
@@ -208,10 +291,15 @@ public class PlatformRollcallService {
     public List<PlatformRollcallMeta> listContests() {
         List<Contest> allContests = contests.findAllByOrderByIdDesc();
         Map<Long, String> ojNamesById = loadOjNamesMap();
+        Set<Long> delegatedIds = LiveTrackerDelegationHelper.findDelegatedContestIds(liveTrackerSessions, Instant.now());
         List<PlatformRollcallMeta> out = new ArrayList<>(allContests.size());
         for (Contest contest : allContests) {
             String ojName = contest.getOjConfigId() == null ? null : ojNamesById.get(contest.getOjConfigId());
-            out.add(buildContestMetaLocal(contest, ojName));
+            PlatformRollcallMeta meta = buildContestMetaLocal(contest, ojName);
+            boolean delegated = !isArchivedStatus(meta.contestStatus())
+                    && meta.hasOj()
+                    && delegatedIds.contains(meta.contestId());
+            out.add(meta.withDelegated(delegated));
         }
         return out;
     }
@@ -231,16 +319,32 @@ public class PlatformRollcallService {
             stored = readSnapshotUnlocked(contestId);
         }
         if (stored != null && stored.meta() != null && stored.meta().hasSnapshot() && stored.data() != null) {
-            PlatformRollcallMeta refreshed = refreshLiveMeta(contest, ojName, stored.meta());
+            PlatformRollcallMeta refreshed = applyDelegatedFlag(refreshLiveMeta(contest, ojName, stored.meta()));
             return new PlatformRollcallContent(refreshed, stored.data());
         }
 
         Optional<PlatformRollcallContent> fallback = loadResolverCacheFallback(
                 contest, ojName, stored == null ? null : stored.meta());
         if (fallback.isPresent()) {
-            return fallback.get();
+            PlatformRollcallContent fc = fallback.get();
+            return new PlatformRollcallContent(applyDelegatedFlag(fc.meta()), fc.data());
         }
         throw ApiException.notFound("比赛 #" + contestId + " 尚无本地滚榜快照，请先同步 OJ 数据");
+    }
+
+    /** 判断指定平台比赛当前是否正由活跃的 live 模式实时追踪会话代为轮询（120s 活跃窗口）。 */
+    public boolean isDelegatedToLiveTracker(Long contestId) {
+        return LiveTrackerDelegationHelper.isDelegatedToLiveTracker(liveTrackerSessions, contestId);
+    }
+
+    private PlatformRollcallMeta applyDelegatedFlag(PlatformRollcallMeta meta) {
+        if (meta == null) {
+            return null;
+        }
+        boolean delegated = !isArchivedStatus(meta.contestStatus())
+                && meta.hasOj()
+                && isDelegatedToLiveTracker(meta.contestId());
+        return meta.withDelegated(delegated);
     }
 
     // ==================== 2. 手动 / 后台静默同步 OJ ====================
@@ -298,9 +402,13 @@ public class PlatformRollcallService {
             throw ApiException.notFound(err);
         }
 
+        boolean deletedDuringSync = false;
+        Contest archivedDuringSync = null;
         try {
-            OjDirectRollcallService.FetchedRawFeed fetched =
-                    directService.fetchRawFeedFromDomjudge(oj, contest.getOjContestId().trim());
+            OjDirectRollcallService.FetchedSnapshotAndFeed fetchedPair =
+                    directService.fetchRawSnapshotAndFeed(oj, contest.getOjContestId().trim());
+            DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot rawSnapshot = fetchedPair.snapshot();
+            OjDirectRollcallService.FetchedRawFeed fetched = fetchedPair.feed();
             FusedRawFeed fused = fusePlatformGroupsIntoRawFeed(contest, fetched);
 
             boolean ojFinalized = fetched.ojState() != null && isNonBlank(fetched.ojState().get("finalized"));
@@ -309,109 +417,133 @@ public class PlatformRollcallService {
             int defaultFreezeMin = parseFreezeDurationMinutes(contest.getFreezeDuration());
             Map<String, Object> defaultSummary = buildDefaultRuleSummary(contest, fused.rawGroups(), starredGroups);
 
-            PlatformRollcallMeta savedMeta;
-            int pendingCount;
+            PlatformRollcallMeta savedMeta = null;
+            int pendingCount = 0;
             synchronized (lockFor(contestId)) {
-                PlatformRollcallContent existing = readSnapshotUnlocked(contestId);
-                PlatformRollcallMeta prevMeta = existing == null ? null : existing.meta();
-
-                boolean keepOverride = prevMeta != null
-                        && prevMeta.hasRuleOverride()
-                        && prevMeta.ruleOverride() != null;
-
-                String effectiveTitle;
-                int effectiveFreezeMin;
-                List<OjDirectRollcallService.GroupRule> effectiveGroupRules;
-                Map<String, Object> effectiveMedalConfig;
-                Map<String, Object> nextRuleOverride;
-
-                if (keepOverride) {
-                    Map<String, Object> prevOverride = prevMeta.ruleOverride();
-                    String overrideTitle = str(prevOverride.get("title"));
-                    effectiveTitle = isNonBlank(overrideTitle) ? overrideTitle.trim() : contest.getName();
-                    Integer overrideFreeze = prevOverride.get("freeze_minutes") != null
-                            ? toInt(prevOverride.get("freeze_minutes"), defaultFreezeMin) : defaultFreezeMin;
-                    effectiveFreezeMin = Math.max(0, overrideFreeze);
-                    List<OjDirectRollcallService.GroupRule> prevGroupRules = extractGroupRulesFromMap(prevOverride);
-                    effectiveGroupRules = OjDirectRollcallService.mergeGroupRulesWithDiscovered(
-                            prevGroupRules, fused.rawGroups());
-                    effectiveMedalConfig = asMapOrNull(prevOverride.get("medal_config"));
-                    nextRuleOverride = buildRuleOverrideMap(
-                            effectiveTitle, effectiveFreezeMin, effectiveGroupRules,
-                            effectiveMedalConfig, fused.rawGroups());
+                // 慢 HTTP 结束后进入临界区重查最新比赛状态，严禁复活已删比赛目录或穿透归档红线
+                Optional<Contest> latestOpt = contests.findById(contestId);
+                if (latestOpt.isEmpty()) {
+                    deletedDuringSync = true;
+                } else if (isArchivedStatus(latestOpt.get().getStatus())) {
+                    archivedDuringSync = latestOpt.get();
                 } else {
-                    effectiveTitle = contest.getName();
-                    effectiveFreezeMin = defaultFreezeMin;
-                    effectiveGroupRules = buildDefaultGroupRules(fused.rawGroups(), starredGroups);
-                    effectiveMedalConfig = defaultMedalConfig(contest);
-                    nextRuleOverride = null;
+                    Contest latestContest = latestOpt.get();
+                    PlatformRollcallContent existing = readSnapshotUnlocked(contestId);
+                    PlatformRollcallMeta prevMeta = existing == null ? null : existing.meta();
+
+                    boolean keepOverride = prevMeta != null
+                            && prevMeta.hasRuleOverride()
+                            && prevMeta.ruleOverride() != null;
+
+                    String effectiveTitle;
+                    int effectiveFreezeMin;
+                    List<OjDirectRollcallService.GroupRule> effectiveGroupRules;
+                    Map<String, Object> effectiveMedalConfig;
+                    Map<String, Object> nextRuleOverride;
+
+                    if (keepOverride) {
+                        Map<String, Object> prevOverride = prevMeta.ruleOverride();
+                        String overrideTitle = str(prevOverride.get("title"));
+                        effectiveTitle = isNonBlank(overrideTitle) ? overrideTitle.trim() : latestContest.getName();
+                        Integer overrideFreeze = prevOverride.get("freeze_minutes") != null
+                                ? toInt(prevOverride.get("freeze_minutes"), defaultFreezeMin) : defaultFreezeMin;
+                        effectiveFreezeMin = Math.max(0, overrideFreeze);
+                        List<OjDirectRollcallService.GroupRule> prevGroupRules = extractGroupRulesFromMap(prevOverride);
+                        effectiveGroupRules = OjDirectRollcallService.mergeGroupRulesWithDiscovered(
+                                prevGroupRules, fused.rawGroups());
+                        effectiveMedalConfig = asMapOrNull(prevOverride.get("medal_config"));
+                        nextRuleOverride = buildRuleOverrideMap(
+                                effectiveTitle, effectiveFreezeMin, effectiveGroupRules,
+                                effectiveMedalConfig, fused.rawGroups());
+                    } else {
+                        effectiveTitle = latestContest.getName();
+                        effectiveFreezeMin = defaultFreezeMin;
+                        effectiveGroupRules = buildDefaultGroupRules(fused.rawGroups(), starredGroups);
+                        effectiveMedalConfig = defaultMedalConfig(latestContest);
+                        nextRuleOverride = null;
+                    }
+
+                    OjDirectRollcallService.DirectRuleConfig ruleConfig =
+                            new OjDirectRollcallService.DirectRuleConfig(
+                                    effectiveFreezeMin, effectiveGroupRules, effectiveMedalConfig);
+                    RollcallDataAssembler.AssembleResult assembled = directService.assembleWithRules(
+                            fused.ndjson(), effectiveTitle, ruleConfig, fetched.pendingJudgements());
+                    pendingCount = assembled.pendingCount();
+
+                    boolean autoEnabled = prevMeta != null && prevMeta.autoRefreshEnabled();
+                    int intervalSec = prevMeta != null
+                            ? clampIntervalSec(prevMeta.autoRefreshIntervalSec()) : DEFAULT_REFRESH_INTERVAL_SEC;
+                    String autoStoppedReason = prevMeta == null ? null : prevMeta.autoStoppedReason();
+                    if (reachedFinalized) {
+                        autoEnabled = false;
+                        autoStoppedReason = AUTO_STOPPED_FINALIZED;
+                    } else if (AUTO_STOPPED_FINALIZED.equals(autoStoppedReason)) {
+                        autoStoppedReason = null;
+                    }
+
+                    long nextRev = (prevMeta == null ? 0L : prevMeta.dataRevision()) + 1L;
+                    int[] counts = extractTeamProblemCounts(assembled.data());
+                    String now = nowIso();
+                    String source = isAuto ? "auto_refresh" : "oj_sync";
+
+                    savedMeta = new PlatformRollcallMeta(
+                            latestContest.getId(),
+                            latestContest.getName(),
+                            latestContest.getStatus(),
+                            true,
+                            oj.getId(),
+                            oj.getName(),
+                            latestContest.getOjContestId(),
+                            true,
+                            source,
+                            now,
+                            counts[0],
+                            counts[1],
+                            pendingCount,
+                            fetched.pendingJudgements(),
+                            assembled.freezeEnabled(),
+                            effectiveFreezeMin,
+                            defaultFreezeMin,
+                            autoEnabled,
+                            intervalSec,
+                            autoStoppedReason,
+                            now,
+                            now,
+                            Boolean.TRUE,
+                            null,
+                            nextRev,
+                            true,
+                            keepOverride,
+                            nextRuleOverride,
+                            defaultSummary
+                    );
+
+                    atomicWrite(rawFeedPath(contestId), fused.ndjson());
+                    persistSnapshotUnlocked(contestId, new PlatformRollcallContent(savedMeta, assembled.data()));
+                    derivedMetaCache.remove(contestId);
                 }
-
-                OjDirectRollcallService.DirectRuleConfig ruleConfig =
-                        new OjDirectRollcallService.DirectRuleConfig(
-                                effectiveFreezeMin, effectiveGroupRules, effectiveMedalConfig);
-                RollcallDataAssembler.AssembleResult assembled = directService.assembleWithRules(
-                        fused.ndjson(), effectiveTitle, ruleConfig, fetched.pendingJudgements());
-                pendingCount = assembled.pendingCount();
-
-                boolean autoEnabled = prevMeta != null && prevMeta.autoRefreshEnabled();
-                int intervalSec = prevMeta != null
-                        ? clampIntervalSec(prevMeta.autoRefreshIntervalSec()) : DEFAULT_REFRESH_INTERVAL_SEC;
-                String autoStoppedReason = prevMeta == null ? null : prevMeta.autoStoppedReason();
-                if (reachedFinalized) {
-                    autoEnabled = false;
-                    autoStoppedReason = AUTO_STOPPED_FINALIZED;
-                } else if (AUTO_STOPPED_FINALIZED.equals(autoStoppedReason)) {
-                    autoStoppedReason = null;
-                }
-
-                long nextRev = (prevMeta == null ? 0L : prevMeta.dataRevision()) + 1L;
-                int[] counts = extractTeamProblemCounts(assembled.data());
-                String now = nowIso();
-                String source = isAuto ? "auto_refresh" : "oj_sync";
-
-                savedMeta = new PlatformRollcallMeta(
-                        contest.getId(),
-                        contest.getName(),
-                        contest.getStatus(),
-                        true,
-                        oj.getId(),
-                        oj.getName(),
-                        contest.getOjContestId(),
-                        true,
-                        source,
-                        now,
-                        counts[0],
-                        counts[1],
-                        pendingCount,
-                        fetched.pendingJudgements(),
-                        assembled.freezeEnabled(),
-                        effectiveFreezeMin,
-                        defaultFreezeMin,
-                        autoEnabled,
-                        intervalSec,
-                        autoStoppedReason,
-                        now,
-                        now,
-                        Boolean.TRUE,
-                        null,
-                        nextRev,
-                        true,
-                        keepOverride,
-                        nextRuleOverride,
-                        defaultSummary
-                );
-
-                atomicWrite(rawFeedPath(contestId), fused.ndjson());
-                persistSnapshotUnlocked(contestId, new PlatformRollcallContent(savedMeta, assembled.data()));
-                derivedMetaCache.remove(contestId);
             }
 
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("meta", savedMeta);
-            out.put("pending_count", pendingCount);
-            out.put("pending_judgements", fetched.pendingJudgements());
-            return out;
+            if (!deletedDuringSync && archivedDuringSync == null) {
+                // 退出锁后再次核验最新比赛状态仍存在且未归档，再反向写穿最新榜单存储（0 额外 OJ 请求，异常隔离）
+                if (contestScoreboardStoreService != null) {
+                    Contest freshForWriteBack = contests.findById(contestId).orElse(null);
+                    if (freshForWriteBack != null && !isArchivedStatus(freshForWriteBack.getStatus())) {
+                        try {
+                            writeBackScoreboardFromSnapshot(freshForWriteBack, rawSnapshot, "rollcall_sync");
+                        } catch (Exception ex) {
+                            log.warn("平台比赛 {} 滚榜同步回写最新榜单失败（已忽略，不影响滚榜结果）: {}",
+                                    contestId, ex.getMessage());
+                        }
+                    }
+                }
+
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("meta", applyDelegatedFlag(savedMeta));
+                out.put("pending_count", pendingCount);
+                out.put("pending_judgements", fetched.pendingJudgements());
+                return out;
+            }
         } catch (Exception e) {
             String shortErr = OjDirectRollcallService.shortErrorMessage(e);
             recordSyncFailure(contest, oj.getName(), shortErr);
@@ -424,6 +556,388 @@ public class PlatformRollcallService {
             }
             throw new ApiException(502, "同步比赛 #" + contestId + " 滚榜数据失败（已保留原有离线快照）：" + shortErr);
         }
+
+        if (deletedDuringSync) {
+            log.info("平台比赛 {} 在拉取 OJ 期间已被删除，已跳过滚榜落盘与榜单回写", contestId);
+            if (isAuto) {
+                return Map.of("ok", false);
+            }
+            throw ApiException.notFound("比赛不存在");
+        }
+        log.info("平台比赛 {} 在拉取 OJ 期间已进入归档态({})，已跳过滚榜落盘与榜单回写",
+                contestId, archivedDuringSync.getStatus());
+        Optional<PlatformRollcallContent> archived = loadArchivedContent(archivedDuringSync, ojName);
+        if (archived.isEmpty()) {
+            if (isAuto) {
+                return Map.of("ok", false);
+            }
+            throw ApiException.notFound("该归档比赛尚无滚榜数据");
+        }
+        PlatformRollcallMeta m = archived.get().meta();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("meta", m);
+        out.put("pending_count", m.pendingCount());
+        out.put("pending_judgements", 0);
+        return out;
+    }
+
+    // ==================== 2.5 外部快照被动写穿（LiveTracker / 榜单同步共享） ====================
+
+    /**
+     * 接收外部模块（如实时追踪 {@code "live_tracker"} 或榜单同步 {@code "scoreboard_sync"}）
+     * 已拉取的 DOMjudge 原始全量快照，零额外网络请求写穿更新平台比赛滚榜离线快照。
+     *
+     * <p>内置严格归档拦截、SHA-256 内容指纹防抖（无变化不重写文件、不递增 {@code dataRevision}），
+     * 完整保留既有 {@code ruleOverride} 与 {@code autoRefreshEnabled} 配置（仅在终态且原本开启时自动停机）。
+     *
+     * @return {@code true} 表示实际写入了新快照并递增了 {@code dataRevision}；{@code false} 表示被拦截或指纹防抖跳过
+     */
+    public boolean ingestExternalRawSnapshot(Long contestId,
+                                             DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot snapshot,
+                                             String source) {
+        if (contestId == null || snapshot == null) {
+            return false;
+        }
+        Contest contest = contests.findById(contestId).orElse(null);
+        if (contest == null || isArchivedStatus(contest.getStatus())) {
+            return false;
+        }
+
+        String ojName = resolveOjName(contest);
+        OjDirectRollcallService.FetchedRawFeed fetched = directService.buildFetchedRawFeedFromSnapshot(snapshot);
+        FusedRawFeed fused = fusePlatformGroupsIntoRawFeed(contest, fetched);
+
+        boolean ojFinalized = fetched.ojState() != null && isNonBlank(fetched.ojState().get("finalized"));
+        boolean reachedFinalized = ojFinalized && fetched.pendingJudgements() == 0;
+        String newRawFeedSha = sha256Hex(fused.ndjson());
+        // 完整内容指纹（覆盖 fusedNdjson + pendingJudgements + reachedFinalized）
+        String contentFingerprint = sha256Hex(
+                fused.ndjson() + "\n#pending=" + fetched.pendingJudgements() + "\n#finalized=" + reachedFinalized);
+        Set<String> starredGroups = safeStarredGroups(contest);
+        int defaultFreezeMin = parseFreezeDurationMinutes(contest.getFreezeDuration());
+        Map<String, Object> defaultSummary = buildDefaultRuleSummary(contest, fused.rawGroups(), starredGroups);
+        String effectiveSource = (source == null || source.isBlank()) ? "external_sync" : source.trim();
+
+        synchronized (lockFor(contestId)) {
+            Contest latestContest = contests.findById(contestId).orElse(null);
+            if (latestContest == null || isArchivedStatus(latestContest.getStatus())) {
+                return false;
+            }
+            PlatformRollcallContent prevContent = readSnapshotUnlocked(contestId);
+            PlatformRollcallMeta prevMeta = prevContent == null ? null : prevContent.meta();
+            boolean prevAutoEnabled = prevMeta != null && prevMeta.autoRefreshEnabled();
+            boolean needsFinalizedAutoStop = reachedFinalized && prevAutoEnabled;
+
+            if (prevContent != null && prevMeta != null && prevMeta.hasSnapshot() && prevContent.data() != null) {
+                String existingRawFeed = readTextIfExists(rawFeedPath(contestId));
+                if (existingRawFeed != null
+                        && sha256Hex(existingRawFeed).equals(newRawFeedSha)
+                        && prevMeta.pendingJudgements() == fetched.pendingJudgements()
+                        && !needsFinalizedAutoStop) {
+                    log.debug("比赛 {} 外部快照({}) 指纹未变化({})，跳过滚榜重写",
+                            contestId, effectiveSource, contentFingerprint.substring(0, 12));
+                    return false;
+                }
+            }
+
+            boolean keepOverride = prevMeta != null
+                    && prevMeta.hasRuleOverride()
+                    && prevMeta.ruleOverride() != null;
+
+            String effectiveTitle;
+            int effectiveFreezeMin;
+            List<OjDirectRollcallService.GroupRule> effectiveGroupRules;
+            Map<String, Object> effectiveMedalConfig;
+            Map<String, Object> nextRuleOverride;
+
+            if (keepOverride) {
+                Map<String, Object> prevOverride = prevMeta.ruleOverride();
+                String overrideTitle = str(prevOverride.get("title"));
+                effectiveTitle = isNonBlank(overrideTitle) ? overrideTitle.trim() : contest.getName();
+                Integer overrideFreeze = prevOverride.get("freeze_minutes") != null
+                        ? toInt(prevOverride.get("freeze_minutes"), defaultFreezeMin) : defaultFreezeMin;
+                effectiveFreezeMin = Math.max(0, overrideFreeze);
+                List<OjDirectRollcallService.GroupRule> prevGroupRules = extractGroupRulesFromMap(prevOverride);
+                effectiveGroupRules = OjDirectRollcallService.mergeGroupRulesWithDiscovered(
+                        prevGroupRules, fused.rawGroups());
+                effectiveMedalConfig = asMapOrNull(prevOverride.get("medal_config"));
+                nextRuleOverride = buildRuleOverrideMap(
+                        effectiveTitle, effectiveFreezeMin, effectiveGroupRules,
+                        effectiveMedalConfig, fused.rawGroups());
+            } else {
+                effectiveTitle = contest.getName();
+                effectiveFreezeMin = defaultFreezeMin;
+                effectiveGroupRules = buildDefaultGroupRules(fused.rawGroups(), starredGroups);
+                effectiveMedalConfig = defaultMedalConfig(contest);
+                nextRuleOverride = null;
+            }
+
+            OjDirectRollcallService.DirectRuleConfig ruleConfig =
+                    new OjDirectRollcallService.DirectRuleConfig(
+                            effectiveFreezeMin, effectiveGroupRules, effectiveMedalConfig);
+            RollcallDataAssembler.AssembleResult assembled = directService.assembleWithRules(
+                    fused.ndjson(), effectiveTitle, ruleConfig, fetched.pendingJudgements());
+
+            boolean autoEnabled = prevAutoEnabled;
+            int intervalSec = prevMeta != null
+                    ? clampIntervalSec(prevMeta.autoRefreshIntervalSec()) : DEFAULT_REFRESH_INTERVAL_SEC;
+            String autoStoppedReason = prevMeta == null ? null : prevMeta.autoStoppedReason();
+            if (needsFinalizedAutoStop) {
+                autoEnabled = false;
+                autoStoppedReason = AUTO_STOPPED_FINALIZED;
+            }
+
+            long nextRev = (prevMeta == null ? 0L : prevMeta.dataRevision()) + 1L;
+            int[] counts = extractTeamProblemCounts(assembled.data());
+            String now = nowIso();
+            String effectiveOjCid = isNonBlank(contest.getOjContestId())
+                    ? contest.getOjContestId() : snapshot.ojContestId();
+
+            PlatformRollcallMeta savedMeta = new PlatformRollcallMeta(
+                    contest.getId(),
+                    contest.getName(),
+                    contest.getStatus(),
+                    hasOjBinding(contest),
+                    contest.getOjConfigId(),
+                    ojName,
+                    effectiveOjCid,
+                    true,
+                    effectiveSource,
+                    now,
+                    counts[0],
+                    counts[1],
+                    assembled.pendingCount(),
+                    fetched.pendingJudgements(),
+                    assembled.freezeEnabled(),
+                    effectiveFreezeMin,
+                    defaultFreezeMin,
+                    autoEnabled,
+                    intervalSec,
+                    autoStoppedReason,
+                    now,
+                    now,
+                    Boolean.TRUE,
+                    null,
+                    nextRev,
+                    true,
+                    keepOverride,
+                    nextRuleOverride,
+                    defaultSummary
+            );
+
+            atomicWrite(rawFeedPath(contestId), fused.ndjson());
+            persistSnapshotUnlocked(contestId, new PlatformRollcallContent(savedMeta, assembled.data()));
+            derivedMetaCache.remove(contestId);
+            return true;
+        }
+    }
+
+    /**
+     * 供榜单刷新等外部链路触发的便捷入口：在比赛非归档且绑定 DOMjudge 时，
+     * 通过统一拉取层复用短 TTL 缓存（或按需拉取）原始快照并写穿滚榜离线快照。
+     * 所有异常均被隔离记录为 warn 并返回 {@code false}，绝不抛错影响调用方主流程。
+     */
+    public boolean syncFromExternalRefresh(Long contestId, String source) {
+        if (contestId == null || snapshotFetcher == null) {
+            return false;
+        }
+        try {
+            Contest contest = contests.findById(contestId).orElse(null);
+            if (contest == null || isArchivedStatus(contest.getStatus()) || !hasOjBinding(contest)) {
+                return false;
+            }
+            OjConfig oj = ojConfigs.findById(contest.getOjConfigId()).orElse(null);
+            if (oj == null || (oj.getOjType() != null && !oj.getOjType().isBlank()
+                    && !"domjudge".equalsIgnoreCase(oj.getOjType().trim()))) {
+                return false;
+            }
+            DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot snap =
+                    snapshotFetcher.fetch(oj, contest.getOjContestId().trim(), false);
+            return ingestExternalRawSnapshot(contestId, snap, source);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            log.warn("外部触发({}) 同步比赛 {} 滚榜快照被中断（已忽略）: {}", source, contestId, ie.getMessage());
+            return false;
+        } catch (Exception e) {
+            log.warn("外部触发({}) 同步比赛 {} 滚榜快照失败（已忽略，不影响主流程）: {}",
+                    source, contestId, e.getMessage());
+            return false;
+        }
+    }
+
+    private void writeBackScoreboardFromSnapshot(Contest contest,
+                                                 DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot snapshot,
+                                                 String source) {
+        if (contest == null || snapshot == null || contestScoreboardStoreService == null) {
+            return;
+        }
+        LiveTrackerDataset ds = projectRawSnapshotToLiveTrackerDataset(snapshot, "contest");
+        Map<String, Object> sb = scoreboardService.buildScoreboardFromLiveTrackerDataset(contest, ds, snapshot.state());
+        if (sb == null || sb.isEmpty()) {
+            return;
+        }
+        Set<String> submittedTeamIds = ScoreboardService.extractSubmittedTeamIds(sb);
+        contestScoreboardStoreService.saveLatest(contest.getId(), sb, source, submittedTeamIds);
+        contestScoreboardStoreService.evaluateAndAutoStopIfTerminal(contest, sb);
+    }
+
+    /** 将统一 DOMjudge 原始快照纯内存投影为 {@link LiveTrackerDataset}，供复用榜单计算逻辑。 */
+    static LiveTrackerDataset projectRawSnapshotToLiveTrackerDataset(
+            DomjudgeContestSnapshotFetcher.DomjudgeContestRawSnapshot snapshot,
+            String sourceType) {
+        Map<String, Object> contestMeta = snapshot.contest();
+        Map<String, Object> rawState = snapshot.state();
+
+        Map<String, String> orgNameById = new HashMap<>();
+        for (Map<String, Object> o : snapshot.organizations()) {
+            String oid = str(o.get("id"));
+            if (oid != null && !oid.isBlank()) {
+                orgNameById.put(oid, firstNonBlank(str(o.get("name")), ""));
+            }
+        }
+
+        Map<String, Map<String, Object>> groupById = new HashMap<>();
+        for (Map<String, Object> g : snapshot.groups()) {
+            String gid = firstNonBlank(str(g.get("id")), str(g.get("categoryid")));
+            if (!gid.isBlank()) {
+                groupById.put(gid, g);
+            }
+        }
+
+        List<Map<String, Object>> rawProblems = new ArrayList<>(snapshot.problems());
+        rawProblems.sort(Comparator.comparingInt(p -> toInt(p.get("ordinal"), 0)));
+        List<LiveTrackerDataset.ProblemItem> problems = new ArrayList<>(rawProblems.size());
+        for (Map<String, Object> p : rawProblems) {
+            String pid = firstNonBlank(str(p.get("id")), "");
+            String color = firstNonBlank(str(p.get("rgb")), str(p.get("color")), "#64748b");
+            problems.add(new LiveTrackerDataset.ProblemItem(
+                    pid,
+                    firstNonBlank(str(p.get("label")), pid),
+                    firstNonBlank(str(p.get("name")), ""),
+                    color
+            ));
+        }
+
+        List<LiveTrackerDataset.TeamItem> teams = new ArrayList<>(snapshot.teams().size());
+        for (Map<String, Object> t : snapshot.teams()) {
+            String tid = firstNonBlank(str(t.get("id")), "");
+            String name = firstNonBlank(str(t.get("name")), "Team " + tid);
+            String displayName = firstNonBlank(str(t.get("display_name")), name);
+            String orgId = firstNonBlank(str(t.get("organization_id")), "");
+            String orgName = orgNameById.getOrDefault(orgId, firstNonBlank(str(t.get("affiliation")), ""));
+            boolean hidden = boolVal(t.get("hidden"));
+
+            String groupName = "";
+            boolean starred = boolVal(t.get("starred"));
+            for (String gid : asStringList(t.get("group_ids"))) {
+                Map<String, Object> g = groupById.get(gid);
+                if (g == null) {
+                    continue;
+                }
+                if (boolVal(g.get("hidden"))) {
+                    hidden = true;
+                }
+                if (groupName.isEmpty()) {
+                    groupName = firstNonBlank(str(g.get("name")), "");
+                }
+                int sortorder = toInt(g.get("sortorder"), 0);
+                if (sortorder > 0 || groupName.contains("打星")
+                        || groupName.toLowerCase(Locale.ROOT).contains("unofficial")) {
+                    starred = true;
+                }
+            }
+
+            String loc = firstNonBlank(str(t.get("location")), "").trim();
+            teams.add(new LiveTrackerDataset.TeamItem(
+                    tid, name, displayName, orgName, groupName, starred, hidden,
+                    null, null, null, null, null, null, loc
+            ));
+        }
+
+        DomjudgeContestSnapshotFetcher.VerdictPolicy verdictPolicy =
+                DomjudgeContestSnapshotFetcher.resolveVerdictPolicy(snapshot.judgementTypes());
+
+        Map<String, Map<String, Object>> validJudgements = new HashMap<>();
+        for (Map<String, Object> j : snapshot.judgements()) {
+            if (Boolean.FALSE.equals(j.get("valid")) || "false".equalsIgnoreCase(String.valueOf(j.get("valid")))) {
+                continue;
+            }
+            String sid = str(j.get("submission_id"));
+            if (sid == null || sid.isBlank()) {
+                continue;
+            }
+            Map<String, Object> prev = validJudgements.get(sid);
+            if (prev == null || isNewerJudgementMap(j, prev)) {
+                validJudgements.put(sid, j);
+            }
+        }
+
+        long rawDurationSec = OjDirectRollcallService.resolveDurationSec(contestMeta, rawState);
+        int durationSec = (int) Math.max(60L, rawDurationSec);
+        int penaltyTime = toInt(contestMeta.get("penalty_time"), 20);
+        if (penaltyTime <= 0) {
+            penaltyTime = 20;
+        }
+
+        List<LiveTrackerDataset.SubmissionItem> subs = new ArrayList<>();
+        for (Map<String, Object> s : snapshot.submissions()) {
+            String sid = str(s.get("id"));
+            if (sid == null || sid.isBlank()) {
+                continue;
+            }
+            long relSec = parseReltimeSeconds(str(s.get("contest_time")));
+            if (relSec < 0 || (rawDurationSec > 0 && relSec > rawDurationSec)) {
+                continue;
+            }
+            Map<String, Object> j = validJudgements.get(sid);
+            String verdict = (j == null || !isNonBlank(j.get("judgement_type_id")))
+                    ? "" : str(j.get("judgement_type_id")).trim().toUpperCase(Locale.ROOT);
+            boolean solved = verdictPolicy.isSolved(verdict);
+            boolean penalty = verdictPolicy.isPenalty(verdict);
+            subs.add(new LiveTrackerDataset.SubmissionItem(
+                    sid,
+                    firstNonBlank(str(s.get("team_id")), ""),
+                    firstNonBlank(str(s.get("problem_id")), ""),
+                    (int) relSec,
+                    verdict,
+                    solved,
+                    penalty
+            ));
+        }
+        subs.sort(LiveTrackerRuleEngine::compareSub);
+
+        String startedAt = isNonBlank(contestMeta.get("start_time"))
+                ? str(contestMeta.get("start_time"))
+                : (isNonBlank(rawState.get("started")) ? str(rawState.get("started")) : null);
+        boolean frozen = isNonBlank(rawState.get("frozen")) && !isNonBlank(rawState.get("thawed"));
+
+        Integer contestTimeSec = null;
+        if (startedAt != null && !startedAt.isBlank()) {
+            try {
+                long elapsed = Duration.between(OffsetDateTime.parse(startedAt.strip()), OffsetDateTime.now()).getSeconds();
+                contestTimeSec = (int) Math.max(0L, Math.min(durationSec, elapsed));
+            } catch (Exception ignored) {
+            }
+        }
+
+        String syncedAt = snapshot.fetchedAt() != null
+                ? snapshot.fetchedAt().atOffset(ZoneOffset.UTC).truncatedTo(ChronoUnit.SECONDS).format(TS)
+                : OffsetDateTime.now(ZoneOffset.UTC).truncatedTo(ChronoUnit.SECONDS).format(TS);
+
+        return new LiveTrackerDataset(
+                firstNonBlank(str(contestMeta.get("formal_name")), str(contestMeta.get("name")), snapshot.ojContestId()),
+                sourceType == null || sourceType.isBlank() ? "contest" : sourceType,
+                durationSec,
+                penaltyTime,
+                startedAt,
+                frozen,
+                contestTimeSec,
+                syncedAt,
+                problems,
+                teams,
+                subs,
+                List.of()
+        );
     }
 
     // ==================== 3. 自动刷新配置 ====================
@@ -523,7 +1037,7 @@ public class PlatformRollcallService {
 
             persistSnapshotUnlocked(contestId, new PlatformRollcallContent(updated, existingData));
             derivedMetaCache.remove(contestId);
-            return updated;
+            return applyDelegatedFlag(updated);
         }
     }
 
@@ -669,7 +1183,7 @@ public class PlatformRollcallService {
             persistSnapshotUnlocked(contestId, new PlatformRollcallContent(savedMeta, assembled.data()));
 
             Map<String, Object> out = new LinkedHashMap<>();
-            out.put("meta", savedMeta);
+            out.put("meta", applyDelegatedFlag(savedMeta));
             out.put("pending_count", assembled.pendingCount());
             return out;
         }
@@ -697,7 +1211,7 @@ public class PlatformRollcallService {
                     PlatformRollcallMeta baseArchiveMeta = buildArchiveMeta(contest, ojName, archivePayload, archiveRollcall, nextRev);
                     persistSnapshotUnlocked(contestId, new PlatformRollcallContent(baseArchiveMeta, archiveRollcall));
                     Map<String, Object> out = new LinkedHashMap<>();
-                    out.put("meta", baseArchiveMeta);
+                    out.put("meta", applyDelegatedFlag(baseArchiveMeta));
                     out.put("pending_count", baseArchiveMeta.pendingCount());
                     return out;
                 }
@@ -765,7 +1279,7 @@ public class PlatformRollcallService {
             persistSnapshotUnlocked(contestId, new PlatformRollcallContent(savedMeta, assembled.data()));
 
             Map<String, Object> out = new LinkedHashMap<>();
-            out.put("meta", savedMeta);
+            out.put("meta", applyDelegatedFlag(savedMeta));
             out.put("pending_count", assembled.pendingCount());
             return out;
         }
@@ -1411,6 +1925,10 @@ public class PlatformRollcallService {
         int defaultFreezeMin = parseFreezeDurationMinutes(contest.getFreezeDuration());
 
         synchronized (lockFor(contestId)) {
+            Optional<Contest> latestOpt = contests.findById(contestId);
+            if (latestOpt.isEmpty() || isArchivedStatus(latestOpt.get().getStatus())) {
+                return;
+            }
             PlatformRollcallContent existing = readSnapshotUnlocked(contestId);
             PlatformRollcallMeta prev = existing == null ? null : existing.meta();
             Map<String, Object> existingData = existing == null ? null : existing.data();
@@ -1782,8 +2300,15 @@ public class PlatformRollcallService {
         if (contestId == null) {
             return;
         }
-        derivedMetaCache.remove(contestId);
-        contestLocks.remove(contestId);
+        // 保留轻量 Object monitor 杜绝并发线程拿到两把不同锁破坏写盘互斥，仅清理衍生元信息缓存
+        Object lock = contestLocks.get(contestId);
+        if (lock != null) {
+            synchronized (lock) {
+                derivedMetaCache.remove(contestId);
+            }
+        } else {
+            derivedMetaCache.remove(contestId);
+        }
     }
 
     private String readTextIfExists(Path p) {
@@ -1996,6 +2521,51 @@ public class PlatformRollcallService {
             return (Map<String, Object>) m;
         }
         return null;
+    }
+
+    private static String sha256Hex(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest((text == null ? "" : text).getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("JVM 缺少 SHA-256 算法", e);
+        }
+    }
+
+    private static boolean isNewerJudgementMap(Map<String, Object> candidate, Map<String, Object> current) {
+        String ct = str(candidate.get("start_time"));
+        String pt = str(current.get("start_time"));
+        if (ct != null && pt != null && !ct.equals(pt)) {
+            return ct.compareTo(pt) > 0;
+        }
+        String cid = firstNonBlank(str(candidate.get("id")), "");
+        String pid = firstNonBlank(str(current.get("id")), "");
+        try {
+            return Long.parseLong(cid) > Long.parseLong(pid);
+        } catch (NumberFormatException ignored) {
+            return cid.compareTo(pid) > 0;
+        }
+    }
+
+    private static long parseReltimeSeconds(String s) {
+        if (s == null || s.isBlank()) {
+            return 0L;
+        }
+        Matcher m = RELTIME_PATTERN.matcher(s.strip());
+        if (!m.matches()) {
+            return 0L;
+        }
+        long h = Long.parseLong(m.group(2));
+        long min = Long.parseLong(m.group(3));
+        long sec = Long.parseLong(m.group(4));
+        long total = h * 3600L + min * 60L + sec;
+        return m.group(1) != null ? -total : total;
     }
 
     private static List<String> asStringList(Object obj) {

@@ -434,6 +434,7 @@ export interface LatestScoreboardResponse {
     | 'scoreboard_fetch'
     | 'auto_refresh'
     | 'live_tracker'
+    | 'rollcall_sync'
     | 'resolver_last_good'
     | 'resolver_draft'
     | 'resolver_cache'

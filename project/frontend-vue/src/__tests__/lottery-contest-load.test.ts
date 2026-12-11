@@ -539,4 +539,126 @@ describe('抽奖页「从比赛加载」与旧缓存迁移', () => {
     expect(lottery.state.contestId).toBe('42')
     expect(lottery.state.names).toEqual(['快比赛选手B'])
   })
+
+  it('LotterySettingsPanel：加载的榜单快照来源为 rollcall_sync（常规缓存与离线降级态）时显示「滚榜同步」，绝不露出英文键', async () => {
+    const contestsData = [
+      {
+        id: 51,
+        name: '2026 滚榜写穿常规赛',
+        status: 'running',
+        form_name: 'F51',
+        registration_count: 1,
+        created_at: '2026-12-01',
+        form_id: 501,
+        oj_config_id: 1,
+        oj_contest_id: 'dj51',
+        has_oj: true,
+      },
+      {
+        id: 52,
+        name: '2026 滚榜写穿降级赛',
+        status: 'running',
+        form_name: 'F52',
+        registration_count: 1,
+        created_at: '2026-12-01',
+        form_id: 502,
+        oj_config_id: 1,
+        oj_contest_id: 'dj52',
+        has_oj: true,
+      },
+    ]
+    const form501 = { id: 501, name: 'F51', fields: [{ key: 'name', label: '姓名', type: 'text', required: true }] }
+    const form502 = { id: 502, name: 'F52', fields: [{ key: 'name', label: '姓名', type: 'text', required: true }] }
+
+    const cachedRollcallResp = {
+      scoreboard: {
+        problems: [],
+        contest_time: '4:00:00',
+        state: {},
+        medal_config: null,
+        rows: [
+          {
+            rank: 1,
+            team_id: 'r1',
+            team_name: '滚榜同步一队',
+            organization: '东华大学',
+            num_solved: 3,
+            total_time: 120,
+            problems: [],
+            registration_data: { 姓名: '周八' },
+            medal: 'gold',
+            has_submitted: true,
+            submission_count: 3,
+          },
+        ],
+      },
+      source: 'rollcall_sync',
+      fetched_at: '2026-12-10T14:25:00+08:00',
+      from_cache: true,
+      stale_fallback: false,
+      archived: false,
+      has_pending: false,
+      warning: null,
+      auto_refresh: {
+        enabled: true,
+        interval_sec: 30,
+        auto_stopped_reason: null,
+        last_attempt_at: null,
+        last_attempt_ok: true,
+        last_error: null,
+        delegated_to_live_tracker: false,
+      },
+    }
+
+    const staleRollcallResp = {
+      ...cachedRollcallResp,
+      stale_fallback: true,
+      warning: '无法连接 OJ，当前显示本地缓存榜单',
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url === '/api/contests/') return jsonResp(contestsData)
+        if (url === '/api/registrations/forms/501') return jsonResp(form501)
+        if (url === '/api/registrations/forms/502') return jsonResp(form502)
+        if (url.startsWith('/api/contests/51/scoreboard/latest')) return jsonResp(cachedRollcallResp)
+        if (url.startsWith('/api/contests/52/scoreboard/latest')) return jsonResp(staleRollcallResp)
+        return jsonResp({}, 404)
+      }),
+    )
+
+    const emittedNames: string[][] = []
+    const w = mount(LotterySettingsPanel, {
+      props: {
+        source: 'contest',
+        contestId: '51',
+        contestLoadMode: 'scoreboard',
+        nameField: 'name',
+        excludeStarred: false,
+        selectedGroup: '',
+        manualText: '',
+        prizeLabel: '',
+        allowRepeat: false,
+        'onUpdate:names': (names: string[]) => emittedNames.push(names),
+      },
+      attachTo: document.body,
+    })
+    mounted.push(w)
+    await flushPromises()
+
+    expect(emittedNames[emittedNames.length - 1]).toEqual(['周八'])
+    expect(w.text()).toContain('来源：本地缓存（滚榜同步）')
+    expect(w.text()).not.toContain('rollcall_sync')
+    expect(w.html()).not.toContain('rollcall_sync')
+
+    // 切换到离线降级态（stale_fallback=true）的 rollcall_sync 快照
+    await w.setProps({ contestId: '52' })
+    await flushPromises()
+
+    expect(w.text()).toContain('来源：离线缓存（滚榜同步）')
+    expect(w.text()).not.toContain('rollcall_sync')
+    expect(w.html()).not.toContain('rollcall_sync')
+  })
 })
