@@ -40,6 +40,8 @@ import {
   importRollcallSlotJson,
   listPlatformRollcallContests,
   listRollcallSlots,
+  readPlatformRollcallContest,
+  readRollcallSlot,
   refreshRollcallSlot,
   resetPlatformRollcallRules,
   syncPlatformRollcallContest,
@@ -48,6 +50,7 @@ import {
   type PlatformRollcallMeta,
   type RollcallSlotMeta,
 } from '@/api/rollcall'
+import { downloadRollboardOfflineHtml } from '@/components/rollcall/rollboardHtmlExport'
 import OjDirectImportPanel from '@/components/rollcall/OjDirectImportPanel.vue'
 import PlatformRollcallRulePanel from '@/components/rollcall/PlatformRollcallRulePanel.vue'
 import { Button } from '@/components/ui/button'
@@ -66,6 +69,8 @@ const contestError = ref('')
 const contestId = ref<number | null>(null)
 const syncingContestId = ref<number | null>(null)
 const resettingContestId = ref<number | null>(null)
+const exportingContestHtmlId = ref<number | null>(null)
+const exportingSlotHtml = ref<number | null>(null)
 const rulePanelOpen = ref(false)
 
 // ==================== 外部比赛 / 离线槽位状态 ====================
@@ -482,6 +487,73 @@ function handlePlatformRulesSaved(meta: PlatformRollcallMeta) {
   upsertPlatformMeta(meta)
   rulePanelOpen.value = false
   void loadPlatformContests(true)
+}
+
+function formatExportHtmlSuccess(
+  filename: string,
+  sizeBytes: number,
+  inlinedLogoCount: number,
+  failedLogoCount: number,
+): string {
+  const sizeKb = Math.max(1, Math.round(sizeBytes / 1024))
+  let logoNote = ''
+  if (inlinedLogoCount > 0) {
+    logoNote = `，内联 ${inlinedLogoCount} 枚校徽`
+      + (failedLogoCount > 0 ? `（另有 ${failedLogoCount} 枚未获取到已降级首字徽章）` : '')
+  } else if (failedLogoCount > 0) {
+    logoNote = `（${failedLogoCount} 枚校徽未获取到，已降级为首字徽章）`
+  }
+  return `已导出离线 HTML：${filename}（约 ${sizeKb} KB${logoNote}）`
+}
+
+async function handleExportPlatformHtml(meta: PlatformRollcallMeta) {
+  if (exportingContestHtmlId.value !== null) return
+  exportingContestHtmlId.value = meta.contest_id
+  try {
+    const res = await readPlatformRollcallContest(meta.contest_id)
+    const overrideTitle = res.meta?.rule_override?.title
+    const title = (typeof overrideTitle === 'string' && overrideTitle.trim())
+      || (res.meta?.contest_name || '').trim()
+      || (meta.contest_name || '').trim()
+    const out = await downloadRollboardOfflineHtml({
+      data: res.data,
+      title,
+      fallbackFilename: `contest-${meta.contest_id}`,
+      sourceLabel: `平台比赛 · ${title || `contest-${meta.contest_id}`}`,
+      settings: { ...settings.value },
+    })
+    toast.success(
+      formatExportHtmlSuccess(out.filename, out.sizeBytes, out.inlinedLogoCount, out.failedLogoCount),
+    )
+  } catch (e) {
+    toast.error(e instanceof Error ? `导出离线 HTML 失败：${e.message}` : '导出离线 HTML 失败')
+  } finally {
+    exportingContestHtmlId.value = null
+  }
+}
+
+async function handleExportSlotHtml(slotMeta: RollcallSlotMeta) {
+  if (exportingSlotHtml.value !== null) return
+  exportingSlotHtml.value = slotMeta.slot
+  try {
+    const res = await readRollcallSlot(slotMeta.slot)
+    const title = (res.slot?.contest_name || '').trim() || (slotMeta.contest_name || '').trim()
+    const sourceLabel = `槽位 ${slotMeta.slot}${title ? ` · ${title}` : ''}`
+    const out = await downloadRollboardOfflineHtml({
+      data: res.data,
+      title,
+      fallbackFilename: `slot-${slotMeta.slot}`,
+      sourceLabel,
+      settings: { ...settings.value },
+    })
+    toast.success(
+      formatExportHtmlSuccess(out.filename, out.sizeBytes, out.inlinedLogoCount, out.failedLogoCount),
+    )
+  } catch (e) {
+    toast.error(e instanceof Error ? `导出离线 HTML 失败：${e.message}` : '导出离线 HTML 失败')
+  } finally {
+    exportingSlotHtml.value = null
+  }
 }
 
 async function handleManualRefresh(slotNum: number) {
@@ -1121,6 +1193,22 @@ watch(pb, (s) => {
               <Download class="size-3" />
               导出 JSON
             </a>
+
+            <Button
+              v-if="selectedContestMeta.has_snapshot"
+              variant="outline"
+              size="sm"
+              class="h-7 px-2.5 text-xs"
+              :disabled="exportingContestHtmlId !== null"
+              @click="handleExportPlatformHtml(selectedContestMeta)"
+            >
+              <Loader2
+                v-if="exportingContestHtmlId === selectedContestMeta.contest_id"
+                class="mr-1 size-3 animate-spin"
+              />
+              <Download v-else class="mr-1 size-3" />
+              {{ exportingContestHtmlId === selectedContestMeta.contest_id ? '导出中…' : '导出离线 HTML' }}
+            </Button>
           </div>
         </div>
 
@@ -1327,6 +1415,22 @@ watch(pb, (s) => {
               <Download class="size-3" />
               导出 JSON
             </a>
+
+            <Button
+              v-if="selectedSlotMeta.occupied"
+              variant="outline"
+              size="sm"
+              class="h-7 px-2.5 text-xs"
+              :disabled="exportingSlotHtml !== null"
+              @click="handleExportSlotHtml(selectedSlotMeta)"
+            >
+              <Loader2
+                v-if="exportingSlotHtml === selectedSlotMeta.slot"
+                class="mr-1 size-3 animate-spin"
+              />
+              <Download v-else class="mr-1 size-3" />
+              {{ exportingSlotHtml === selectedSlotMeta.slot ? '导出中…' : '导出离线 HTML' }}
+            </Button>
 
             <Button
               v-if="selectedSlotMeta.occupied"

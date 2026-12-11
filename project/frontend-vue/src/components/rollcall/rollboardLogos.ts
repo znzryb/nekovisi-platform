@@ -112,6 +112,32 @@ for (const group of ALIAS_GROUPS) {
   for (const alias of group) aliasToCode.set(normKey(alias), code)
 }
 
+const inlineLogos = new Map<string, string>()
+let offlineOnlyBuiltins = false
+
+/**
+ * 注册离线单文件 HTML 内联校徽表（key 为 `/rollboard-logos/...` 路径，value 为 `data:` URI）。
+ * 正常在线运行时为空，不改变 `resolveTeamLogo` 返回 `/rollboard-logos/...` 的既有契约。
+ * 当 `options.offline === true` 时，未成功内联的 `/rollboard-logos/...` 路径直接返回 `null`
+ * 以便直接降级首字徽章并跳过开场巡礼图，避免 `file://` 下出现裂图或无效根路径请求。
+ */
+export function registerInlineLogos(
+  map: Record<string, string> | null | undefined,
+  options?: { offline?: boolean },
+) {
+  inlineLogos.clear()
+  offlineOnlyBuiltins = Boolean(options?.offline)
+  if (!map) return
+  for (const [k, v] of Object.entries(map)) {
+    if (k && typeof v === 'string' && v) inlineLogos.set(k, v)
+  }
+}
+
+export function clearInlineLogos() {
+  inlineLogos.clear()
+  offlineOnlyBuiltins = false
+}
+
 export interface LogoTeamLike {
   logo?: string
   org?: string
@@ -119,7 +145,7 @@ export interface LogoTeamLike {
   name?: string
 }
 
-export function resolveTeamLogo(team: LogoTeamLike | null | undefined): string | null {
+function resolveRawLogoPath(team: LogoTeamLike | null | undefined): string | null {
   if (!team) return null
   if (team.logo && typeof team.logo === 'string') return team.logo
   const org = String(team.org || '').trim()
@@ -137,6 +163,27 @@ export function resolveTeamLogo(team: LogoTeamLike | null | undefined): string |
     if (code && BUILTIN_FILES[code]) return BUILTIN_FILES[code]
   }
   return null
+}
+
+export function resolveTeamLogo(team: LogoTeamLike | null | undefined): string | null {
+  const raw = resolveRawLogoPath(team)
+  if (!raw) return null
+  const inlined = inlineLogos.get(raw)
+  if (inlined) return inlined
+  if (offlineOnlyBuiltins && raw.startsWith('/rollboard-logos/')) return null
+  return raw
+}
+
+/** 收集一组队伍实际匹配到的去重内置校徽路径（`/rollboard-logos/...`），用于单文件离线 HTML 按需内联。 */
+export function collectBuiltinLogoPaths(teams: ReadonlyArray<LogoTeamLike | null | undefined>): string[] {
+  const seen = new Set<string>()
+  for (const team of teams) {
+    const raw = resolveRawLogoPath(team)
+    if (raw && raw.startsWith('/rollboard-logos/')) {
+      seen.add(raw)
+    }
+  }
+  return Array.from(seen)
 }
 
 /** 渲染徽章 DOM：优先校徽，加载失败或无匹配自动降级为彩色首字圆形徽章 */
