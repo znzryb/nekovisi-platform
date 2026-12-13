@@ -29,6 +29,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -270,15 +271,16 @@ public class PlatformRollcallService {
     }
 
     public static Map<String, Object> defaultMedalConfig(Contest contest) {
-        if (contest != null && contest.getMedalConfig() != null && !contest.getMedalConfig().isEmpty()) {
-            return new LinkedHashMap<>(contest.getMedalConfig());
-        }
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("mode", "percent");
-        m.put("gold", 10);
-        m.put("silver", 20);
-        m.put("bronze", 30);
-        return m;
+        return defaultMedalConfig(contest, List.of());
+    }
+
+    /**
+     * 统一委托 {@link MedalPolicy#resolveEffectiveConfig}：
+     * - 比赛已显式配置 medalConfig → 原样返回（保留显式全局或显式分组）；
+     * - 未配置（null / 空）→ 按有效非打星正式组数自动生成默认配置（>=2 组默认按组分奖 10/20/30，否则全局）。
+     */
+    public static Map<String, Object> defaultMedalConfig(Contest contest, Collection<String> officialGroups) {
+        return MedalPolicy.resolveEffectiveConfig(contest == null ? null : contest.getMedalConfig(), officialGroups);
     }
 
     public static String nowIso() {
@@ -317,6 +319,10 @@ public class PlatformRollcallService {
         PlatformRollcallContent stored;
         synchronized (lockFor(contestId)) {
             stored = readSnapshotUnlocked(contestId);
+            if (stored != null && stored.meta() != null && stored.meta().hasSnapshot() && stored.data() != null
+                    && !stored.meta().hasRuleOverride()) {
+                stored = recomputeNonOverrideSnapshotIfDriftedUnlocked(contest, ojName, stored);
+            }
         }
         if (stored != null && stored.meta() != null && stored.meta().hasSnapshot() && stored.data() != null) {
             PlatformRollcallMeta refreshed = applyDelegatedFlag(refreshLiveMeta(contest, ojName, stored.meta()));
@@ -330,6 +336,190 @@ public class PlatformRollcallService {
             return new PlatformRollcallContent(applyDelegatedFlag(fc.meta()), fc.data());
         }
         throw ApiException.notFound("比赛 #" + contestId + " 尚无本地滚榜快照，请先同步 OJ 数据");
+    }
+
+    /**
+     * 平台比赛配置变更（如修改奖牌配置、打星组、分组映射）后，
+     * 纯离线刷新非归档且未手工覆盖（has_rule_override == false）的滚榜快照，0 OJ 请求。
+     * 若快照存在 rule_override 或比赛处于归档态，严格跳过绝不覆盖。
+     */
+    public boolean refreshDefaultRollcallAfterConfigChange(Contest contest) {
+        if (contest == null || contest.getId() == null || isArchivedStatus(contest.getStatus())) {
+            return false;
+        }
+        Long contestId = contest.getId();
+        derivedMetaCache.remove(contestId);
+        String ojName = resolveOjName(contest);
+        synchronized (lockFor(contestId)) {
+            PlatformRollcallContent stored = readSnapshotUnlocked(contestId);
+            if (stored == null || stored.meta() == null || !stored.meta().hasSnapshot()
+                    || stored.data() == null || stored.meta().hasRuleOverride()) {
+                return false;
+            }
+            PlatformRollcallContent updated = recomputeNonOverrideSnapshotIfDriftedUnlocked(contest, ojName, stored);
+            return updated != stored;
+        }
+    }
+
+    /**
+     * 锁内纯离线自愈检测：当非覆盖滚榜快照中的奖牌配置/组角色/封榜时长/比赛名称与当前平台默认规则漂移时
+     * （例如历史旧快照落盘了无 groups 的全局配置，或管理员刚在比赛管理更新了奖牌配置），
+     * 自动基于本地 rawFeed 纯离线重算并原子写回，保证在线滚榜与离线 HTML/JSON 导出零陈旧。
+     */
+    @SuppressWarnings("unchecked")
+    private PlatformRollcallContent recomputeNonOverrideSnapshotIfDriftedUnlocked(Contest contest,
+                                                                                String ojName,
+                                                                                PlatformRollcallContent stored) {
+        Long contestId = contest.getId();
+        PlatformRollcallMeta prev = stored.meta();
+        if (prev == null || !prev.hasSnapshot() || stored.data() == null || prev.hasRuleOverride()
+                || isArchivedStatus(contest.getStatus())) {
+            return stored;
+        }
+        Set<String> starredGroups = safeStarredGroups(contest);
+        int defaultFreezeMin = parseFreezeDurationMinutes(contest.getFreezeDuration());
+        Map<String, Object> refreshedSummary = refreshDefaultSummary(contest, prev.defaultRuleSummary(), starredGroups);
+        Map<String, Object> expectedMedalConfig = asMapOrNull(refreshedSummary.get("medal_config"));
+        Map<String, Object> dataMeta = asMapOrNull(stored.data().get("meta"));
+        Map<String, Object> storedMedalConfig = dataMeta == null ? null : asMapOrNull(dataMeta.get("medalConfig"));
+
+        boolean medalDrifted = !MedalPolicy.configsEqual(expectedMedalConfig, storedMedalConfig);
+        boolean groupsDrifted = !Objects.equals(
+                prev.defaultRuleSummary() == null ? null : prev.defaultRuleSummary().get("groups"),
+                refreshedSummary.get("groups"));
+        String expectedTitle = isNonBlank(contest.getName()) ? contest.getName().trim() : "DOMjudge 滚榜";
+        boolean titleDrifted = !Objects.equals(
+                dataMeta == null ? null : str(dataMeta.get("title")),
+                expectedTitle);
+        boolean freezeDrifted = prev.defaultFreezeMinutes() != defaultFreezeMin
+                || !Objects.equals(prev.freezeMinutes(), defaultFreezeMin);
+
+        if (!medalDrifted && !groupsDrifted && !titleDrifted && !freezeDrifted) {
+            return stored;
+        }
+
+        try {
+            String rawNdjson = resolveOfflineRawFeedUnlocked(contestId, false);
+            Map<String, Object> nextData;
+            Map<String, Object> nextDefaultSummary = new LinkedHashMap<>(refreshedSummary);
+            int pendingCount = prev.pendingCount();
+            boolean freezeEnabled = prev.freezeEnabled();
+            int effectiveFreezeMin = defaultFreezeMin;
+            int[] counts = new int[]{prev.teamCount(), prev.problemCount()};
+
+            if (rawNdjson != null && !rawNdjson.isBlank()) {
+                List<OjDirectRollcallService.RawGroupInfo> rawGroups =
+                        extractRawGroupsFromNdjson(rawNdjson, starredGroups);
+                List<OjDirectRollcallService.GroupRule> groupRules =
+                        buildDefaultGroupRules(rawGroups, starredGroups);
+                List<String> officialGroups = extractOfficialGroups(rawGroups, starredGroups);
+                Map<String, Object> effectiveMedal = defaultMedalConfig(contest, officialGroups);
+                OjDirectRollcallService.DirectRuleConfig rules =
+                        new OjDirectRollcallService.DirectRuleConfig(effectiveFreezeMin, groupRules, effectiveMedal);
+                RollcallDataAssembler.AssembleResult assembled = directService.assembleWithRules(
+                        rawNdjson, expectedTitle, rules, prev.pendingJudgements());
+                nextData = assembled.data();
+                pendingCount = assembled.pendingCount();
+                freezeEnabled = assembled.freezeEnabled();
+                counts = extractTeamProblemCounts(nextData);
+                nextDefaultSummary = buildDefaultRuleSummary(contest, rawGroups, starredGroups);
+            } else {
+                // 极端老快照缺失 rawFeed：纯内存按当前终榜重算奖牌字段
+                nextData = new LinkedHashMap<>(stored.data());
+                List<RollcallDataAssembler.TeamFinalScore> ranking = RollcallDataAssembler.computeFinalRanking(nextData);
+                List<Map<String, Object>> medalRows = new ArrayList<>(ranking.size());
+                Set<String> officialGroups = new LinkedHashSet<>();
+                int officialRank = 0;
+                for (var score : ranking) {
+                    String grp = score.group() == null ? "" : score.group().trim();
+                    boolean starred = score.starred() || (!grp.isEmpty() && starredGroups.contains(grp));
+                    if (!starred && !grp.isEmpty()) {
+                        officialGroups.add(grp);
+                    }
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("team_id", score.teamId());
+                    row.put("rank", starred ? 0 : ++officialRank);
+                    row.put("num_solved", score.solved());
+                    row.put("group", grp);
+                    row.put("starred", starred);
+                    medalRows.add(row);
+                }
+                Map<String, Object> effectiveMedal = defaultMedalConfig(contest, officialGroups);
+                Map<String, Object> medalsByTeam = new LinkedHashMap<>();
+                int goldCount = 0, silverCount = 0, bronzeCount = 0;
+                for (var row : MedalPolicy.calculate(medalRows, effectiveMedal)) {
+                    String tid = String.valueOf(row.get("team_id"));
+                    Object medal = row.get("medal");
+                    medalsByTeam.put(tid, medal);
+                    if ("gold".equals(medal)) goldCount++;
+                    else if ("silver".equals(medal)) silverCount++;
+                    else if ("bronze".equals(medal)) bronzeCount++;
+                }
+                Map<String, Object> nextMeta = dataMeta == null ? new LinkedHashMap<>() : new LinkedHashMap<>(dataMeta);
+                nextMeta.put("title", expectedTitle);
+                nextMeta.put("medals", new LinkedHashMap<>(Map.of(
+                        "gold", goldCount, "silver", silverCount, "bronze", bronzeCount)));
+                nextMeta.put("medalsByTeam", medalsByTeam);
+                nextMeta.put("medalConfig", effectiveMedal);
+                nextData.put("meta", nextMeta);
+                // 同步回写 defaultRuleSummary.medal_config，确保下次读取严格收敛幂等
+                nextDefaultSummary.put("medal_config", effectiveMedal);
+            }
+
+            // 终极幂等护栏：若重算产物与原快照在关键配置与奖牌上完全等价，跳过写盘与 dataRevision 递增
+            Map<String, Object> nextDataMeta = asMapOrNull(nextData.get("meta"));
+            Map<String, Object> nextDataMedal = nextDataMeta == null ? null : asMapOrNull(nextDataMeta.get("medalConfig"));
+            if (MedalPolicy.configsEqual(storedMedalConfig, nextDataMedal)
+                    && Objects.equals(dataMeta == null ? null : dataMeta.get("medalsByTeam"),
+                            nextDataMeta == null ? null : nextDataMeta.get("medalsByTeam"))
+                    && Objects.equals(dataMeta == null ? null : str(dataMeta.get("title")),
+                            nextDataMeta == null ? null : str(nextDataMeta.get("title")))
+                    && Objects.equals(prev.freezeMinutes(), effectiveFreezeMin)
+                    && prev.defaultFreezeMinutes() == defaultFreezeMin
+                    && Objects.equals(prev.defaultRuleSummary(), nextDefaultSummary)) {
+                return stored;
+            }
+
+            long nextRev = prev.dataRevision() + 1L;
+            PlatformRollcallMeta updatedMeta = new PlatformRollcallMeta(
+                    contest.getId(),
+                    contest.getName(),
+                    contest.getStatus(),
+                    hasOjBinding(contest),
+                    contest.getOjConfigId(),
+                    ojName,
+                    contest.getOjContestId(),
+                    true,
+                    prev.source(),
+                    nowIso(),
+                    counts[0],
+                    counts[1],
+                    pendingCount,
+                    prev.pendingJudgements(),
+                    freezeEnabled,
+                    effectiveFreezeMin,
+                    defaultFreezeMin,
+                    prev.autoRefreshEnabled(),
+                    clampIntervalSec(prev.autoRefreshIntervalSec()),
+                    prev.autoStoppedReason(),
+                    prev.lastSuccessAt(),
+                    prev.lastAttemptAt(),
+                    prev.lastAttemptOk(),
+                    prev.lastError(),
+                    nextRev,
+                    prev.hasRawFeed(),
+                    false,
+                    null,
+                    nextDefaultSummary
+            );
+            PlatformRollcallContent updated = new PlatformRollcallContent(updatedMeta, nextData);
+            persistSnapshotUnlocked(contestId, updated);
+            derivedMetaCache.remove(contestId);
+            return updated;
+        } catch (Exception e) {
+            log.warn("比赛 {} 非覆盖滚榜快照离线自愈重算失败，暂返回原快照: {}", contestId, e.getMessage());
+            return stored;
+        }
     }
 
     /** 判断指定平台比赛当前是否正由活跃的 live 模式实时追踪会话代为轮询（120s 活跃窗口）。 */
@@ -413,9 +603,6 @@ public class PlatformRollcallService {
 
             boolean ojFinalized = fetched.ojState() != null && isNonBlank(fetched.ojState().get("finalized"));
             boolean reachedFinalized = ojFinalized && fetched.pendingJudgements() == 0;
-            Set<String> starredGroups = safeStarredGroups(contest);
-            int defaultFreezeMin = parseFreezeDurationMinutes(contest.getFreezeDuration());
-            Map<String, Object> defaultSummary = buildDefaultRuleSummary(contest, fused.rawGroups(), starredGroups);
 
             PlatformRollcallMeta savedMeta = null;
             int pendingCount = 0;
@@ -428,6 +615,9 @@ public class PlatformRollcallService {
                     archivedDuringSync = latestOpt.get();
                 } else {
                     Contest latestContest = latestOpt.get();
+                    Set<String> starredGroups = safeStarredGroups(latestContest);
+                    int defaultFreezeMin = parseFreezeDurationMinutes(latestContest.getFreezeDuration());
+                    Map<String, Object> defaultSummary = buildDefaultRuleSummary(latestContest, fused.rawGroups(), starredGroups);
                     PlatformRollcallContent existing = readSnapshotUnlocked(contestId);
                     PlatformRollcallMeta prevMeta = existing == null ? null : existing.meta();
 
@@ -459,7 +649,8 @@ public class PlatformRollcallService {
                         effectiveTitle = latestContest.getName();
                         effectiveFreezeMin = defaultFreezeMin;
                         effectiveGroupRules = buildDefaultGroupRules(fused.rawGroups(), starredGroups);
-                        effectiveMedalConfig = defaultMedalConfig(latestContest);
+                        List<String> officialGroups = extractOfficialGroups(fused.rawGroups(), starredGroups);
+                        effectiveMedalConfig = defaultMedalConfig(latestContest, officialGroups);
                         nextRuleOverride = null;
                     }
 
@@ -613,9 +804,6 @@ public class PlatformRollcallService {
         // 完整内容指纹（覆盖 fusedNdjson + pendingJudgements + reachedFinalized）
         String contentFingerprint = sha256Hex(
                 fused.ndjson() + "\n#pending=" + fetched.pendingJudgements() + "\n#finalized=" + reachedFinalized);
-        Set<String> starredGroups = safeStarredGroups(contest);
-        int defaultFreezeMin = parseFreezeDurationMinutes(contest.getFreezeDuration());
-        Map<String, Object> defaultSummary = buildDefaultRuleSummary(contest, fused.rawGroups(), starredGroups);
         String effectiveSource = (source == null || source.isBlank()) ? "external_sync" : source.trim();
 
         synchronized (lockFor(contestId)) {
@@ -623,22 +811,13 @@ public class PlatformRollcallService {
             if (latestContest == null || isArchivedStatus(latestContest.getStatus())) {
                 return false;
             }
+            Set<String> starredGroups = safeStarredGroups(latestContest);
+            int defaultFreezeMin = parseFreezeDurationMinutes(latestContest.getFreezeDuration());
+            Map<String, Object> defaultSummary = buildDefaultRuleSummary(latestContest, fused.rawGroups(), starredGroups);
             PlatformRollcallContent prevContent = readSnapshotUnlocked(contestId);
             PlatformRollcallMeta prevMeta = prevContent == null ? null : prevContent.meta();
             boolean prevAutoEnabled = prevMeta != null && prevMeta.autoRefreshEnabled();
             boolean needsFinalizedAutoStop = reachedFinalized && prevAutoEnabled;
-
-            if (prevContent != null && prevMeta != null && prevMeta.hasSnapshot() && prevContent.data() != null) {
-                String existingRawFeed = readTextIfExists(rawFeedPath(contestId));
-                if (existingRawFeed != null
-                        && sha256Hex(existingRawFeed).equals(newRawFeedSha)
-                        && prevMeta.pendingJudgements() == fetched.pendingJudgements()
-                        && !needsFinalizedAutoStop) {
-                    log.debug("比赛 {} 外部快照({}) 指纹未变化({})，跳过滚榜重写",
-                            contestId, effectiveSource, contentFingerprint.substring(0, 12));
-                    return false;
-                }
-            }
 
             boolean keepOverride = prevMeta != null
                     && prevMeta.hasRuleOverride()
@@ -653,7 +832,7 @@ public class PlatformRollcallService {
             if (keepOverride) {
                 Map<String, Object> prevOverride = prevMeta.ruleOverride();
                 String overrideTitle = str(prevOverride.get("title"));
-                effectiveTitle = isNonBlank(overrideTitle) ? overrideTitle.trim() : contest.getName();
+                effectiveTitle = isNonBlank(overrideTitle) ? overrideTitle.trim() : latestContest.getName();
                 Integer overrideFreeze = prevOverride.get("freeze_minutes") != null
                         ? toInt(prevOverride.get("freeze_minutes"), defaultFreezeMin) : defaultFreezeMin;
                 effectiveFreezeMin = Math.max(0, overrideFreeze);
@@ -665,11 +844,32 @@ public class PlatformRollcallService {
                         effectiveTitle, effectiveFreezeMin, effectiveGroupRules,
                         effectiveMedalConfig, fused.rawGroups());
             } else {
-                effectiveTitle = contest.getName();
+                effectiveTitle = latestContest.getName();
                 effectiveFreezeMin = defaultFreezeMin;
                 effectiveGroupRules = buildDefaultGroupRules(fused.rawGroups(), starredGroups);
-                effectiveMedalConfig = defaultMedalConfig(contest);
+                List<String> officialGroups = extractOfficialGroups(fused.rawGroups(), starredGroups);
+                effectiveMedalConfig = defaultMedalConfig(latestContest, officialGroups);
                 nextRuleOverride = null;
+            }
+
+            if (prevContent != null && prevMeta != null && prevMeta.hasSnapshot() && prevContent.data() != null) {
+                String existingRawFeed = readTextIfExists(rawFeedPath(contestId));
+                Map<String, Object> prevDataMeta = asMapOrNull(prevContent.data().get("meta"));
+                Map<String, Object> prevDataMedal = prevDataMeta == null ? null : asMapOrNull(prevDataMeta.get("medalConfig"));
+                String expectedTitle = isNonBlank(latestContest.getName()) ? latestContest.getName().trim() : "DOMjudge 滚榜";
+                boolean defaultPolicyDrifted = !keepOverride && (
+                        !MedalPolicy.configsEqual(effectiveMedalConfig, prevDataMedal)
+                                || !Objects.equals(prevMeta.freezeMinutes(), effectiveFreezeMin)
+                                || !Objects.equals(prevDataMeta == null ? null : str(prevDataMeta.get("title")), expectedTitle));
+                if (existingRawFeed != null
+                        && sha256Hex(existingRawFeed).equals(newRawFeedSha)
+                        && prevMeta.pendingJudgements() == fetched.pendingJudgements()
+                        && !needsFinalizedAutoStop
+                        && !defaultPolicyDrifted) {
+                    log.debug("比赛 {} 外部快照({}) 指纹未变化({})，跳过滚榜重写",
+                            contestId, effectiveSource, contentFingerprint.substring(0, 12));
+                    return false;
+                }
             }
 
             OjDirectRollcallService.DirectRuleConfig ruleConfig =
@@ -690,15 +890,15 @@ public class PlatformRollcallService {
             long nextRev = (prevMeta == null ? 0L : prevMeta.dataRevision()) + 1L;
             int[] counts = extractTeamProblemCounts(assembled.data());
             String now = nowIso();
-            String effectiveOjCid = isNonBlank(contest.getOjContestId())
-                    ? contest.getOjContestId() : snapshot.ojContestId();
+            String effectiveOjCid = isNonBlank(latestContest.getOjContestId())
+                    ? latestContest.getOjContestId() : snapshot.ojContestId();
 
             PlatformRollcallMeta savedMeta = new PlatformRollcallMeta(
-                    contest.getId(),
-                    contest.getName(),
-                    contest.getStatus(),
-                    hasOjBinding(contest),
-                    contest.getOjConfigId(),
+                    latestContest.getId(),
+                    latestContest.getName(),
+                    latestContest.getStatus(),
+                    hasOjBinding(latestContest),
+                    latestContest.getOjConfigId(),
                     ojName,
                     effectiveOjCid,
                     true,
@@ -1118,11 +1318,12 @@ public class PlatformRollcallService {
             Map<String, Object> effectiveMedalConfig;
             if (hasMedalConfigKey) {
                 effectiveMedalConfig = (medalConfig != null && !medalConfig.isEmpty())
-                        ? new LinkedHashMap<>(medalConfig) : null;
+                        ? MedalPolicy.normalizeConfig(medalConfig) : null;
             } else if (prev != null && prev.hasRuleOverride()) {
                 effectiveMedalConfig = asMapOrNull(prevOverride.get("medal_config"));
             } else {
-                effectiveMedalConfig = defaultMedalConfig(contest);
+                List<String> officialGroups = extractOfficialGroupsFromRuleList(rawGroups, effectiveGroupRules);
+                effectiveMedalConfig = defaultMedalConfig(contest, officialGroups);
             }
 
             int prevPendingJudgements = prev == null ? 0 : prev.pendingJudgements();
@@ -1224,7 +1425,8 @@ public class PlatformRollcallService {
 
             List<OjDirectRollcallService.RawGroupInfo> rawGroups = extractRawGroupsFromNdjson(rawNdjson, starredGroups);
             List<OjDirectRollcallService.GroupRule> defaultGroupRules = buildDefaultGroupRules(rawGroups, starredGroups);
-            Map<String, Object> defaultMedal = defaultMedalConfig(contest);
+            List<String> officialGroups = extractOfficialGroups(rawGroups, starredGroups);
+            Map<String, Object> defaultMedal = defaultMedalConfig(contest, officialGroups);
             int prevPendingJudgements = prev == null ? 0 : prev.pendingJudgements();
 
             OjDirectRollcallService.DirectRuleConfig defaultConfig =
@@ -1592,8 +1794,11 @@ public class PlatformRollcallService {
             return null;
         }
         long storedRev = storedMeta == null ? 0L : storedMeta.dataRevision();
+        Set<String> starredGroups = safeStarredGroups(contest);
         String fp = "resolver|" + cacheFeed.getFileName() + "|" + fileFingerprint(cacheFeed)
                 + "|freeze=" + Objects.toString(contest.getFreezeDuration(), "")
+                + "|medal=" + Objects.toString(contest.getMedalConfig(), "")
+                + "|starred=" + starredGroups
                 + "|rev=" + storedRev;
         CachedDerivedMeta cached = derivedMetaCache.get(contestId);
         if (cached != null && fp.equals(cached.fingerprint())) {
@@ -1765,7 +1970,8 @@ public class PlatformRollcallService {
                     effectiveFreezeMin = feedFreezeMin;
                 }
             }
-            Map<String, Object> medalConfig = defaultMedalConfig(contest);
+            List<String> officialGroups = extractOfficialGroups(rawGroups, starredGroups);
+            Map<String, Object> medalConfig = defaultMedalConfig(contest, officialGroups);
             OjDirectRollcallService.DirectRuleConfig rules =
                     new OjDirectRollcallService.DirectRuleConfig(effectiveFreezeMin, groupRules, medalConfig);
 
@@ -2015,9 +2221,9 @@ public class PlatformRollcallService {
                                                         Set<String> starredGroups) {
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("freeze_minutes", parseFreezeDurationMinutes(contest.getFreezeDuration()));
-        summary.put("medal_config", defaultMedalConfig(contest));
 
         List<Map<String, Object>> groupsOut = new ArrayList<>();
+        List<String> officialGroups;
         if (discoveredGroups != null && !discoveredGroups.isEmpty()) {
             for (OjDirectRollcallService.RawGroupInfo g : discoveredGroups) {
                 String role = g.hidden()
@@ -2032,8 +2238,10 @@ public class PlatformRollcallService {
                 gm.put("team_count", g.teamCount());
                 groupsOut.add(gm);
             }
+            officialGroups = extractOfficialGroups(discoveredGroups, starredGroups);
         } else {
             List<String> platformNames = safePlatformGroupNames(contest);
+            List<String> platformOfficials = new ArrayList<>();
             for (String gName : platformNames) {
                 boolean isStarred = starredGroups.contains(gName);
                 Map<String, Object> gm = new LinkedHashMap<>();
@@ -2044,8 +2252,13 @@ public class PlatformRollcallService {
                 gm.put("hidden", false);
                 gm.put("team_count", 0);
                 groupsOut.add(gm);
+                if (!isStarred && gName != null && !gName.isBlank()) {
+                    platformOfficials.add(gName.trim());
+                }
             }
+            officialGroups = platformOfficials;
         }
+        summary.put("medal_config", defaultMedalConfig(contest, officialGroups));
         summary.put("groups", groupsOut);
         return summary;
     }
@@ -2055,7 +2268,6 @@ public class PlatformRollcallService {
                                                       Set<String> starredGroups) {
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("freeze_minutes", parseFreezeDurationMinutes(contest.getFreezeDuration()));
-        summary.put("medal_config", defaultMedalConfig(contest));
 
         if (existingSummary != null && existingSummary.get("groups") instanceof List<?> list && !list.isEmpty()) {
             List<Map<String, Object>> refreshedGroups = new ArrayList<>(list.size());
@@ -2066,7 +2278,7 @@ public class PlatformRollcallService {
                     String name = firstNonBlank(str(m.get("name")), id);
                     boolean hidden = boolVal(m.get("hidden"));
                     String storedRole = str(m.get("role"));
-                    boolean isPlatformGroup = id != null && id.startsWith("g-");
+                    boolean isPlatformGroup = id != null && name != null && id.equals(stablePlatformGroupId(name));
                     String role = hidden
                             ? "exclude"
                             : (starredGroups.contains(name) ? "starred"
@@ -2081,10 +2293,98 @@ public class PlatformRollcallService {
                     refreshedGroups.add(gm);
                 }
             }
+            List<String> officialGroups = extractOfficialGroupsFromSummary(refreshedGroups);
+            summary.put("medal_config", defaultMedalConfig(contest, officialGroups));
             summary.put("groups", refreshedGroups);
             return summary;
         }
         return buildDefaultRuleSummary(contest, List.of(), starredGroups);
+    }
+
+    /**
+     * 从发现的原始组与打星集合中提取有效非打星正式组名：
+     * 优先仅取有队伍（teamCount > 0）的非隐藏正式组，避免 DOMjudge 附带的 0 人空组把单轨赛误判为多轨赛；
+     * 若所有正式组均为 0 队（赛前空态），再回退到全部非隐藏正式组。
+     */
+    private static List<String> extractOfficialGroups(List<OjDirectRollcallService.RawGroupInfo> rawGroups,
+                                                      Set<String> starredGroups) {
+        if (rawGroups == null || rawGroups.isEmpty()) {
+            return List.of();
+        }
+        LinkedHashSet<String> nonEmpty = new LinkedHashSet<>();
+        LinkedHashSet<String> allOfficial = new LinkedHashSet<>();
+        for (OjDirectRollcallService.RawGroupInfo g : rawGroups) {
+            if (g == null || g.hidden() || g.name() == null || g.name().isBlank()) {
+                continue;
+            }
+            String name = g.name().trim();
+            String role = starredGroups != null && starredGroups.contains(name) ? "starred" : g.defaultRole();
+            if (!"official".equals(role)) {
+                continue;
+            }
+            allOfficial.add(name);
+            if (g.teamCount() > 0) {
+                nonEmpty.add(name);
+            }
+        }
+        return new ArrayList<>(nonEmpty.isEmpty() ? allOfficial : nonEmpty);
+    }
+
+    private static List<String> extractOfficialGroupsFromSummary(List<Map<String, Object>> summaryGroups) {
+        if (summaryGroups == null || summaryGroups.isEmpty()) {
+            return List.of();
+        }
+        LinkedHashSet<String> nonEmpty = new LinkedHashSet<>();
+        LinkedHashSet<String> allOfficial = new LinkedHashSet<>();
+        for (Map<String, Object> gm : summaryGroups) {
+            if (gm == null || boolVal(gm.get("hidden")) || !"official".equals(str(gm.get("role")))) {
+                continue;
+            }
+            String name = str(gm.get("name"));
+            if (name == null || name.isBlank()) {
+                continue;
+            }
+            String trimmed = name.trim();
+            allOfficial.add(trimmed);
+            if (toInt(gm.get("team_count"), 0) > 0) {
+                nonEmpty.add(trimmed);
+            }
+        }
+        return new ArrayList<>(nonEmpty.isEmpty() ? allOfficial : nonEmpty);
+    }
+
+    private static List<String> extractOfficialGroupsFromRuleList(List<OjDirectRollcallService.RawGroupInfo> rawGroups,
+                                                                  List<OjDirectRollcallService.GroupRule> rules) {
+        if (rules == null || rules.isEmpty()) {
+            return List.of();
+        }
+        Map<String, Integer> countById = new HashMap<>();
+        Map<String, Integer> countByName = new HashMap<>();
+        if (rawGroups != null) {
+            for (OjDirectRollcallService.RawGroupInfo g : rawGroups) {
+                if (g.id() != null) countById.put(g.id(), g.teamCount());
+                if (g.name() != null) countByName.put(g.name(), g.teamCount());
+            }
+        }
+        LinkedHashSet<String> nonEmpty = new LinkedHashSet<>();
+        LinkedHashSet<String> allOfficial = new LinkedHashSet<>();
+        for (OjDirectRollcallService.GroupRule r : rules) {
+            if (r == null || !"official".equals(r.role())) {
+                continue;
+            }
+            String effName = (r.mergeInto() != null && !r.mergeInto().isBlank())
+                    ? r.mergeInto().trim() : (r.name() == null ? "" : r.name().trim());
+            if (effName.isEmpty()) {
+                continue;
+            }
+            allOfficial.add(effName);
+            int tc = r.id() != null && countById.containsKey(r.id())
+                    ? countById.get(r.id()) : countByName.getOrDefault(r.name(), 0);
+            if (tc > 0) {
+                nonEmpty.add(effName);
+            }
+        }
+        return new ArrayList<>(nonEmpty.isEmpty() ? allOfficial : nonEmpty);
     }
 
     private List<OjDirectRollcallService.GroupRule> buildDefaultGroupRules(

@@ -1726,13 +1726,14 @@ public class ContestsController {
             }
         }
 
-        // 2. finished 且 !refresh 且本地已有最新榜单存储：秒读本地
+        // 2. finished 且 !refresh 且本地已有最新榜单存储：秒读本地（若奖项规则已变化则纯离线重算奖牌）
         if ("finished".equals(status) && !refresh) {
             Optional<ContestScoreboardStoreService.StoredScoreboard> storedOpt =
                     contestScoreboardStoreService.loadLatest(contestId);
             if (storedOpt.isPresent()) {
                 var stored = storedOpt.get();
                 Map<String, Object> sb = new LinkedHashMap<>(stored.scoreboard());
+                scoreboardService.attachGroupsAndMedals(contest, sb, null);
                 scoreboardService.enrichSubmissionTracking(sb, null);
                 Map<String, Object> meta = stored.meta();
                 Map<String, Object> out = new LinkedHashMap<>();
@@ -1781,6 +1782,7 @@ public class ContestsController {
             if (fallbackLatest.isPresent()) {
                 var stored = fallbackLatest.get();
                 Map<String, Object> sb = new LinkedHashMap<>(stored.scoreboard());
+                scoreboardService.attachGroupsAndMedals(contest, sb, null);
                 scoreboardService.enrichSubmissionTracking(sb, null);
                 Map<String, Object> meta = stored.meta();
                 String fetchedAt = meta.get("fetched_at") == null ? "未知时间" : String.valueOf(meta.get("fetched_at"));
@@ -1802,6 +1804,7 @@ public class ContestsController {
             if (cacheStatus.get("scoreboard") instanceof Map<?, ?> cachedSbRaw) {
                 @SuppressWarnings("unchecked")
                 Map<String, Object> cachedSb = new LinkedHashMap<>((Map<String, Object>) cachedSbRaw);
+                scoreboardService.attachGroupsAndMedals(contest, cachedSb, null);
                 scoreboardService.enrichSubmissionTracking(cachedSb, null);
                 String curDef = String.valueOf(cacheStatus.get("current_default"));
                 String fetchedAt = null;
@@ -1941,9 +1944,16 @@ public class ContestsController {
     }
 
     @GetMapping("/{contestId}/scoreboard/cache")
+    @SuppressWarnings("unchecked")
     public Map<String, Object> getScoreboardCache(@PathVariable Long contestId) {
         Contest contest = requireContest(contestId);
         Map<String, Object> out = new LinkedHashMap<>(scoreboardCacheService.loadCacheStatus(contestId));
+        if (!List.of("archiving", "archived").contains(contest.getStatus())
+                && out.get("scoreboard") instanceof Map<?, ?> cachedSbRaw) {
+            Map<String, Object> cachedSb = new LinkedHashMap<>((Map<String, Object>) cachedSbRaw);
+            scoreboardService.attachGroupsAndMedals(contest, cachedSb, null);
+            out.put("scoreboard", cachedSb);
+        }
         boolean delegated = scoreboardAutoRefreshScheduler.isDelegatedToLiveTracker(contestId);
         out.put("auto_refresh", contestScoreboardStoreService.getAutoRefreshStatus(contest, delegated));
         out.put("latest_store", contestScoreboardStoreService.getLatestSummary(contestId));
@@ -1951,9 +1961,18 @@ public class ContestsController {
     }
 
     @PostMapping("/{contestId}/scoreboard/restore-last-good")
+    @SuppressWarnings("unchecked")
     public Map<String, Object> restoreLastGood(@PathVariable Long contestId) {
+        Contest contest = requireContest(contestId);
         try {
-            return scoreboardCacheService.restoreLastGoodScoreboard(contestId);
+            Map<String, Object> restored = new LinkedHashMap<>(scoreboardCacheService.restoreLastGoodScoreboard(contestId));
+            if (!List.of("archiving", "archived").contains(contest.getStatus())
+                    && restored.get("scoreboard") instanceof Map<?, ?> restoredSbRaw) {
+                Map<String, Object> sb = new LinkedHashMap<>((Map<String, Object>) restoredSbRaw);
+                scoreboardService.attachGroupsAndMedals(contest, sb, null);
+                restored.put("scoreboard", sb);
+            }
+            return restored;
         } catch (Exception e) {
             throw ApiException.notFound("无可用的上次成功数据");
         }
@@ -1980,6 +1999,9 @@ public class ContestsController {
         Contest contest = requireContest(contestId);
         Map<String, Object> medalOverride = (data != null && data.getMedalConfig() != null)
                 ? medalToMap(data.getMedalConfig()) : null;
+        if (medalOverride != null) {
+            com.contesthelper.service.MedalPolicy.validate(medalOverride);
+        }
         Map<String, Object> scoreboardData;
         if ("archived".equals(contest.getStatus())) {
             scoreboardData = loadArchivedScoreboard(contest, medalOverride);
@@ -2016,22 +2038,41 @@ public class ContestsController {
         m.put("gold", c.getGold());
         m.put("silver", c.getSilver());
         m.put("bronze", c.getBronze());
-        if (c.getGroups() != null) {
+        if (c.getGroups() instanceof Map<?, ?> grpMap) {
+            if (!grpMap.isEmpty()) {
+                m.put("groups", c.getGroups());
+            }
+        } else if (c.getGroups() != null) {
             m.put("groups", c.getGroups());
         }
         return m;
     }
 
     @PutMapping("/{contestId}/medal-config")
-    @Transactional
     public Map<String, Object> updateMedalConfig(@PathVariable Long contestId, @Valid @RequestBody MedalConfigRequest config) {
         Contest contest = requireContest(contestId);
-        com.contesthelper.service.MedalPolicy.validate(medalToMap(config));
+        Map<String, Object> normalized = medalToMap(config);
+        com.contesthelper.service.MedalPolicy.validate(normalized);
         if (List.of("archiving", "archived").contains(contest.getStatus())) throw ApiException.conflict("归档期间奖项配置只读");
-        contest.setMedalConfig(medalToMap(config));
+        contest.setMedalConfig(normalized);
         contest.setUpdatedAt(LocalDateTime.now());
-        contests.save(contest);
-        return Map.of("ok", true, "medal_config", contest.getMedalConfig());
+        // saveAndFlush 在独立仓储事务内立即提交 DB，提交后再在事务外做本地文件刷新，杜绝 DB 锁与文件内存锁 AB-BA 反转
+        Contest saved = contests.saveAndFlush(contest);
+        // 联动纯离线原地刷新本地最新榜单（不改写 meta.json 中的 fetched_at / last_attempt_*）与非覆盖滚榜快照
+        try {
+            contestScoreboardStoreService.rewriteLatestScoreboardInPlace(
+                    contestId, sb -> scoreboardService.attachGroupsAndMedals(saved, sb, null));
+        } catch (Exception e) {
+            log.warn("比赛 {} 更新奖项配置后刷新本地最新榜单失败（已忽略）: {}", contestId, e.getMessage());
+        }
+        try {
+            if (platformRollcallService != null) {
+                platformRollcallService.refreshDefaultRollcallAfterConfigChange(saved);
+            }
+        } catch (Exception e) {
+            log.warn("比赛 {} 更新奖项配置后刷新非覆盖滚榜快照失败（已忽略）: {}", contestId, e.getMessage());
+        }
+        return Map.of("ok", true, "medal_config", saved.getMedalConfig());
     }
 
     @GetMapping("/{contestId}/scoreboard/xcpcio")
@@ -2225,30 +2266,19 @@ public class ContestsController {
             }
         }
 
-        // ---- 奖牌计算 ----
-        Map<String, Object> medalConfig = contest.getMedalConfig();
-        if (medalConfig == null) {
-            medalConfig = new LinkedHashMap<>();
-            medalConfig.put("mode", "percent");
-            medalConfig.put("gold", 10);
-            medalConfig.put("silver", 20);
-            medalConfig.put("bronze", 30);
-        }
+        // ---- 奖牌计算（统一复用 MedalPolicy 默认分组策略，优先取有队伍的非打星正式组，不覆盖显式全局配置） ----
         boolean hasGroup = !groupNames.isEmpty()
                 && teamGroupMap.values().stream().anyMatch(v -> v != null && !v.isBlank());
-        if (hasGroup && !medalConfig.containsKey("groups")) {
-            Map<String, Object> groupsCfg = new LinkedHashMap<>();
-            for (String g : groupNames) {
-                Map<String, Object> gc = new LinkedHashMap<>();
-                gc.put("gold", 10);
-                gc.put("silver", 20);
-                gc.put("bronze", 30);
-                groupsCfg.put(g, gc);
-            }
-            Map<String, Object> withGroups = new LinkedHashMap<>(medalConfig);
-            withGroups.put("groups", groupsCfg);
-            medalConfig = withGroups;
+        List<String> officialGroupNames = com.contesthelper.service.MedalPolicy.extractOfficialGroupsFromRows(teamResults);
+        if (officialGroupNames.isEmpty() && hasGroup) {
+            officialGroupNames = groupNames.stream()
+                    .filter(g -> g != null && !g.isBlank() && !starredGroups.contains(g.trim()))
+                    .map(String::trim)
+                    .distinct()
+                    .toList();
         }
+        Map<String, Object> medalConfig = com.contesthelper.service.MedalPolicy.resolveEffectiveConfig(
+                contest.getMedalConfig(), officialGroupNames);
         List<Map<String, Object>> rows = scoreboardService.calculateMedals(teamResults, medalConfig);
 
         // ---- event feed ----

@@ -305,7 +305,7 @@ const transitionLabel = (s: ContestStatus) => CONTEST_STATUS_LABELS[s]
         <ExportTab :contest-id="contest.id" :contest="contest" />
       </TabsContent>
       <TabsContent value="scoreboard" class="min-h-0 flex-1 overflow-auto">
-        <ScoreboardTab :contest-id="contest.id" :contest="contest" />
+        <ScoreboardTab :contest-id="contest.id" :contest="contest" @updated="refresh" />
       </TabsContent>
     </Tabs>
 

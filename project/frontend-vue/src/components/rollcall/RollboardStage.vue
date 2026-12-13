@@ -1180,7 +1180,10 @@ function showAward(step: RollboardStep, frame: RollboardFrame) {
   }
   const freezeGain = Math.max(0, solvedCnt - preSolved)
   const penaltyMin = teamRow ? teamRow.penaltyMin : (step.penaltyMin || 0)
-  const isGroupedContest = (boardData.meta.groups?.length || 0) > 1 || !!boardData.meta.medalConfig?.groups
+  const hasMedalConfig = !!boardData.meta.medalConfig && Object.keys(boardData.meta.medalConfig).length > 0
+  const isGroupedContest = hasMedalConfig
+    ? (!!boardData.meta.medalConfig?.groups && Object.keys(boardData.meta.medalConfig.groups).length > 0)
+    : (boardData.meta.groups?.length || 0) > 1
 
   s.className = 'award-screen ' + (blood ? 'blood' : (step.medal || 'gold')) + (isChamp ? ' champion' : '')
   if (awardContestEl.value) awardContestEl.value.textContent = boardData.meta.title || 'RollBoard'

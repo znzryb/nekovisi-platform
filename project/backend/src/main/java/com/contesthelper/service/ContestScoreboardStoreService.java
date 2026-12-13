@@ -29,6 +29,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 /**
  * 比赛独立「最新榜单」本地持久化存储与生命周期自动更新配置服务。
@@ -121,6 +122,34 @@ public class ContestScoreboardStoreService {
 
             writeMetaUnlocked(contestId, meta);
             return new LinkedHashMap<>(meta);
+        }
+    }
+
+    /**
+     * 在单次锁临界区内原地更新最新榜单（例如仅重算奖牌/分组字段），
+     * 只原子覆写 {@code latest.json}，严禁篡改 {@code meta.json} 中的
+     * {@code fetched_at / last_attempt_at / last_attempt_ok / last_error / source} 抓取与故障语义。
+     */
+    public boolean rewriteLatestScoreboardInPlace(Long contestId, Consumer<Map<String, Object>> mutator) {
+        if (contestId == null || mutator == null) {
+            return false;
+        }
+        synchronized (lockFor(contestId)) {
+            Path lp = latestPath(contestId);
+            if (!Files.isRegularFile(lp)) {
+                return false;
+            }
+            try {
+                Map<String, Object> scoreboard = mapper.readValue(
+                        Files.readString(lp, StandardCharsets.UTF_8),
+                        new TypeReference<Map<String, Object>>() { });
+                Map<String, Object> copy = new LinkedHashMap<>(scoreboard);
+                mutator.accept(copy);
+                atomicWriteText(lp, mapper.writerWithDefaultPrettyPrinter().writeValueAsString(copy));
+                return true;
+            } catch (IOException e) {
+                throw new RuntimeException("原地更新最新榜单失败", e);
+            }
         }
     }
 

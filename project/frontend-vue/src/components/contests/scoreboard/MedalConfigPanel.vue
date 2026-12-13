@@ -15,6 +15,7 @@ const props = defineProps<{
   medalStats: { gold: number; silver: number; bronze: number } | null
   contestGroups?: string[]
   starredGroups?: string[]
+  explicitGlobal?: boolean
   readonly?: boolean
 }>()
 
@@ -34,16 +35,89 @@ const DEFAULT_GROUP_CONFIG: GroupMedalConfig = {
   bronze_max: 0,
 }
 
-const hasGroups = computed(() => (props.contestGroups?.length ?? 0) > 0)
+const officialGroups = computed(() =>
+  (props.contestGroups ?? []).filter((g) => g && !starredGroupSet.value.has(g)),
+)
+
+const hasOfficialGroups = computed(
+  () => (props.contestGroups?.length ?? 0) > 0 && officialGroups.value.length > 0,
+)
+
+const hasConfiguredGroups = computed(
+  () => Boolean(props.medalConfig.groups && Object.keys(props.medalConfig.groups).length > 0),
+)
+
+const hasGroups = computed(
+  () => hasOfficialGroups.value && (hasConfiguredGroups.value || !props.explicitGlobal),
+)
+
+function setScope(scope: 'grouped' | 'global') {
+  const base: MedalConfig = {
+    mode: props.medalConfig.mode,
+    gold: clampNonNegInt(props.medalConfig.gold),
+    silver: clampNonNegInt(props.medalConfig.silver),
+    bronze: clampNonNegInt(props.medalConfig.bronze),
+  }
+  if (scope === 'grouped' && hasOfficialGroups.value) {
+    base.groups = buildCompleteGroups()
+  }
+  emit('change', base)
+}
+
+function clampNonNegInt(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.max(0, Math.trunc(value))
+}
+
+function buildCompleteGroups(
+  patch?: { groupName: string; field: keyof GroupMedalConfig; value: number },
+): Record<string, GroupMedalConfig> {
+  const existing = props.medalConfig.groups ?? {}
+  const groups: Record<string, GroupMedalConfig> = {}
+  for (const g of officialGroups.value) {
+    const base = existing[g] ?? DEFAULT_GROUP_CONFIG
+    groups[g] = {
+      gold: clampNonNegInt(base.gold ?? DEFAULT_GROUP_CONFIG.gold),
+      gold_max: clampNonNegInt(base.gold_max ?? DEFAULT_GROUP_CONFIG.gold_max),
+      silver: clampNonNegInt(base.silver ?? DEFAULT_GROUP_CONFIG.silver),
+      silver_max: clampNonNegInt(base.silver_max ?? DEFAULT_GROUP_CONFIG.silver_max),
+      bronze: clampNonNegInt(base.bronze ?? DEFAULT_GROUP_CONFIG.bronze),
+      bronze_max: clampNonNegInt(base.bronze_max ?? DEFAULT_GROUP_CONFIG.bronze_max),
+    }
+  }
+  if (patch && officialGroups.value.includes(patch.groupName)) {
+    groups[patch.groupName] = {
+      ...(groups[patch.groupName] ?? DEFAULT_GROUP_CONFIG),
+      [patch.field]: clampNonNegInt(patch.value),
+    }
+  }
+  return groups
+}
 
 function setField<K extends keyof MedalConfig>(field: K, value: MedalConfig[K]) {
-  emit('change', { ...props.medalConfig, [field]: value })
+  const nextValue = typeof value === 'number' ? (clampNonNegInt(value) as MedalConfig[K]) : value
+  const next: MedalConfig = {
+    mode: props.medalConfig.mode,
+    gold: clampNonNegInt(props.medalConfig.gold),
+    silver: clampNonNegInt(props.medalConfig.silver),
+    bronze: clampNonNegInt(props.medalConfig.bronze),
+    [field]: nextValue,
+  }
+  if (hasGroups.value) {
+    next.groups = buildCompleteGroups()
+  }
+  emit('change', next)
 }
 
 function setGroupField(groupName: string, field: keyof GroupMedalConfig, value: number) {
-  const groups = { ...(props.medalConfig.groups ?? {}) }
-  groups[groupName] = { ...(groups[groupName] ?? DEFAULT_GROUP_CONFIG), [field]: value }
-  emit('change', { ...props.medalConfig, groups })
+  if (starredGroupSet.value.has(groupName)) return
+  emit('change', {
+    mode: props.medalConfig.mode,
+    gold: clampNonNegInt(props.medalConfig.gold),
+    silver: clampNonNegInt(props.medalConfig.silver),
+    bronze: clampNonNegInt(props.medalConfig.bronze),
+    groups: buildCompleteGroups({ groupName, field, value }),
+  })
 }
 
 function groupConfig(groupName: string): GroupMedalConfig {
@@ -70,6 +144,19 @@ function groupConfig(groupName: string): GroupMedalConfig {
             { value: 'count', label: '按人数' },
           ]"
           @update:model-value="(v: string) => setField('mode', v as 'percent' | 'count')"
+        />
+      </div>
+      <div v-if="hasOfficialGroups" class="space-y-1">
+        <Label class="text-xs">评奖范围</Label>
+        <Select
+          :model-value="hasGroups ? 'grouped' : 'global'"
+          :disabled="readonly"
+          class="h-8 w-32"
+          :options="[
+            { value: 'grouped', label: '按组独立评奖' },
+            { value: 'global', label: '全场统一评奖' },
+          ]"
+          @update:model-value="(v: string) => setScope(v as 'grouped' | 'global')"
         />
       </div>
       <template v-if="!hasGroups">

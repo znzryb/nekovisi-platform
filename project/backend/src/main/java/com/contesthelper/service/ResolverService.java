@@ -536,8 +536,11 @@ public class ResolverService {
                 List<String> groupNames = tgm.groupNames();
                 Map<String, String> teamGroupMap = tgm.teamGroupMap();
                 Set<String> starredGroups = scoreboardService.getStarredGroups(contest);
-                Map<String, Object> medalConfig = contest.getMedalConfig() != null
-                        ? contest.getMedalConfig() : defaultMedalConfig();
+                List<String> fallbackOfficialGroups = groupNames.stream()
+                        .filter(g -> g != null && !g.isBlank() && !starredGroups.contains(g.trim()))
+                        .map(String::trim)
+                        .distinct()
+                        .toList();
 
                 List<Map<String, Object>> groupsForFeed;
                 Map<String, String> teamGroupsForFeed;
@@ -556,20 +559,14 @@ public class ResolverService {
                                 "group", grp,
                                 "starred", isStarred));
                     }
-                    // 构建 groups 配置
-                    Map<String, Object> medalConfigWithGroups;
-                    if (!medalConfig.containsKey("groups")) {
-                        Map<String, Object> groupsCfg = new LinkedHashMap<>();
-                        for (String g : groupNames) {
-                            groupsCfg.put(g, resultMap("gold", 10, "silver", 20, "bronze", 30));
-                        }
-                        medalConfigWithGroups = new LinkedHashMap<>(medalConfig);
-                        medalConfigWithGroups.put("groups", groupsCfg);
-                    } else {
-                        medalConfigWithGroups = medalConfig;
+                    List<String> officialGroupNames = MedalPolicy.extractOfficialGroupsFromRows(rowsForMedals);
+                    if (officialGroupNames.isEmpty()) {
+                        officialGroupNames = fallbackOfficialGroups;
                     }
+                    Map<String, Object> medalConfig = MedalPolicy.resolveEffectiveConfig(
+                            contest.getMedalConfig(), officialGroupNames);
                     List<Map<String, Object>> rowsWithMedal =
-                            scoreboardService.calculateMedals(rowsForMedals, medalConfigWithGroups);
+                            scoreboardService.calculateMedals(rowsForMedals, medalConfig);
 
                     // 生成 groups/team_groups/awards
                     groupsForFeed = new ArrayList<>();
@@ -600,8 +597,10 @@ public class ResolverService {
                                 "num_solved", r.numSolved(),
                                 "team_id", r.teamId()));
                     }
+                    Map<String, Object> globalMedalConfig = MedalPolicy.resolveEffectiveConfig(
+                            contest.getMedalConfig(), List.of());
                     List<Map<String, Object>> rowsWithMedal =
-                            scoreboardService.calculateMedals(rowsForMedals, medalConfig);
+                            scoreboardService.calculateMedals(rowsForMedals, globalMedalConfig);
                     groupsForFeed = null;
                     teamGroupsForFeed = null;
                     awardsForFeed = scoreboardService.buildGroupedAwards(rowsWithMedal, null);
@@ -1089,16 +1088,6 @@ public class ResolverService {
     }
 
     // ---- 取值辅助 ----
-
-    /** 默认奖牌配置 — 对应 contest.medal_config 为空时的默认值 */
-    private static Map<String, Object> defaultMedalConfig() {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("mode", "percent");
-        m.put("gold", 10);
-        m.put("silver", 20);
-        m.put("bronze", 30);
-        return m;
-    }
 
     /** Python 真值语义（None/空串/0/空集合为假） */
     private static boolean truthy(Object o) {

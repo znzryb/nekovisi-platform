@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 比赛详情 · 榜单 Tab（05 §8.6）：ScoreboardToolbar + 现场操控台 + 奖牌配置 + ScoreboardTable
 // 数据来自 DOMjudge 成绩板（scoreboard/fetch 拉取 + EventFeed 渲染 + 草稿缓存）
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { toast } from 'vue-sonner'
 
 import {
@@ -22,6 +22,7 @@ import { getForm } from '@/api/registration'
 import { EmptyState } from '@/components/common'
 import type {
   Contest,
+  GroupMedalConfig,
   MedalConfig,
   ScoreboardAutoRefreshStatus,
   ScoreboardCacheResponse,
@@ -41,6 +42,10 @@ const props = defineProps<{
   contest: Contest
 }>()
 
+const emit = defineEmits<{
+  updated: []
+}>()
+
 const scoreboard = ref<ScoreboardData | null>(null)
 const scoreboardSource = ref<ScoreboardSource>('none')
 const cacheStatus = ref<ScoreboardCacheResponse | null>(null)
@@ -55,6 +60,7 @@ const mockMode = ref(false)
 const medalConfig = ref<MedalConfig>(
   props.contest.medal_config ?? { mode: 'percent', gold: 10, silver: 20, bronze: 30 },
 )
+const medalDirty = ref(false)
 const savingMedal = ref(false)
 
 const resolverRunning = ref(false)
@@ -111,6 +117,68 @@ const contestGroups = computed(() => {
   }
   return [...set]
 })
+
+const officialGroups = computed(() => {
+  const starredSet = new Set(formStarredGroups.value)
+  return contestGroups.value.filter((g) => g && !starredSet.has(g))
+})
+
+const isExplicitGlobalConfigured = computed(() => {
+  const saved = props.contest.medal_config
+  return saved != null && !(saved.groups && Object.keys(saved.groups).length > 0)
+})
+
+const panelExplicitGlobal = computed(() => {
+  const hasCfgGroups = Boolean(
+    medalConfig.value.groups && Object.keys(medalConfig.value.groups).length > 0,
+  )
+  if (hasCfgGroups) return false
+  if (medalDirty.value) return true
+  if (isExplicitGlobalConfigured.value) return true
+  // 与后端 MedalPolicy.defaultConfig 严格对齐：仅在 >=2 个非打星正式组时默认按组评奖
+  return officialGroups.value.length <= 1
+})
+
+function syncMedalConfigIfClean(next?: MedalConfig | null) {
+  if (!next || medalDirty.value) return
+  medalConfig.value = next
+}
+
+function normalizeMedalConfigForSubmit(cfg: MedalConfig): MedalConfig {
+  const base: MedalConfig = {
+    mode: cfg.mode === 'count' ? 'count' : 'percent',
+    gold: Math.max(0, Math.trunc(Number(cfg.gold) || 0)),
+    silver: Math.max(0, Math.trunc(Number(cfg.silver) || 0)),
+    bronze: Math.max(0, Math.trunc(Number(cfg.bronze) || 0)),
+  }
+  const hasCfgGroups = Boolean(cfg.groups && Object.keys(cfg.groups).length > 0)
+  const shouldGroup =
+    officialGroups.value.length > 0 && (hasCfgGroups || !panelExplicitGlobal.value)
+  if (shouldGroup) {
+    const existing = cfg.groups ?? {}
+    const groups: Record<string, GroupMedalConfig> = {}
+    for (const g of officialGroups.value) {
+      const local = existing[g]
+      groups[g] = {
+        gold: Math.max(0, Math.trunc(Number(local?.gold ?? 10) || 0)),
+        gold_max: Math.max(0, Math.trunc(Number(local?.gold_max ?? 0) || 0)),
+        silver: Math.max(0, Math.trunc(Number(local?.silver ?? 20) || 0)),
+        silver_max: Math.max(0, Math.trunc(Number(local?.silver_max ?? 0) || 0)),
+        bronze: Math.max(0, Math.trunc(Number(local?.bronze ?? 30) || 0)),
+        bronze_max: Math.max(0, Math.trunc(Number(local?.bronze_max ?? 0) || 0)),
+      }
+    }
+    base.groups = groups
+  }
+  return base
+}
+
+watch(
+  () => props.contest.medal_config,
+  (next) => {
+    syncMedalConfigIfClean(next)
+  },
+)
 
 async function refreshCacheStatus() {
   try {
@@ -177,11 +245,13 @@ onMounted(async () => {
     if (status.current_default !== 'none' && status.scoreboard) {
       scoreboard.value = status.scoreboard
       scoreboardSource.value = status.current_default
+      syncMedalConfigIfClean(status.scoreboard.medal_config)
     } else if (status.latest_store?.exists) {
       try {
         const latest = await getLatestScoreboard(props.contestId, false)
         scoreboard.value = latest.scoreboard
         scoreboardSource.value = 'latest'
+        syncMedalConfigIfClean(latest.scoreboard.medal_config)
         if (latest.auto_refresh) {
           autoRefresh.value = latest.auto_refresh
         }
@@ -211,12 +281,14 @@ async function handleFetch(allowPending = false) {
       const data = await mockGenerate(props.contestId)
       scoreboard.value = data
       scoreboardSource.value = 'mock'
+      syncMedalConfigIfClean(data.medal_config)
       pendingFetchError.value = ''
       toast.success(`Mock 数据已生成，共 ${data.rows.length} 支队伍`)
     } else {
       const data = await fetchScoreboard(props.contestId, allowPending)
       scoreboard.value = data.scoreboard
       scoreboardSource.value = 'draft'
+      syncMedalConfigIfClean(data.scoreboard.medal_config)
       pendingFetchError.value = ''
       await refreshCacheStatus()
       data.warnings?.forEach((w) => toast.warning(w))
@@ -236,7 +308,11 @@ async function handleFetch(allowPending = false) {
 async function handleSaveMedal() {
   savingMedal.value = true
   try {
-    await updateMedalConfig(props.contestId, medalConfig.value)
+    const payload = normalizeMedalConfigForSubmit(medalConfig.value)
+    const res = await updateMedalConfig(props.contestId, payload)
+    medalConfig.value = res?.medal_config ?? payload
+    medalDirty.value = false
+    emit('updated')
     toast.success('奖牌配置已保存')
     if (scoreboard.value) await handleFetch()
   } catch (err) {
@@ -249,7 +325,10 @@ async function handleSaveMedal() {
 async function handleExport() {
   isExporting.value = true
   try {
-    await exportScoreboard(props.contestId, props.contest.name, medalConfig.value)
+    const payload = isReadOnlyArchive.value && scoreboard.value?.medal_config
+      ? scoreboard.value.medal_config
+      : normalizeMedalConfigForSubmit(medalConfig.value)
+    await exportScoreboard(props.contestId, props.contest.name, payload)
     toast.success('榜单导出成功')
   } catch (err) {
     toast.error(`导出失败：${(err as Error).message}`)
@@ -264,6 +343,7 @@ async function handleRestoreLastGood() {
     const restored = await restoreLastGood(props.contestId)
     scoreboard.value = restored.scoreboard
     scoreboardSource.value = 'last_good'
+    syncMedalConfigIfClean(restored.scoreboard.medal_config)
     await refreshCacheStatus()
     toast.success(`已恢复上次成功榜单，共 ${restored.scoreboard.rows.length} 支队伍`)
   } catch (err) {
@@ -296,6 +376,7 @@ async function handleLoadLatestStore() {
     const latest = await getLatestScoreboard(props.contestId, false)
     scoreboard.value = latest.scoreboard
     scoreboardSource.value = 'latest'
+    syncMedalConfigIfClean(latest.scoreboard.medal_config)
     if (latest.auto_refresh) {
       autoRefresh.value = latest.auto_refresh
     }
@@ -437,8 +518,9 @@ async function handleStopResolver() {
       :medal-stats="medalStats"
       :contest-groups="contestGroups.length > 0 ? contestGroups : undefined"
       :starred-groups="formStarredGroups"
+      :explicit-global="panelExplicitGlobal"
       :readonly="isReadOnlyArchive"
-      @change="(c: MedalConfig) => (medalConfig = c)"
+      @change="(c: MedalConfig) => { medalConfig = c; medalDirty = true }"
       @save="handleSaveMedal"
     />
     <ScoreboardTable v-if="scoreboard" :scoreboard="scoreboard" />

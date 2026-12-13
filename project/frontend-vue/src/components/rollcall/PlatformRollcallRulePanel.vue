@@ -83,16 +83,33 @@ const visibleGroupRows = computed(() => {
 
 const hiddenZeroCount = computed(() => groupRows.value.length - visibleGroupRows.value.length)
 
+const dirty = ref(false)
+const pendingRemoteUpdate = ref(false)
+let initializing = false
+let lastLoadedContestId: number | null = null
+
 watch(
   effectiveAwardGroups,
   (groups) => {
+    let changed = false
     const next = { ...groupMedals.value }
     for (const g of groups) {
-      if (!next[g]) next[g] = defaultGroupMedal()
+      if (!next[g]) {
+        next[g] = defaultGroupMedal()
+        changed = true
+      }
     }
-    groupMedals.value = next
+    if (changed) {
+      const prevInit = initializing
+      initializing = true
+      try {
+        groupMedals.value = next
+      } finally {
+        initializing = prevInit
+      }
+    }
   },
-  { immediate: true },
+  { immediate: true, flush: 'sync' },
 )
 
 function initFromMeta(meta: PlatformRollcallMeta) {
@@ -166,7 +183,6 @@ function initFromMeta(meta: PlatformRollcallMeta) {
     globalGold.value = mc.gold ?? 10
     globalSilver.value = mc.silver ?? 20
     globalBronze.value = mc.bronze ?? 30
-    groupMedals.value = { ...mc.groups }
   } else {
     medalScope.value = 'global'
     medalMode.value = mc.mode === 'count' ? 'count' : 'percent'
@@ -174,12 +190,13 @@ function initFromMeta(meta: PlatformRollcallMeta) {
     globalSilver.value = mc.silver ?? 20
     globalBronze.value = mc.bronze ?? 30
   }
+  const seededGroupMedals: Record<string, GroupMedalConfig> =
+    mc?.groups && Object.keys(mc.groups).length > 0 ? { ...mc.groups } : {}
+  for (const g of effectiveAwardGroups.value) {
+    if (!seededGroupMedals[g]) seededGroupMedals[g] = defaultGroupMedal()
+  }
+  groupMedals.value = seededGroupMedals
 }
-
-const dirty = ref(false)
-const pendingRemoteUpdate = ref(false)
-let initializing = false
-let lastLoadedContestId: number | null = null
 
 function syncFormFromMeta(meta: PlatformRollcallMeta) {
   initializing = true
@@ -193,7 +210,7 @@ function syncFormFromMeta(meta: PlatformRollcallMeta) {
   }
 }
 
-// 追踪本地编辑脏态：后台静默轮询递增 data_revision 时绝不覆盖用户未保存的编辑
+// 追踪本地编辑脏态：使用 flush: 'sync' 确保 initializing 守卫与同步赋值原子对齐
 watch(
   [customTitle, freezeMinutes, groupRows, medalScope, medalMode, globalGold, globalSilver, globalBronze, groupMedals],
   () => {
@@ -201,7 +218,7 @@ watch(
       dirty.value = true
     }
   },
-  { deep: true },
+  { deep: true, flush: 'sync' },
 )
 
 // 切换比赛总是重新回填；同一比赛后台版本更新时，仅在无未保存编辑时回填，否则保留编辑并温和提示

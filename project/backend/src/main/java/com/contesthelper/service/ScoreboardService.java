@@ -775,8 +775,17 @@ public class ScoreboardService {
                 }
             }
         }
-        data.put("rows", calculateMedals(rows, medalConfig));
-        data.put("medal_config", medalConfig);
+        List<String> officialGroups = MedalPolicy.extractOfficialGroupsFromRows(rows);
+        if (officialGroups.isEmpty() && mapping != null && mapping.groupNames() != null) {
+            officialGroups = mapping.groupNames().stream()
+                    .filter(g -> g != null && !g.isBlank() && !starredGroups.contains(g.trim()))
+                    .map(String::trim)
+                    .distinct()
+                    .toList();
+        }
+        Map<String, Object> effectiveMedalConfig = MedalPolicy.resolveEffectiveConfig(medalConfig, officialGroups);
+        data.put("rows", calculateMedals(rows, effectiveMedalConfig));
+        data.put("medal_config", effectiveMedalConfig);
     }
 
     /** 读取比赛关联报名表中配置的打星组别集合。 */
@@ -1415,16 +1424,6 @@ public class ScoreboardService {
     }
 
     // ==================== 私有辅助 ====================
-
-    /** 默认奖牌配置 — 对应 calculate_medals 中 medal_config 为空时的默认值 */
-    private static Map<String, Object> defaultMedalConfig() {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("mode", "percent");
-        m.put("gold", 10);
-        m.put("silver", 20);
-        m.put("bronze", 30);
-        return m;
-    }
 
     /** asdict(ProblemResult) — key 与 Python dataclass 完全一致 */
     private static List<Map<String, Object>> problemResultList(List<OjScoreboardBase.ProblemResult> problems) {

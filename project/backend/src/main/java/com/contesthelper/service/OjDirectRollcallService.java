@@ -603,7 +603,8 @@ public class OjDirectRollcallService {
             medalRows.add(row);
         }
 
-        Map<String, Object> medalConfig = rules == null ? null : rules.medalConfig();
+        Map<String, Object> rawMedalConfig = rules == null ? null : rules.medalConfig();
+        Map<String, Object> medalConfig = MedalPolicy.normalizeConfig(rawMedalConfig);
         Map<String, Object> medalsByTeam = new LinkedHashMap<>();
         int goldCount = 0, silverCount = 0, bronzeCount = 0;
         if (medalConfig != null && !medalConfig.isEmpty()) {
