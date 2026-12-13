@@ -102,6 +102,7 @@ import PlatformRollcallRulePanel from '@/components/rollcall/PlatformRollcallRul
 import { clearSetup } from '@/composables/rollcallSetupPersist'
 import type { ContestListItem } from '@/types/contest'
 import type { RollboardData } from '@/types/rollcall'
+import LiveTrackerListView from '@/views/LiveTrackerListView.vue'
 import LiveTrackerView from '@/views/LiveTrackerView.vue'
 import RollcallPlayView from '@/views/RollcallPlayView.vue'
 import RollcallSetupView from '@/views/RollcallSetupView.vue'
@@ -215,7 +216,8 @@ function makeRollcallRouter() {
     routes: [
       { path: '/rollcall', component: RollcallSetupView },
       { path: '/rc-play', component: RollcallPlayView },
-      { path: '/live-tracker', component: LiveTrackerView },
+      { path: '/live-tracker', component: LiveTrackerListView },
+      { path: '/live-tracker/:sessionId', component: LiveTrackerView },
       { path: '/contests', component: { template: '<div>contests</div>' } },
       { path: '/accounts', component: { template: '<div>accounts</div>' } },
     ],
@@ -410,7 +412,7 @@ describe('CreateSessionDialog：默认平台比赛与重开重置契约', () => 
     expect(intervalInputReopened.value).toBe('10')
   })
 
-  it('LiveTrackerView 空态引导文案突出平台比赛，点击「立即创建追踪会话」打开默认平台比赛弹窗', async () => {
+  it('LiveTrackerListView 空态引导文案突出平台比赛，点击「立即创建追踪会话」打开默认平台比赛弹窗', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -444,7 +446,7 @@ describe('CreateSessionDialog：默认平台比赛与重开重置契约', () => 
     await router.push('/live-tracker')
     await router.isReady()
 
-    const w = mount(LiveTrackerView, {
+    const w = mount(LiveTrackerListView, {
       global: { plugins: [router] },
       attachTo: document.body,
     })

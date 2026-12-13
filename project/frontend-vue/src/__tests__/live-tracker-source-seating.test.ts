@@ -21,6 +21,7 @@ import CreateSessionDialog from '@/components/live-tracker/CreateSessionDialog.v
 import RoomVolunteersPanel from '@/components/live-tracker/RoomVolunteersPanel.vue'
 import SeatMapImportDialog from '@/components/live-tracker/SeatMapImportDialog.vue'
 import type { LiveTrackerSession, LiveTrackerStateResponse } from '@/types/liveTracker'
+import LiveTrackerListView from '@/views/LiveTrackerListView.vue'
 import LiveTrackerView from '@/views/LiveTrackerView.vue'
 
 const mounted: VueWrapper[] = []
@@ -82,7 +83,8 @@ function makeRouter() {
   return createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/live-tracker', component: LiveTrackerView },
+      { path: '/live-tracker', component: LiveTrackerListView },
+      { path: '/live-tracker/:sessionId', component: LiveTrackerView },
       { path: '/contests/:id', component: { template: '<div>contest-detail</div>' } },
     ],
   })
@@ -103,7 +105,7 @@ afterEach(() => {
 })
 
 describe('实时追踪来源标注与平台比赛排座 UI', () => {
-  it('会话下拉框渲染三种来源前缀、顶栏渲染「平台比赛 · 自动同步榜单」徽章；OJ 404 时显示「平台排座 (...)」且志愿者面板列出已知机房、无「本地比赛」字样', async () => {
+  it('主界面列出三种来源会话卡片且可进入独立工作台；工作台移除会话下拉框并锁定当前会话，OJ 404 时显示「平台排座 (...)」且志愿者面板列出已知机房、无「本地比赛」字样', async () => {
     const contestSession = makeSession({
       id: 1,
       title: '2026 新生赛',
@@ -196,6 +198,30 @@ describe('实时追踪来源标注与平台比赛排座 UI', () => {
     await router.push('/live-tracker')
     await router.isReady()
 
+    // 1. 先在主界面（/live-tracker）验证三种来源卡片渲染与点击「进入会话」跳转
+    const listW = mount(LiveTrackerListView, {
+      global: { plugins: [router] },
+      attachTo: document.body,
+    })
+    mounted.push(listW)
+    await flushPromises()
+
+    const listText = listW.text()
+    expect(listText).toContain('2026 新生赛')
+    expect(listText).toContain('平台比赛 · 自动同步榜单')
+    expect(listText).toContain('省赛直连')
+    expect(listText).toContain('OJ 直连 (icpc2026)')
+    expect(listText).toContain('金马演练')
+    expect(listText).toContain('滚榜槽位 #2')
+    expect(listText).not.toContain('本地比赛')
+
+    const enterBtns = listW.findAll('button').filter((b) => b.text().includes('进入会话'))
+    expect(enterBtns.length).toBe(3)
+    await enterBtns[0].trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/live-tracker/1')
+
+    // 2. 进入独立工作台（/live-tracker/1）：无顶栏会话切换下拉框，显示当前会话标题与返回按钮
     const w = mount(LiveTrackerView, {
       global: { plugins: [router] },
       attachTo: document.body,
@@ -203,14 +229,13 @@ describe('实时追踪来源标注与平台比赛排座 UI', () => {
     mounted.push(w)
     await flushPromises()
 
-    // 1. 会话下拉框渲染三种来源前缀
-    const options = w.findAll('select option').map((o) => o.text().trim())
-    expect(options).toContain('[平台比赛] 2026 新生赛')
-    expect(options).toContain('[OJ直连 · icpc2026] 省赛直连')
-    expect(options).toContain('[滚榜槽位 2] 金马演练')
+    const headerEl = w.find('h1').element.closest('.rounded-xl')!
+    expect(headerEl.querySelector('select')).toBeNull()
+    expect(w.find('h1').text().trim()).toBe('2026 新生赛')
 
     const text = w.text()
-    // 2. 顶栏来源徽章
+    expect(text).toContain('会话列表')
+    // 顶栏来源徽章
     expect(text).toContain('平台比赛 · 自动同步榜单')
     // 3. OJ 尚未拉通但有平台排座 -> 顶部按钮显示「平台排座 (2/3 · 2机房)」，绝非「导入座位表」
     expect(text).toContain('平台排座 (2/3 · 2机房)')
@@ -223,6 +248,40 @@ describe('实时追踪来源标注与平台比赛排座 UI', () => {
     expect(text).toContain('已覆盖 0 / 2 机房')
     // 5. 全页面不出现「本地比赛」字样
     expect(text).not.toContain('本地比赛')
+
+    // 6. 点击「会话列表」返回 /live-tracker
+    const backBtn = w.findAll('button').find((b) => b.text().includes('会话列表'))
+    expect(backBtn).toBeTruthy()
+    await backBtn!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/live-tracker')
+  })
+
+  it('主界面支持 ?contestId= Deep Link 直达对应会话工作台，以及无匹配时预选并弹出新建会话框', async () => {
+    const contestSession = makeSession({
+      id: 12,
+      title: '2026 新生赛主追踪',
+      source_type: 'contest',
+      contest_id: 77,
+    })
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/live-tracker/sessions') return jsonResp([contestSession])
+      return jsonResp([])
+    }))
+
+    const router = makeRouter()
+    await router.push('/live-tracker?contestId=77')
+    await router.isReady()
+
+    const w = mount(LiveTrackerListView, {
+      global: { plugins: [router] },
+      attachTo: document.body,
+    })
+    mounted.push(w)
+    await flushPromises()
+
+    expect(router.currentRoute.value.fullPath).toBe('/live-tracker/12')
   })
 
   it('RoomVolunteersPanel 与 CreateSessionDialog 在平台比赛场景文案准确且无「本地比赛」字样', async () => {

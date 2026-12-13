@@ -101,8 +101,14 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'live-tracker',
         name: 'live-tracker',
-        component: () => import('@/views/LiveTrackerView.vue'),
+        component: () => import('@/views/LiveTrackerListView.vue'),
         meta: { title: '实时追踪', group: '功能' },
+      },
+      {
+        path: 'live-tracker/:sessionId',
+        name: 'live-tracker-detail',
+        component: () => import('@/views/LiveTrackerView.vue'),
+        meta: { title: '实时追踪工作台', group: '功能' },
       },
     ],
   },

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   AlertTriangle,
+  ArrowLeft,
   Bot,
   CheckCircle2,
   Clock,
@@ -17,7 +18,6 @@ import {
   OctagonAlert,
   Pause,
   Play,
-  Plus,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -25,7 +25,6 @@ import {
   Settings2,
   SkipForward,
   Table2,
-  Trash2,
   Volume2,
   VolumeX,
 } from 'lucide-vue-next'
@@ -34,12 +33,10 @@ import { toast } from 'vue-sonner'
 import {
   advanceReplayTimeline,
   applyTrackerTaskAction,
-  deleteTrackerSession,
   emergencyStopTracker,
   getTrackerBotStatus,
   getTrackerExportUrl,
   getTrackerSessionState,
-  listTrackerSessions,
   pushReplaySample,
   resetTrackerTasks,
   resumeTracker,
@@ -50,7 +47,6 @@ import {
   updateTrackerSession,
   type TrackerBotStatusResponse,
 } from '@/api/liveTracker'
-import CreateSessionDialog from '@/components/live-tracker/CreateSessionDialog.vue'
 import RoomVolunteersPanel from '@/components/live-tracker/RoomVolunteersPanel.vue'
 import SeatMapImportDialog from '@/components/live-tracker/SeatMapImportDialog.vue'
 import TrackerConfigDialog from '@/components/live-tracker/TrackerConfigDialog.vue'
@@ -79,8 +75,10 @@ import type {
 const route = useRoute()
 const router = useRouter()
 
-const sessions = ref<LiveTrackerSession[]>([])
-const activeSessionId = ref<number | null>(null)
+const activeSessionId = computed<number | null>(() => {
+  const raw = Number(route.params.sessionId)
+  return Number.isInteger(raw) && raw > 0 ? raw : null
+})
 const activeSession = ref<LiveTrackerSession | null>(null)
 const dataset = ref<LiveTrackerDataset | null>(null)
 const persistedTasks = ref<LiveTrackerTask[]>([])
@@ -90,12 +88,10 @@ const hasCustomSeatMap = ref(false)
 const datasetHasOjData = ref(true)
 const platformSeatSummary = ref<PlatformSeatSummary | null>(null)
 
-const loadingList = ref(true)
-const loadingState = ref(false)
+const loadingState = ref(true)
+const loadError = ref('')
 const syncing = ref(false)
 
-const createOpen = ref(false)
-const createInitialContestId = ref<number | null>(null)
 const configOpen = ref(false)
 const configInitialTab = ref<'rules' | 'bot'>('rules')
 const seatMapOpen = ref(false)
@@ -157,14 +153,6 @@ const knownRooms = computed(() => {
   }
   return [...merged]
 })
-
-function formatSessionOptionLabel(s: LiveTrackerSession): string {
-  if (s.source_type === 'contest') return `[平台比赛] ${s.title}`
-  if (s.source_type === 'oj_direct') {
-    return `[OJ直连${s.oj_contest_id ? ` · ${s.oj_contest_id}` : ''}] ${s.title}`
-  }
-  return `[滚榜槽位 ${s.rollcall_slot ?? '?'}] ${s.title}`
-}
 
 const sourceBadge = computed(() => {
   const s = activeSession.value
@@ -384,32 +372,6 @@ const taskCounts = computed(() => {
 
 // ==================== 数据加载与轮询 ====================
 
-async function loadSessions(selectId?: number) {
-  loadingList.value = true
-  try {
-    sessions.value = await listTrackerSessions()
-    const qContestId = route.query.contestId ? Number(route.query.contestId) : null
-    if (selectId) {
-      activeSessionId.value = selectId
-    } else if (qContestId && Number.isFinite(qContestId)) {
-      const matched = sessions.value.find((s) => s.contest_id === qContestId)
-      if (matched) {
-        activeSessionId.value = matched.id
-      } else {
-        createInitialContestId.value = qContestId
-        createOpen.value = true
-      }
-      void router.replace({ query: {} })
-    } else if (activeSessionId.value == null || !sessions.value.some((s) => s.id === activeSessionId.value)) {
-      activeSessionId.value = sessions.value[0]?.id ?? null
-    }
-  } catch (err) {
-    toast.error(`加载追踪会话失败：${(err as Error).message}`)
-  } finally {
-    loadingList.value = false
-  }
-}
-
 let loadStateToken = 0
 let replayAdvanceInFlight = false
 let pendingReplayAdvance: { sessionId: number; cursorSec: number } | null = null
@@ -418,9 +380,16 @@ function clearPendingReplayAdvance() {
   pendingReplayAdvance = null
 }
 
+function goBackToList() {
+  void router.push('/live-tracker')
+}
+
 async function loadState(id: number, silent = false) {
   const token = ++loadStateToken
-  if (!silent) loadingState.value = true
+  if (!silent) {
+    loadingState.value = true
+    loadError.value = ''
+  }
   try {
     const res = await getTrackerSessionState(id)
     if (token !== loadStateToken || activeSessionId.value !== id) return
@@ -433,10 +402,11 @@ async function loadState(id: number, silent = false) {
     hasCustomSeatMap.value = Boolean(res.has_custom_seat_map)
     datasetHasOjData.value = res.dataset_has_oj_data ?? true
     platformSeatSummary.value = res.platform_seat_summary ?? null
+    loadError.value = ''
 
-    // 更新列表中的摘要
-    const idx = sessions.value.findIndex((s) => s.id === res.session.id)
-    if (idx >= 0) sessions.value[idx] = res.session
+    if (typeof document !== 'undefined') {
+      document.title = `${res.session.title} · 实时追踪 · Nekovisi 平台`
+    }
 
     if (isInitialForSession) {
       seenLiveTaskIds.clear()
@@ -473,9 +443,15 @@ async function loadState(id: number, silent = false) {
       }
     }
   } catch (err) {
-    if (!silent) toast.error(`读取会话详情失败：${(err as Error).message}`)
+    const msg = (err as Error).message
+    if (!silent) {
+      loadError.value = msg
+      toast.error(`读取会话详情失败：${msg}`)
+    }
   } finally {
-    loadingState.value = false
+    if (token === loadStateToken) {
+      loadingState.value = false
+    }
   }
 }
 
@@ -487,15 +463,14 @@ async function loadBotStatus(id: number) {
   }
 }
 
-watch(activeSessionId, (id) => {
-  loadStateToken++
-  clearPendingReplayAdvance()
-  warnedMissingTestGroupSessionId = null
-  isScrubbingTimeline.value = false
-  if (id != null) {
-    void loadState(id)
-    void loadBotStatus(id)
-  } else {
+watch(
+  activeSessionId,
+  (id) => {
+    loadStateToken++
+    clearPendingReplayAdvance()
+    warnedMissingTestGroupSessionId = null
+    isScrubbingTimeline.value = false
+    stopPlayback()
     activeSession.value = null
     dataset.value = null
     persistedTasks.value = []
@@ -505,8 +480,17 @@ watch(activeSessionId, (id) => {
     datasetHasOjData.value = true
     platformSeatSummary.value = null
     botStatus.value = null
-  }
-})
+    if (id != null) {
+      loadError.value = ''
+      void loadState(id)
+      void loadBotStatus(id)
+    } else {
+      loadingState.value = false
+      loadError.value = '无效的追踪会话编号，请返回追踪会话列表重新选择。'
+    }
+  },
+  { immediate: true },
+)
 
 async function handleQuickSelectGroup(groupId: string) {
   if (!activeSession.value) return
@@ -569,7 +553,6 @@ function stopFrontendPoll() {
 }
 
 onMounted(() => {
-  void loadSessions()
   startFrontendPoll()
 })
 
@@ -1029,19 +1012,6 @@ async function handleResetTasks() {
   }
 }
 
-async function handleDeleteSession() {
-  if (!activeSession.value) return
-  if (!window.confirm(`确认删除追踪会话「${activeSession.value.title}」？`)) return
-  const delId = activeSession.value.id
-  try {
-    await deleteTrackerSession(delId)
-    toast.success('已删除追踪会话')
-    await loadSessions()
-  } catch (err) {
-    toast.error(`删除失败：${(err as Error).message}`)
-  }
-}
-
 function downloadExport(format: 'xlsx' | 'csv') {
   if (!activeSession.value) return
   window.open(getTrackerExportUrl(activeSession.value.id, format), '_blank')
@@ -1051,40 +1021,52 @@ function handleRoomVolunteersUpdated(list: LiveTrackerRoomVolunteer[]) {
   loadStateToken++
   roomVolunteers.value = list
 }
-
-function onSessionCreated(s: LiveTrackerSession) {
-  void loadSessions(s.id)
-}
 </script>
 
 <template>
   <div class="flex min-h-0 flex-1 flex-col gap-4">
-    <!-- 顶栏：标题 + 会话选择 + 控制按钮 -->
+    <!-- 顶栏：返回主界面 + 锁定当前会话信息 + 操作按钮（移除会话下拉切换框） -->
     <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card px-4 py-3">
       <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+        <Button variant="outline" size="sm" class="h-8 shrink-0 gap-1 text-xs" @click="goBackToList">
+          <ArrowLeft class="size-3.5" />
+          会话列表
+        </Button>
         <div class="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
           <Radio class="size-5" />
         </div>
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2">
-            <h1 class="truncate text-base font-semibold">实时榜单跟踪与派发任务</h1>
+            <h1 class="truncate text-base font-semibold">
+              {{ activeSession ? activeSession.title : '实时榜单跟踪与派发任务' }}
+            </h1>
+            <span
+              v-if="activeSession"
+              class="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+            >
+              #{{ activeSession.id }}
+            </span>
             <span
               v-if="activeSession"
               class="rounded-full px-2 py-0.5 text-[11px] font-medium"
               :class="
-                isReplayMode
-                  ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                  : activeSession.auto_refresh_enabled
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-muted text-muted-foreground'
+                isEmergencyStopped
+                  ? 'bg-destructive/15 text-destructive'
+                  : isReplayMode
+                    ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                    : activeSession.auto_refresh_enabled
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-muted text-muted-foreground'
               "
             >
               {{
-                isReplayMode
-                  ? '历史时间轴回放'
-                  : activeSession.auto_refresh_enabled
-                    ? `自动轮询 ${activeSession.auto_refresh_interval_sec}s`
-                    : '实时手动模式'
+                isEmergencyStopped
+                  ? '急停熔断'
+                  : isReplayMode
+                    ? '历史时间轴回放'
+                    : activeSession.auto_refresh_enabled
+                      ? `自动轮询 ${activeSession.auto_refresh_interval_sec}s`
+                      : '实时手动模式'
               }}
             </span>
             <span
@@ -1103,21 +1085,6 @@ function onSessionCreated(s: LiveTrackerSession) {
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        <select
-          v-if="sessions.length > 0"
-          v-model="activeSessionId"
-          class="h-8 max-w-80 rounded-md border border-input bg-background px-2.5 text-xs font-medium sm:max-w-96"
-        >
-          <option v-for="s in sessions" :key="s.id" :value="s.id">
-            {{ formatSessionOptionLabel(s) }}
-          </option>
-        </select>
-
-        <Button size="sm" class="h-8 text-xs" @click="createInitialContestId = null; createOpen = true">
-          <Plus class="mr-1 size-3.5" />
-          新建追踪会话
-        </Button>
-
         <template v-if="activeSession">
           <Button
             variant="outline"
@@ -1137,29 +1104,41 @@ function onSessionCreated(s: LiveTrackerSession) {
             <Download class="mr-1 size-3.5" />
             导出 Excel
           </Button>
-          <Button variant="ghost" size="icon" class="h-8 w-8 text-destructive" title="删除当前会话" @click="handleDeleteSession">
-            <Trash2 class="size-3.5" />
-          </Button>
         </template>
       </div>
     </div>
 
-    <!-- 空态引导 -->
+    <!-- 加载中 -->
     <div
-      v-if="!loadingList && !activeSession"
+      v-if="loadingState && !activeSession"
+      class="flex flex-1 items-center justify-center gap-2 rounded-xl border bg-card/50 p-10 text-sm text-muted-foreground"
+    >
+      <Loader2 class="size-4 animate-spin" />
+      <span>正在加载追踪会话...</span>
+    </div>
+
+    <!-- 会话不存在或加载失败 -->
+    <div
+      v-else-if="!activeSession"
       class="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-card/50 p-10 text-center"
     >
-      <div class="flex size-14 items-center justify-center rounded-2xl bg-primary/10 text-primary">
-        <Radio class="size-7" />
+      <div class="flex size-14 items-center justify-center rounded-2xl bg-destructive/10 text-destructive">
+        <AlertTriangle class="size-7" />
       </div>
-      <h2 class="text-base font-semibold">还没有实时追踪或演练会话</h2>
+      <h2 class="text-base font-semibold">无法打开该追踪会话</h2>
       <p class="max-w-lg text-xs text-muted-foreground">
-        点击下方按钮即可优先选择「平台比赛」自动联动 2D 机房排座与实时榜单推群，也可复用「滚榜槽位」历史数据拖动时间轴演练，或通过「OJ 直连」快速接入任意 DOMjudge 比赛。
+        {{ loadError || '未找到对应追踪会话，可能已被删除或链接编号无效。' }}
       </p>
-      <Button size="sm" @click="createInitialContestId = null; createOpen = true">
-        <Plus class="mr-1.5 size-4" />
-        立即创建追踪会话
-      </Button>
+      <div class="flex items-center gap-2">
+        <Button variant="outline" size="sm" @click="goBackToList">
+          <ArrowLeft class="mr-1.5 size-4" />
+          返回追踪会话列表
+        </Button>
+        <Button v-if="activeSessionId != null" size="sm" @click="loadState(activeSessionId)">
+          <RefreshCw class="mr-1.5 size-3.5" />
+          重试加载
+        </Button>
+      </div>
     </div>
 
     <template v-else-if="activeSession">
@@ -1847,13 +1826,6 @@ function onSessionCreated(s: LiveTrackerSession) {
         </div>
       </div>
     </template>
-
-    <!-- 新建会话弹窗 -->
-    <CreateSessionDialog
-      v-model:open="createOpen"
-      :initial-contest-id="createInitialContestId"
-      @created="onSessionCreated"
-    />
 
     <!-- 座位表绑定与导入弹窗 -->
     <SeatMapImportDialog
